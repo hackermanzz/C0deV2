@@ -1,0 +1,41 @@
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       closure.php
+function name:  (null)
+number of ops:  8
+compiled vars:  !0 = $label, !1 = $draw
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    2     0  E >   ASSIGN                                                   !0, 'blue'
+    3     1        DECLARE_LAMBDA_FUNCTION                          ~3      [0]
+          2        BIND_LEXICAL                                             ~3, !0
+          3        ASSIGN                                                   !1, ~3
+    6     4        INIT_DYNAMIC_CALL                                        !1
+          5        DO_FCALL                                      0  $5      
+          6        ECHO                                                     $5
+    7     7      > RETURN                                                   1
+
+
+Dynamic Functions:
+Dynamic Function 0
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       closure.php
+function name:  {closure}
+number of ops:  3
+compiled vars:  !0 = $label
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    3     0  E >   BIND_STATIC                                              !0
+    4     1      > RETURN                                                   !0
+    5     2*     > RETURN                                                   null
+
+End of Dynamic Function 0
+
+No syntax errors detected in closure.php
+branch: #  0; line:     2-    7; sop:     0; eop:     7; out0:  -2
+path #1: 0, 
+branch: #  0; line:     3-    5; sop:     0; eop:     2
+path #1: 0, 

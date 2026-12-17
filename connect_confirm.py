@@ -1,0 +1,381 @@
+"""Host helper for dynamic confirmation: runs one validated spec in a disposable offline WordPress sandbox.
+
+The helper is the only component that drives Docker. It links to the review broker with
+`docker exec -i <broker> python -m confirm_link` and speaks JSON lines: "status" and {"kind": "run", ...}.
+"""
+
+import argparse
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import confirm_environment as environment
+import confirm_plugin as plugin
+import confirm_sandbox as sandbox_module
+from confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_TIMEOUT, LIMITS, MAX_OBSERVATIONS, REVISION_NAME,
+                              make_result, validate_run_request)
+
+ROOT = Path(__file__).resolve().parent
+EVIDENCE_DIR = "confirmations"
+DEPENDENCY_DIR = ROOT / "inputs" / "dependencies"
+DEFAULT_BROKER = "code-visualizer-review-broker-1"
+DEFAULT_WORKER = "code-visualizer-worker-1"
+HELPER = {"helper": "connect_confirm", "version": 1}
+ENVELOPE = 4096
+MAX_ARCHIVE = 64 * 1024 * 1024
+MAX_EVIDENCE_FILE = 8 * 1024 * 1024
+MAX_EVIDENCE_FILES = 200
+SANDBOX_SECONDS = CONFIRM_TIMEOUT - 240
+PROBLEM_CODES = {"keys", "identity", "finding", "size", "malformed"}
+PROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.stdout is None else 0
+
+
+class Outcome(Exception):
+    """Stop the run with a protocol outcome."""
+
+    def __init__(self, result, reason, detail=""):
+        super().__init__(detail)
+        self.result, self.reason, self.detail = result, reason, detail
+
+
+def utc_stamp(now=None):
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+
+
+def fetch_from_worker(worker, request, docker=("docker",)):
+    """Read the retained upload from the worker container (interface 5), capped at 64 MiB."""
+    path = "/app/uploads/user_upload/%s/%s" % (request["revision"], request["archive"])
+    with subprocess.Popen([*docker, "exec", worker, "cat", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          creationflags=PROCESS_FLAGS) as proc:
+        data = proc.stdout.read(MAX_ARCHIVE + 1)
+        if len(data) > MAX_ARCHIVE:
+            proc.kill()
+            raise Outcome("harness_error", "sandbox_failed", "Archive exceeds the size limit")
+        if proc.wait() != 0 or not data:
+            raise Outcome("harness_error", "sandbox_failed", "The retained upload could not be read")
+    return data
+
+
+def safe_relative(name):
+    """PurePosixPath for an evidence file name, or None when it could leave the run folder."""
+    if not isinstance(name, str) or not name or "\\" in name or "\x00" in name or ":" in name:
+        return None
+    path = PurePosixPath(name)
+    if path.is_absolute() or any(part in ("", ".", "..") for part in path.parts):
+        return None
+    return path
+
+
+class Evidence:
+    def __init__(self, root, revision, finding, run_id, now=None):
+        self.root, self.revision, self.finding = Path(root), revision, finding
+        self.run_id = run_id
+        self.stamp = utc_stamp(now)
+        self.relative = "%s/%s/%s/%s-%s" % (EVIDENCE_DIR, revision, finding, self.stamp, run_id[:8])
+        self.folder = self.root.joinpath(*self.relative.split("/"))
+        self.skipped = []
+
+    def write(self, files):
+        base = self.folder.resolve()
+        base.mkdir(parents=True, exist_ok=True)
+        for count, (name, content) in enumerate(sorted(files.items())):
+            relative = safe_relative(name)
+            data = content.encode("utf-8") if isinstance(content, str) else content
+            if relative is None or count >= MAX_EVIDENCE_FILES or not isinstance(data, bytes) \
+                    or len(data) > MAX_EVIDENCE_FILE:
+                self.skipped.append(str(name)[:80])
+                continue
+            target = (base / Path(*relative.parts)).resolve()
+            if base not in target.parents:
+                self.skipped.append(str(name)[:80])
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+
+    def update_index(self, summary):
+        path = self.root / EVIDENCE_DIR / self.revision / "index.json"
+        try:
+            index = json.loads(path.read_text(encoding="utf-8"))
+            runs = index["runs"] if isinstance(index, dict) and isinstance(index.get("runs"), list) else []
+        except (OSError, ValueError, KeyError):
+            runs = []
+        runs.append({"finding": self.finding, "run": self.relative, "run_id": self.run_id,
+                     "result": summary["result"], "reason": summary["reason"], "time": self.stamp})
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"schema": 1, "revision": self.revision, "runs": runs}, indent=2),
+                             encoding="utf-8")
+        os.replace(temporary, path)
+
+
+def _json(value):
+    return json.dumps(value, indent=2, sort_keys=True, default=str)
+
+
+class Helper:
+    def __init__(self, *, root=ROOT, fetch=None, runner=None, dependency_dir=DEPENDENCY_DIR, rebuild=False,
+                 harness_loader=None, sandbox_factory=sandbox_module.Sandbox, prepare=None, now=time.time,
+                 log=lambda line: None):
+        self.root = Path(root)
+        self.fetch = fetch
+        self.runner = runner or sandbox_module.run_docker
+        self.dependency_dir = Path(dependency_dir)
+        self.rebuild = rebuild
+        self.harness_loader = harness_loader or (lambda: importlib.import_module("confirm_harness"))
+        self.sandbox_factory = sandbox_factory
+        self.prepare = prepare or (lambda headers: environment.prepare(
+            headers, runner=lambda args, timeout=1800, data=None: self._env_runner(args, timeout, data),
+            rebuild=self.rebuild, log=log))
+        self.now = now
+        self.log = log
+
+    def _env_runner(self, args, timeout, data):
+        code, out, err = self.runner(args, data, timeout)
+        return code, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+    # One run ---------------------------------------------------------------------------------------------
+
+    def handle(self, request):
+        """Always returns a validated result dict; never raises and never echoes request contents."""
+        started = time.monotonic()
+        run_id = request.get("run_id") if isinstance(request, dict) else None
+        if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+            return make_result("0" * 32, "harness_error", "invalid_response", "Malformed run request")
+        problem = validate_run_request(request)
+        if problem:
+            if problem in PROBLEM_CODES:
+                return make_result(run_id, "harness_error", "invalid_response", "Malformed run request")
+            return make_result(run_id, "not_testable", "spec_rejected", problem)
+        state = {"evidence": None, "environment": None, "files": {}, "info": {}}
+        try:
+            result = self._run(request, state)
+        except Outcome as outcome:
+            result = {"result": outcome.result, "reason": outcome.reason, "detail": outcome.detail,
+                      "observations": [], "evidence": {}}
+        except sandbox_module.SandboxError as error:
+            result = {"result": error.result, "reason": error.reason, "detail": str(error), "observations": [],
+                      "evidence": {}}
+        except (subprocess.TimeoutExpired, TimeoutError):
+            result = {"result": "harness_error", "reason": "timeout", "detail": "Run timed out",
+                      "observations": [], "evidence": {}}
+        except Exception as error:
+            self.log("unexpected %s" % type(error).__name__)
+            result = {"result": "harness_error", "reason": "sandbox_failed",
+                      "detail": "Unexpected %s" % type(error).__name__, "observations": [], "evidence": {}}
+        duration = int((time.monotonic() - started) * 1000)
+        return self._finish(request, state, result, duration)
+
+    def _run(self, request, state):
+        data = self.fetch(request)
+        if hashlib.sha256(data).hexdigest() != request["archive_sha256"]:
+            raise Outcome("not_testable", "digest_mismatch", "The retained upload does not match its recorded digest")
+        state["evidence"] = Evidence(self.root, request["revision"], request["finding"]["id"], request["run_id"],
+                                     self.now())
+        state["info"]["archive"] = {"name": request["archive"], "sha256": request["archive_sha256"],
+                                    "bytes": len(data)}
+        try:
+            inspected = plugin.inspect_upload(data, request["archive"])
+        except plugin.PluginError as error:
+            raise Outcome("not_testable", "no_plugin_header", "Unusable archive: %s" % error)
+        if inspected["outcome"] != "ok":
+            names = ", ".join(root["main_file"] for root in inspected["roots"])[:200]
+            raise Outcome("not_testable", inspected["outcome"], names)
+        root = inspected["root"]
+        state["info"]["plugin"] = {key: root[key] for key in ("dir", "main_file", "slug", "headers", "sources")}
+        dependencies = self._dependencies(root["headers"], state)
+        try:
+            package = plugin.build_package(data, request["archive"], root)
+        except plugin.PluginError as error:
+            raise Outcome("not_testable", "incomplete_plugin", str(error))
+        try:
+            env = self.prepare(root["headers"])
+        except environment.BuildError as error:
+            if error.missing:
+                raise Outcome("not_testable", "unsupported_environment", str(error)[:LIMITS["detail"]])
+            raise Outcome("harness_error", "sandbox_failed", str(error)[:LIMITS["detail"]])
+        state["environment"] = env
+        try:
+            harness = self.harness_loader()
+        except ImportError:
+            raise Outcome("harness_error", "sandbox_failed", "harness unavailable")
+        box = self.sandbox_factory(
+            request["run_id"], wp_image=env["images"]["wordpress"]["tag"], db_image=env["images"]["mariadb"]["tag"],
+            runner_image=env["images"]["runner"]["tag"], plugin_zip=package, plugin_slug=root["slug"],
+            php_only=inspected["php_only"], dependencies=dependencies, runner=self.runner,
+            mu_plugin_dir=getattr(harness, "MU_PLUGIN_DIR", None), max_seconds=SANDBOX_SECONDS)
+        try:
+            with box as live:
+                state["info"]["sandbox"] = live.setup_info
+                outcome = harness.run_test(live, request["spec"], request["finding"], request["run_id"])
+        finally:
+            state["files"]["logs/setup.log"] = box.setup_log()
+            state["info"]["sandbox"] = getattr(box, "setup_info", {})
+        return outcome
+
+    def _dependencies(self, headers, state):
+        found, record = [], []
+        for slug in plugin.split_requires_plugins(headers.get("requires_plugins")):
+            hit = plugin.find_dependency(self.dependency_dir, slug)
+            if hit is None:
+                raise Outcome("not_testable", "missing_dependency", slug[:80])
+            data = (self.dependency_dir / hit["file"]).read_bytes()
+            try:
+                inspected = plugin.inspect_upload(data, hit["file"])
+                if inspected["outcome"] != "ok":
+                    raise plugin.PluginError(inspected["outcome"])
+                zipped = plugin.build_package(data, hit["file"], inspected["root"], slug=slug)
+            except plugin.PluginError as error:
+                raise Outcome("not_testable", "missing_dependency", "%s: %s" % (slug[:60], error))
+            found.append({"slug": slug, "zip": zipped})
+            record.append({"slug": slug, "file": hit["file"], "sha256": hashlib.sha256(data).hexdigest(),
+                           "version": inspected["root"]["headers"].get("version")})
+        state["info"]["dependencies"] = record
+        return found
+
+    # Result and evidence ---------------------------------------------------------------------------------
+
+    def _finish(self, request, state, result, duration):
+        evidence, run_id = state["evidence"], request["run_id"]
+        outcome, reason = result.get("result"), result.get("reason")
+        try:
+            make_result(run_id, outcome, reason)
+        except (ValueError, TypeError):
+            result = {"result": "harness_error", "reason": "invalid_response",
+                      "detail": "The harness returned an unusable result", "observations": [], "evidence": {}}
+        observations = [{"label": str(item.get("label", ""))[:80], "text": str(item.get("text", ""))[:400]}
+                        for item in (result.get("observations") or []) if isinstance(item, dict)][:MAX_OBSERVATIONS]
+        detail = str(result.get("detail") or "")[:LIMITS["detail"]]
+        env = state["environment"]
+        compact = self._compact_environment(env, state["info"])
+        path = None
+        if evidence is not None:
+            files = dict(result.get("evidence") or {})
+            files.update(state["files"])
+            summary = {"schema": 1, "run_id": run_id, "revision": request["revision"],
+                       "finding": request["finding"]["id"], "result": result["result"], "reason": result["reason"],
+                       "detail": detail, "observations": observations, "duration_ms": duration,
+                       "started": evidence.stamp, "archive": state["info"].get("archive")}
+            files.setdefault("spec.json", _json(request["spec"]))
+            files["summary.json"] = _json(summary)
+            files["environment.json"] = _json({
+                **(env or {}), "plugin": {**(compact or {}).get("plugin", {}), **(state["info"].get("plugin") or {})},
+                "dependencies": state["info"].get("dependencies", []),
+                "egress": (state["info"].get("sandbox") or {}).get("egress"),
+                "archive": state["info"].get("archive")})
+            try:
+                evidence.write(files)
+                if evidence.skipped:
+                    summary["skipped_evidence"] = evidence.skipped
+                    (evidence.folder / "summary.json").write_text(_json(summary), encoding="utf-8")
+                evidence.update_index(summary)
+                path = evidence.relative
+            except OSError:
+                self.log("evidence could not be written")
+        return make_result(run_id, result["result"], result["reason"], detail, environment=compact,
+                           observations=observations, evidence_path=path, duration_ms=duration)
+
+    @staticmethod
+    def _compact_environment(env, info):
+        if not env:
+            return None
+        headers = (info.get("plugin") or {}).get("headers") or {}
+        return {"wordpress": env["wordpress"], "php": env["php"], "mariadb": env["mariadb"],
+                "wp_line": env["wp_line"],
+                "plugin": {"name": headers.get("name"), "version": headers.get("version"),
+                           "slug": (info.get("plugin") or {}).get("slug")},
+                "dependencies": [item["slug"] for item in info.get("dependencies", [])]}
+
+
+# Link ----------------------------------------------------------------------------------------------------
+
+
+def serve(helper, container, docker=("docker",), out=print):
+    command = [*docker, "exec", "-i", container, "python", "-m", "confirm_link"]
+    limit = CONFIRM_MAX_REQUEST + ENVELOPE
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          creationflags=PROCESS_FLAGS) as proc:
+        announced = False
+        try:
+            while line := proc.stdout.readline(limit + 1):
+                if len(line) > limit or not line.endswith(b"\n"):
+                    raise ValueError("Invalid request")
+                request = json.loads(line)
+                if request == "status":
+                    if not announced:
+                        out("Connected to the review broker. Keep this window open.")
+                        announced = True
+                    reply = HELPER
+                elif isinstance(request, dict) and request.get("kind") == "run":
+                    reply = helper.handle(request.get("request"))
+                else:
+                    reply = None
+                proc.stdin.write(json.dumps(reply, separators=(",", ":")).encode() + b"\n")
+                proc.stdin.flush()
+            return proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+
+
+def status():
+    docker = shutil.which("docker")
+    code = environment.run_docker(["version", "--format", "{{.Server.Version}}"], timeout=30) if docker else None
+    images = {tag: bool(environment.image_id(tag)) for tag in
+              (environment.RUNNER_TAG, environment.MARIADB_IMAGE)} if code and code[0] == 0 else {}
+    return {"docker": bool(docker), "daemon": bool(code and code[0] == 0), "images": images,
+            "dependencies": sorted(item.name for item in DEPENDENCY_DIR.glob("*.zip")) if DEPENDENCY_DIR.is_dir() else []}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--container", default=DEFAULT_BROKER, help="Compose review-broker container")
+    parser.add_argument("--worker", default=DEFAULT_WORKER, help="Compose worker container holding the uploads")
+    parser.add_argument("--status", action="store_true", help="Print Docker and image state, then exit")
+    parser.add_argument("--rebuild", action="store_true", help="Rebuild images instead of reusing local tags")
+    parser.add_argument("--run-file", help="Run one request JSON file locally (needs --archive)")
+    parser.add_argument("--archive", help="Local archive for --run-file")
+    args = parser.parse_args()
+    pattern = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
+    if not all(re.fullmatch(pattern, value) for value in (args.container, args.worker)):
+        parser.error("Invalid container name")
+    if not shutil.which("docker"):
+        parser.error("Install Docker.")
+    if args.status:
+        print(json.dumps(status()))
+        return
+    if args.run_file:
+        if not args.archive:
+            parser.error("--run-file needs --archive")
+        request = json.loads(Path(args.run_file).read_text(encoding="utf-8"))
+        local = Path(args.archive).read_bytes()
+        helper = Helper(fetch=lambda _request: local, rebuild=args.rebuild, log=print)
+        sandbox_module.sweep()
+        print(json.dumps(helper.handle(request), indent=2))
+        return
+    helper = Helper(fetch=lambda request: fetch_from_worker(args.worker, request), rebuild=args.rebuild)
+    removed = sandbox_module.sweep()
+    if removed:
+        print("Removed %d stale sandbox resources." % removed)
+    print("Waiting for the Code Visualizer review broker. Ctrl+C disconnects.", flush=True)
+    while True:
+        try:
+            if serve(helper, args.container) == 3:
+                sys.exit("A confirmation helper is already connected.")
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+            pass
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

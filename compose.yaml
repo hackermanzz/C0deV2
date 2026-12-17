@@ -1,0 +1,145 @@
+x-service: &service
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 128
+  restart: unless-stopped
+  logging:
+    driver: local
+    options:
+      max-size: 8m
+      max-file: "3"
+
+x-application-environment: &application-environment
+  REDIS_URL: unix:///run/codevisor/redis.sock?db=0
+  CODEVISOR_GRAPH_RENDERER: ${CODEVISOR_GRAPH_RENDERER:-dotgraph}
+  STORAGE_OWNER_LIMIT_BYTES: ${STORAGE_OWNER_LIMIT_BYTES:-1073741824}
+  STORAGE_TOTAL_LIMIT_BYTES: ${STORAGE_TOTAL_LIMIT_BYTES:-8589934592}
+
+x-application-volumes: &application-volumes
+  - revisions:/app/uploads/user_upload
+  - broker-socket:/run/codevisor:ro
+  - cloud-review-socket:/run/codevisor-cloud:ro
+
+x-worker-build: &worker-build
+  context: .
+  dockerfile: Dockerfile.prod
+  target: worker
+
+services:
+  web:
+    <<: *service
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+      target: web
+    ports:
+      - "127.0.0.1:${CODEVISOR_PORT:-6969}:5000"
+    environment:
+      <<: *application-environment
+      CODEVISOR_CLOUD_SOCKET: /run/codevisor-cloud/review.sock
+      SECRET_KEY: ${CODEVISOR_SECRET_KEY:?Set a stable CODEVISOR_SECRET_KEY.}
+    volumes: *application-volumes
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m
+    mem_limit: 768m
+    cpus: 1.5
+    depends_on:
+      review-broker:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/', timeout=1).close()"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  worker:
+    <<: *service
+    build: *worker-build
+    image: ${COMPOSE_PROJECT_NAME:-code-visualizer}-worker:reference
+    network_mode: none
+    environment:
+      <<: *application-environment
+      CODEVISOR_CLOUD_SOCKET: /run/codevisor-cloud/review.sock
+    volumes: *application-volumes
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+    mem_limit: 1024m
+    cpus: 2.0
+    ulimits:
+      fsize: 268435456
+    stop_grace_period: 30s
+    depends_on:
+      review-broker:
+        condition: service_started
+      redis:
+        condition: service_healthy
+
+  redis:
+    <<: *service
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+      target: redis
+    network_mode: none
+    volumes:
+      - broker-state:/var/lib/codevisor-redis
+      - broker-socket:/run/codevisor
+    mem_limit: 256m
+    cpus: 0.5
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -s /run/codevisor/redis.sock ping | grep -Fxq PONG"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  review-broker:
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+      target: review-broker
+    network_mode: none
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 32
+    mem_limit: 128m
+    restart: unless-stopped
+    volumes:
+      - cloud-review-socket:/run/codevisor-cloud
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect('/run/codevisor-cloud/review.sock'); s.sendall(b'GET /providers HTTP/1.0\\r\\n\\r\\n'); assert b' 200 ' in s.recv(64)"]
+      interval: 5s
+      timeout: 2s
+      retries: 10
+
+  cleanup:
+    <<: *service
+    build: *worker-build
+    image: ${COMPOSE_PROJECT_NAME:-code-visualizer}-worker:reference
+    profiles: [maintenance]
+    network_mode: none
+    restart: "no"
+    environment: *application-environment
+    volumes:
+      - revisions:/app/uploads/user_upload
+      - broker-socket:/run/codevisor:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    mem_limit: 256m
+    cpus: 0.5
+    entrypoint: ["python", "-m", "revision_store", "cleanup"]
+    command: []
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  cloud-review-socket:
+  revisions:
+  broker-state:
+  broker-socket:

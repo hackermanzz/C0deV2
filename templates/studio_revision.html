@@ -1,0 +1,222 @@
+{% extends 'studio_base.html' %}
+{% block title %}{{ filename }}{% endblock %}
+{% block content %}
+{% set link = 'studio_revision' %}
+{% set context = dict(navigation, scope=scope.id if scope and not marker and not control and not variable else none, variable=variable.id if variable else none, input=marker.id if marker else none, control=control.id if control else none, call=call, instruction=instruction) %}
+{% set map_url = url_for('explore_input_map',filename=filename, category=navigation.category, focus=navigation.focus, page=navigation.markers, q=navigation.q, scope_page=navigation.page) %}
+{% set tree_mode = mode if mode in ['blocks','calls'] else 'source' %}
+{% macro parts(elements) -%}
+{%- for tag,text,id in elements -%}
+{% if id %}<span class="variable selectable" tabindex="0" role="button" aria-pressed="false" data-variable="{{ id }}">{{ text }}</span>{% else %}<span class="{{ tag }}">{{ text }}</span>{% endif %}
+{%- endfor -%}
+{%- endmacro %}
+{% macro name(item) %}{{ item.path.rsplit('/',1)[-1] if item.kind == 'file' else item.name }}{% endmacro %}
+{% macro block_card(b) %}
+    <div class="block-head"><strong>Block {{ b.start }}</strong><span>Ops {{ b.start }}–{{ b.end }}</span></div>
+    {% for line, text in b.preview %}<div class="fragment"><span>{{ line }}</span><code>{{ text }}</code></div>
+    {% else %}<p>No physical source line available.</p>{% endfor %}
+    {% if b.terminal %}<p class="terminal">{{ b.terminal|capitalize }}{% if b.reason %} · {{ b.reason }}{% endif %}</p>{% endif %}
+{% endmacro %}
+{% macro call_list(records, direction) %}
+<section class="call-column">
+    <h3>{{ 'Called by' if direction=='incoming' else 'Calls from here' }}</h3>
+    {% for site in records['items'] %}
+    {% set other = site.caller if direction=='incoming' else site.target %}
+    <article class="call-card">
+        {% if other %}<a class="neighbor" href="{{ url_for(link,scope=other.id,view='calls',**navigation) }}">{{ name(other) }} {{ icon('arrow') }}</a>
+        <small>{{ other.path }}</small>
+        {% else %}<strong>{{ site.spelling }}</strong>{% endif %}
+        <a href="{{ url_for(link,scope=site.caller.id,call=site.ordinal,**navigation) }}">Call site · L{{ site.line }}</a>
+        <details><summary>{{ site.status|capitalize }}</summary>{{ site.reason }}
+        {% for candidate in site.candidates %}<a href="{{ url_for(link,scope=candidate.id,view='calls',**navigation) }}">{{ name(candidate) }} · {{ candidate.path }}</a>{% endfor %}
+        {% if site.candidate_count > site.candidates|length %}Additional candidates omitted.{% endif %}</details>
+    </article>
+    {% else %}<p class="empty">No {{ 'resolved callers' if direction=='incoming' else 'calls' }} on this page.</p>{% endfor %}
+    <nav class="pager">
+    {% for delta, label in [(-1,'Previous'),(1,'Next')] %}
+        {% if (delta == -1 and records.page > 1) or (delta == 1 and records.has_next) %}
+        <a href="{{ url_for(link, view=mode, incoming=incoming.page+(delta if direction=='incoming' else 0), outgoing=outgoing.page+(delta if direction=='outgoing' else 0), **context) }}">{{ label }}</a>
+        {% endif %}
+    {% endfor %}
+    </nav>
+</section>
+{% endmacro %}
+<main class="work" data-mode="{{ mode }}">
+    <header class="revision">
+        <div><p class="kicker">Revision · {{ counts.files }} file{{ 's' if counts.files != 1 }} · {{ counts.scopes }} scopes</p>
+        <h1 title="{{ filename }}">{{ filename|studio_name }}</h1></div>
+        <nav><a href="{{ map_url }}">{{ 'Back to input map' if navigation.category or navigation.focus or navigation.markers else 'Input map' }}</a>
+            <a href="{{ url_for('explore_revision', filename=filename, scope=scope.id if scope else none) }}">Explore</a>
+            <a class="primary" href="{{ url_for('studio_home') }}">New review {{ icon('upload') }}</a></nav>
+    </header>
+    {% if request.args.get('legacy') %}<p class="notice">This revision uses Studio only. For legacy diagrams, upload again with “Also build classic diagrams” enabled.</p>{% endif %}
+    <div class="desk">
+        <aside class="tree">
+            <details class="locations" open><summary>Inputs <span class="count">{{ filtered_count if navigation.focus or navigation.category else inputs.total }}</span></summary>
+            {% if navigation.focus or navigation.category %}
+            <div class="filter-status">{{ 'AI flagged' if navigation.focus }} {{ categories[navigation.category] if navigation.category }}
+                <a href="{{ url_for(link, view=mode, **dict(context,category=none,focus=none,markers=1)) }}">Clear filters</a></div>
+            {% endif %}
+            {% for item in markers %}
+            <a class="tree-row" href="{{ url_for(link,input=item.id,view=tree_mode,**navigation) }}"{% if marker and marker.id==item.id %} aria-current="location"{% endif %}>
+                {{ icon('input') }}<span>{{ categories[item.category] }}{% if item.model_review and item.model_review.focus=='entry_boundary' %} · AI flag{% endif %}
+                <small>{{ item.path }} · L{{ item.span.start_line }}</small></span></a>
+            {% else %}<p class="empty">No saved markers on this page.</p>{% endfor %}
+            <nav class="pager">
+                {% if marker_page>1 %}<a href="{{ url_for(link, view=mode, **dict(context,markers=marker_page-1)) }}">Previous inputs</a>{% endif %}
+                {% if more_markers %}<a href="{{ url_for(link, view=mode, **dict(context,markers=marker_page+1)) }}">Next inputs</a>{% endif %}
+            </nav>
+            {% if inventory.truncated or inventory.skipped_files %}<p class="empty">Partial coverage. See the input map for limits.</p>{% endif %}
+            </details>
+            <details class="scopes" open><summary>Scopes <span class="count">{{ counts.scopes }}</span></summary>
+            <form class="search" action="{{ url_for(link,filename=filename) }}">{{ icon('search') }}
+                <input type="search" name="q" aria-label="Find a scope" placeholder="Find a scope or file" value="{{ query }}" maxlength="160">
+                <input type="hidden" name="view" value="{{ mode }}">
+                {% for key in ['markers','category','focus','controls'] if navigation[key] %}<input type="hidden" name="{{ key }}" value="{{ navigation[key] }}">{% endfor %}
+                {% if marker %}<input type="hidden" name="input" value="{{ marker.id }}">{% elif variable %}<input type="hidden" name="variable" value="{{ variable.id }}">{% elif control %}<input type="hidden" name="control" value="{{ control.id }}">{% elif scope %}<input type="hidden" name="scope" value="{{ scope.id }}">{% endif %}
+                <button aria-label="Search">{{ icon('arrow') }}</button>
+            </form>
+            {% for item in scopes['items'] %}
+            <a class="tree-row" href="{{ url_for(link,scope=item.id,view=tree_mode,**navigation) }}"{% if scope and scope.id==item.id %} aria-current="location"{% endif %}>
+                {{ icon('file' if item.kind=='file' else 'source') }}<span>{{ name(item) }}<small>{{ item.path }}{% if item.line %} · L{{ item.line }}{% endif %}</small></span></a>
+            {% else %}<p class="empty">No matches. <a href="{{ url_for(link,view=mode,**dict(context,q=none,page=none)) }}">Reset search</a></p>{% endfor %}
+            <nav class="pager">
+                {% if scopes.page>1 %}<a href="{{ url_for(link,view=mode,**dict(context,page=scopes.page-1)) }}">Previous scopes</a>{% endif %}
+                {% if scopes.has_next %}<a href="{{ url_for(link,view=mode,**dict(context,page=scopes.page+1)) }}">Next scopes</a>{% endif %}
+            </nav></details>
+        </aside>
+        <section class="main-view">
+            <nav class="tabs" aria-label="Rendering">
+                {% for id, label in [('source','Source'),('blocks','Blocks'),('calls','Calls'),('flow','Flow'),('matrix','Matrix'),('security','Security'),('findings','Findings')] %}
+                <a href="{{ url_for(link,view=id,**context) }}"{% if mode==id %} aria-current="page"{% endif %}>{{ icon(id) }}{{ label }}{% if id=='findings' and finding_total is not none %} <span class="count">{{ finding_total }}</span>{% endif %}</a>
+                {% endfor %}
+            </nav>
+            {% if mode=='trace' %}
+            {% include 'studio_trace.html' %}
+            {% elif mode=='security' %}
+            {% include 'studio_security.html' %}
+            {% elif mode=='findings' %}
+            {% include 'studio_findings.html' %}
+            {% elif scope %}
+            <div class="file-bar">{{ icon('file') }}<code title="{{ scope.path }}">{{ scope.path }}</code>
+                {% if mode=='source' and window and projection %}
+                <button id="trace-variable" type="button" data-url="{{ url_for(link,view='trace',**navigation) }}" data-selection="{{ window.selected[0] if window.selected else '' }}" title="Select a PHP variable by clicking or highlighting it" disabled>Trace variable</button>
+                {% endif %}
+                {% if window and (mode=='source' or flow) %}<button id="wrap" type="button" aria-pressed="false">Wrap</button>{% endif %}
+                {% if mode=='source' and window %}<button id="wide" type="button" aria-pressed="false">Full width</button>{% endif %}
+            </div>
+            {% if mode=='flow' %}{% include 'studio_flow.html' %}{% endif %}
+            {% if mode=='matrix' %}{% include 'studio_matrix.html' %}
+            {% elif mode=='flow' and (not flow or not window) %}
+            {% elif mode in ['source','flow'] and window %}
+            {% if mode=='source' and not projection %}<p class="empty">For variable tracing, open <a href="{{ url_for('explore_revision',filename=filename,_anchor='explorer-review') }}">Explore</a> and run review for this revision.</p>
+            {% elif mode=='source' %}<div class="trace-hint" role="status">Click or highlight a variable to trace its references.{% if projection[0]=='1' or window.variable_limit %} Variable indexing reached its limit.{% endif %}</div>{% endif %}
+            <div class="code" tabindex="0" aria-label="Source context">
+                {% for row in window.rows %}
+                <div class="line{% if row.active %} active{% endif %}"><span class="number">{{ row.line }}</span><code>{% if row.before %}…{% endif %}{% if row.parts %}{{ parts(row.parts[0]) }}{% if row.highlight %}<mark{% if marker %} id="source-excerpt"{% endif %}>{{ parts(row.parts[1]) }}</mark>{% endif %}{{ parts(row.parts[2]) }}{% else %}{% for tag,text in row.prefix %}<span class="{{ tag }}">{{ text }}</span>{% endfor %}{% if row.highlight %}<mark{% if marker %} id="source-excerpt"{% endif %}>{{ row.highlight }}</mark>{% endif %}{% for tag,text in row.suffix %}<span class="{{ tag }}">{{ text }}</span>{% endfor %}{% endif %}{% if row.after %}…{% endif %}</code></div>
+                {% endfor %}
+            </div>
+            <nav class="pager bottom">
+                {% set window_context = dict(context,view='flow',lead=lead_number,step=step_number) if flow else context %}
+                {% if window.previous %}<a href="{{ url_for(link,line=window.previous,**window_context) }}">Earlier lines</a>{% endif %}
+                <a href="{{ url_for(link,**window_context) }}">Focus L{{ anchor.span.start_line }}</a>
+                {% if window.following %}<a href="{{ url_for(link,line=window.following,**window_context) }}">Later lines</a>{% endif %}
+            </nav>
+            {% if window.rows|selectattr('after')|list or window.rows|selectattr('before')|list %}<p class="empty">An ellipsis marks a clipped line. Open exact source for the full selection.</p>{% endif %}
+            {% elif mode=='blocks' and blocks %}
+            {% set current = blocks.current %}
+            <div class="diagram">
+                <div class="block origin">{{ block_card(current) }}
+                    {% if current.first_instruction is not none %}<a class="block-source" href="{{ url_for(link,scope=scope.id,instruction=current.first_instruction,**navigation) }}">View in source {{ icon('arrow') }}</a>{% endif %}
+                </div>
+                {% if current.successors %}<div class="branches">
+                {% for edge in current.successors %}
+                <div class="branch">
+                    <span class="branch-tag">From {{ current.start }} · {{ edge.kind|capitalize }}{% if edge.backward %} · Back edge{% endif %}</span>
+                    {% if edge.block %}
+                    <a class="block" href="{{ url_for(link,view=mode,block=edge.target,**context) }}">{{ block_card(edge.block) }}</a>
+                    {% else %}<p>Target unavailable</p>{% endif %}
+                    <small>{{ edge.reason }}</small>
+                </div>
+                {% endfor %}
+                </div>{% endif %}
+                {% if current.limited %}<p>Only the first 12 successors are shown.</p>{% endif %}
+            </div>
+            <nav class="pager bottom">
+                {% if blocks.previous is not none %}<a href="{{ url_for(link,view=mode,block=blocks.previous,**context) }}">Previous block</a>{% endif %}
+                <a href="{{ url_for(link,view=mode,block=0,**context) }}">Entry block</a>
+                {% if blocks.following is not none %}<a href="{{ url_for(link,view=mode,block=blocks.following,**context) }}">Next block</a>{% endif %}
+            </nav>
+            <p class="empty">Arrows show normal control flow. Previous and next follow opcode order. Previews show up to five lines from the first 64 anchored instructions.</p>
+            {% elif mode=='calls' %}
+            <div class="diagram network">
+                {{ call_list(incoming,'incoming') }}
+                <div class="hub{% if incoming['items'] %} has-in{% endif %}{% if outgoing['items'] %} has-out{% endif %}">{{ icon('calls') }}<strong>{{ name(scope) }}</strong><small>Selected scope</small></div>
+                {{ call_list(outgoing,'outgoing') }}
+            </div>
+            <p class="empty">Each link comes from a recorded call site. Only resolved callers appear on the left. A call alone does not establish value flow.</p>
+            {% else %}<p class="empty">{{ 'Block data is unavailable for this scope or index. Upload again to build a new index.' if mode=='blocks' else 'No source span is available for this scope.' }}</p>{% endif %}
+            {% else %}<p class="empty">Select a scope to begin.</p>{% endif %}
+        </section>
+        <aside class="inspector">
+            {% if mode=='findings' and finding %}
+            {% include 'studio_finding_detail.html' %}
+            {% elif mode=='findings' %}
+            <p class="kicker">Selection</p>
+            <p>Select a finding to see its path here. The list keeps its place while you move between findings.</p>
+            <p><small class="shortcut-hint">Keys: <kbd>j</kbd>/<kbd>k</kbd> move through the list · <kbd>Enter</kbd> on a row opens it</small></p>
+            {% else %}
+            <p class="kicker">Selection</p>
+            {% endif %}
+            {% if mode!='findings' and scope %}
+            <h2>{{ name(scope) }}</h2>
+            <small>{{ scope.kind|capitalize }}{% if anchor %} · Line {{ anchor.span.start_line }}{% endif %}</small>
+            {% if marker %}
+            <div class="evidence">
+                <strong>{{ icon('input') }} {{ categories[marker.category] }}</strong>
+                {% if marker.handling %}{% set item = marker %}{% include 'input_handling.html' %}{% else %}<p>Potential input. Check how the application validates it.</p>{% endif %}
+                {% if marker.compiled_read %}<p>{{ 'VLD recorded' if marker.compiled_read.matched else 'VLD did not confirm' }} a read of <code>{{ marker.compiled_read.name }}</code> on this line.</p>{% endif %}
+                <a href="{{ url_for('view_input_source',filename=filename,input_id=marker.id,category=navigation.category,focus=navigation.focus,page=navigation.markers,q=navigation.q,scope_page=navigation.page) }}">Exact source {{ icon('arrow') }}</a>
+            </div>
+            {% elif variable %}
+            <div class="evidence"><strong>{{ variable.name }}</strong><p>{{ variable.role }} · L{{ variable.span.start_line }}</p>
+            <a href="{{ url_for(link,view='source' if trace else 'trace',**context) }}">{{ 'Open source' if trace else 'Trace references' }}</a></div>
+            {% elif control %}
+            {% import 'control_evidence.html' as evidence %}
+            <div class="evidence"><strong>{{ control.name }}</strong><p>{{ origins.get(control.origin,'Name match') }} · {{ handling_labels[control.kind] }}</p>
+            {% if control.result %}<p>{{ evidence.usage(control) }}</p>{% endif %}
+            {{ evidence.pattern(control, model) }}
+            {% if control.wrapper %}<p><a href="{{ url_for(link,scope=control.declaration,**navigation) }}">Open {{ control.wrapper.name }}</a> · returns {{ control.wrapper.inner }}</p>{% endif %}
+            <a href="{{ url_for(link,view='security',**context) }}">Security functions</a></div>
+            {% elif finding %}
+            <div class="evidence"><strong>{{ finding.title }}</strong><p>{{ finding.severity|upper }}/{{ finding.confidence }} · {{ finding.cwe }} · {{ request.args.get('at','sink') }}</p>
+            <a href="{{ url_for(link,view='findings',finding=finding.id,**navigation) }}#finding-detail">Back to finding</a></div>
+            {% elif anchor %}
+            <a href="{{ url_for('view_graph_source',filename=filename,scope_id=scope.id,kind='call' if call is not none else ('instruction' if instruction is not none else 'declaration'),source_index=call if call is not none else instruction) }}">Exact source {{ icon('arrow') }}</a>
+            {% endif %}
+            <section id="model-panel"><p class="kicker">Model review</p>
+                {% if model.provider == 'codex' and model.model_id %}
+                <p>{{ provider }} · {{ model.model_id }}</p>
+                {% endif %}
+                {% if model.state=='pending' %}
+                <p role="status" data-model-status="{{ url_for('studio_model_status',filename=filename) }}" data-refresh="{{ url_for(link,filename=filename, **selection) }}">{{ provider }} review is running. Static results are ready.</p>
+                {% elif flow and flow.ai_guidance %}<strong>{{ provider }}</strong><p>{{ flow.ai_guidance }}</p>
+                {% elif marker and marker.model_review %}
+                <strong>{{ 'AI flagged for review' if marker.model_review.focus=='entry_boundary' else provider }}</strong>
+                <p>{{ marker.model_review.guidance }}</p><small>{{ marker.model_review.check|capitalize }} check · {{ marker.model_review.result }}</small>
+                {% elif model.state=='disabled' %}Static analysis only
+                {% elif model.state=='unavailable' %}{{ provider }} unavailable. <a href="{{ url_for('explore_revision',filename=filename,_anchor='explorer-review') }}">Review options</a>
+                {% elif marker %}No model review for this marker.
+                {% else %}{{ provider }} reviewed {{ model.input_reviewed|default(0) }} of {{ inputs.total }} markers.{% endif %}
+            </section>
+            {% include 'studio_notes.html' %}
+            <section class="links"><p class="kicker">Review tools</p>
+                <a href="{{ url_for(link,view='flow',**context) }}">Flow leads <span>{{ lead_count }}</span></a>
+                <a href="{{ url_for('view_revision_review',filename=filename,scope=scope.id) }}">Detailed review {{ icon('arrow') }}</a>
+                {% if not compact %}<a href="{{ url_for('view_graph',filename=filename,func_id=scope.id) }}">Classic graph {{ icon('arrow') }}</a>{% endif %}
+            </section>
+            {% endif %}
+        </aside>
+    </div>
+</main>
+{% endblock %}

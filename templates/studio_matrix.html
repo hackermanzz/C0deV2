@@ -1,0 +1,48 @@
+{% set grid = dict(context,view='matrix',rows=matrix.rows,cols=matrix.cols) %}
+<section class="guide matrix" aria-label="Directory dependencies">
+    <h2>Directory calls</h2>
+    <p>Read across each row from caller to destination. Select a count to inspect the recorded call sites. “Other” counts unresolved and ambiguous sites.</p>
+    <div class="grid-scroll" tabindex="0">
+    <table>
+        <thead><tr><th scope="col">From ↓ &nbsp; To →</th>
+        {% for target in matrix.targets %}<th scope="col">{{ loop.index if target else 'Other' }}</th>{% endfor %}
+        </tr></thead>
+        <tbody>
+        {% for directory in matrix.sources %}
+        <tr><th scope="row">{{ 'Project root' if directory=='.' else directory }}</th>
+            {% for target in matrix.targets %}
+            {% set count = matrix.counts.get((directory,target),0) %}
+            <td>{% if count %}
+            <a class="cell {{ 'known' if target else 'unknown' }}" aria-label="{{ directory }} to {{ target or 'other' }} · {{ count }}" href="{{ url_for(link,from_dir=directory,to_dir=target,_anchor='sites',**grid) }}"{% if matrix.row==directory and matrix.col==target %} aria-current="true"{% endif %}>{{ count }}</a>
+            {% else %}–{% endif %}</td>
+            {% endfor %}
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    </div>
+    <ol class="legend">{% for target in matrix.targets if target %}<li>{{ 'Project root' if target=='.' else target }}</li>{% endfor %}</ol>
+    <nav class="pager">
+        {% if matrix.rows>1 %}<a href="{{ url_for(link,**dict(grid,rows=matrix.rows-1)) }}">Previous rows</a>{% endif %}
+        {% if matrix.more_rows %}<a href="{{ url_for(link,**dict(grid,rows=matrix.rows+1)) }}">Next rows</a>{% endif %}
+        {% if matrix.cols>1 %}<a href="{{ url_for(link,**dict(grid,cols=matrix.cols-1)) }}">Previous columns</a>{% endif %}
+        {% if matrix.more_cols %}<a href="{{ url_for(link,**dict(grid,cols=matrix.cols+1)) }}">Next columns</a>{% endif %}
+    </nav>
+    {% if matrix.row %}
+    <section id="sites">
+        <h3>{{ 'Project root' if matrix.row=='.' else matrix.row }} → {{ 'Project root' if matrix.col=='.' else (matrix.col or 'Other') }}</h3>
+        {% for caller, ordinal, spelling, path, line, status, reason, target_path, target_id in matrix.sites %}
+        <article>
+            <strong>{{ spelling }}</strong> · {{ status }}
+            <p><a href="{{ url_for(link,scope=caller,call=ordinal,**navigation) }}">{{ path }}:{{ line }}</a>
+                {% if target_id %} → <a href="{{ url_for(link,scope=target_id,**navigation) }}">{{ target_path }}</a>{% endif %}</p>
+            <small>{{ reason }}</small>
+        </article>
+        {% else %}<p>No sites on this page.</p>{% endfor %}
+        <nav class="pager">
+        {% if matrix.site_page>1 %}<a href="{{ url_for(link,from_dir=matrix.row,to_dir=matrix.col,sites=matrix.site_page-1,_anchor='sites',**grid) }}">Previous sites</a>{% endif %}
+        {% if matrix.more_sites %}<a href="{{ url_for(link,from_dir=matrix.row,to_dir=matrix.col,sites=matrix.site_page+1,_anchor='sites',**grid) }}">Next sites</a>{% endif %}
+        </nav>
+    </section>
+    {% elif not matrix.counts %}<p>No recorded calls in this part of the matrix.</p>{% endif %}
+</section>

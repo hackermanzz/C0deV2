@@ -1,0 +1,70 @@
+{
+  "note": "Hand-written spec for both variants. The finding below is a stand-in; replace entry_id with the id the scanner assigns when replaying against a real scan.",
+  "finding": {
+    "id": "F0000000000000000",
+    "class": "csrf",
+    "entries": [
+      {
+        "id": "e1",
+        "kind": "wp_ajax",
+        "hook": "wp_ajax_cvm_toggle",
+        "route": null,
+        "methods": null,
+        "unauthenticated": false
+      }
+    ]
+  },
+  "spec": {
+    "template": "wp_ajax",
+    "entry_id": "e1",
+    "role": "administrator",
+    "action": "cvm_toggle",
+    "route": null,
+    "method": "POST",
+    "shortcode": null,
+    "nonce": null,
+    "params": [
+      {
+        "name": "value",
+        "value": "{{MARKER}}",
+        "location": "body"
+      }
+    ],
+    "fixtures": [
+      {
+        "kind": "set_option",
+        "name": "cvm_csrf_flag",
+        "key": null,
+        "value": "initial",
+        "value_type": "string",
+        "status": null
+      }
+    ],
+    "oracle": {
+      "kind": "state_change",
+      "compare_role": null,
+      "observe": {
+        "type": "option",
+        "name": "cvm_csrf_flag",
+        "key": null
+      }
+    },
+    "rationale": "Reproduce the finding with an inert marker."
+  },
+  "variants": {
+    "vulnerable": {
+      "file": "vulnerable/cvm-csrf.php",
+      "expected": {
+        "result": "confirmed",
+        "reason": "oracle_observed"
+      }
+    },
+    "sanitized": {
+      "file": "sanitized/cvm-csrf.php",
+      "expected": {
+        "result": "not_reproduced",
+        "reason": "oracle_silent"
+      }
+    }
+  }
+}

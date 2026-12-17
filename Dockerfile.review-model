@@ -1,0 +1,15 @@
+FROM python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1
+
+COPY docker/install-runtime.sh /tmp/install-runtime.sh
+RUN sh /tmp/install-runtime.sh model && rm /tmp/install-runtime.sh
+
+ADD --checksum=sha256:9dfd06783e12d2d03db426fa77497f380acea847b8b3ce1c24b9d6b11b401e9b https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-ubuntu-x64.tar.gz /tmp/llama.tar.gz
+RUN useradd --uid 10001 --no-create-home visor \
+    && install -d /opt/llama \
+    && tar -xzf /tmp/llama.tar.gz --strip-components=1 -C /opt/llama \
+    && rm /tmp/llama.tar.gz \
+    && install -d -m 0700 -o visor -g visor /run/codevisor-ai \
+    && /opt/llama/llama-server --version
+
+USER visor
+ENTRYPOINT ["sh", "-ec", "umask 077; rm -f /run/codevisor-ai/review.sock; exec /opt/llama/llama-server \"$@\"", "review-model"]

@@ -1,0 +1,284 @@
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /home/sean/hello.txt
+function name:  (null)
+number of ops:  16
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+   14     0  E >   INIT_STATIC_METHOD_CALL                                  'Route', 'group'
+          1        SEND_VAL_EX                                              <array>
+          2        DECLARE_LAMBDA_FUNCTION                          ~0      [0]
+   20     3        SEND_VAL_EX                                              ~0
+          4        DO_FCALL                                      0          
+   22     5        INIT_STATIC_METHOD_CALL                                  'Route', 'group'
+          6        SEND_VAL_EX                                              <array>
+          7        DECLARE_LAMBDA_FUNCTION                          ~2      [1]
+   24     8        SEND_VAL_EX                                              ~2
+          9        DO_FCALL                                      0          
+   26    10        INIT_STATIC_METHOD_CALL                                  'Route', 'group'
+         11        SEND_VAL_EX                                              <array>
+         12        DECLARE_LAMBDA_FUNCTION                          ~4      [2]
+   66    13        SEND_VAL_EX                                              ~4
+         14        DO_FCALL                                      0          
+   67    15      > RETURN                                                   1
+
+
+Dynamic Functions:
+Dynamic Function 0
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /home/sean/hello.txt
+function name:  {closure}
+number of ops:  21
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+   15     0  E >   INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+          1        SEND_VAL_EX                                              '%2F'
+          2        SEND_VAL_EX                                              <array>
+          3        DO_FCALL                                      0          
+   16     4        INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+          5        SEND_VAL_EX                                              '%2Fdatabase'
+          6        SEND_VAL_EX                                              <array>
+          7        DO_FCALL                                      0          
+   17     8        INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+          9        SEND_VAL_EX                                              '%2Fme'
+         10        SEND_VAL_EX                                              <array>
+         11        DO_FCALL                                      0          
+   18    12        INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+         13        SEND_VAL_EX                                              '%2Facount'
+         14        SEND_VAL_EX                                              <array>
+         15        DO_FCALL                                      0          
+   19    16        INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+         17        SEND_VAL_EX                                              '%2Ffinished'
+         18        SEND_VAL_EX                                              <array>
+         19        DO_FCALL                                      0          
+   20    20      > RETURN                                                   null
+
+End of Dynamic Function 0
+
+Dynamic Function 1
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /home/sean/hello.txt
+function name:  {closure}
+number of ops:  5
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+   23     0  E >   INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+          1        SEND_VAL_EX                                              '%2F%7Bmodule%7D'
+          2        SEND_VAL_EX                                              <array>
+          3        DO_FCALL                                      0          
+   24     4      > RETURN                                                   null
+
+End of Dynamic Function 1
+
+Dynamic Function 2
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /home/sean/hello.txt
+function name:  {closure}
+number of ops:  21
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+   27     0  E >   INIT_STATIC_METHOD_CALL                                  'Route', 'group'
+          1        SEND_VAL_EX                                              <array>
+          2        DECLARE_LAMBDA_FUNCTION                          ~0      [0]
+   32     3        SEND_VAL_EX                                              ~0
+          4        DO_FCALL                                      0          
+   34     5        INIT_STATIC_METHOD_CALL                                  'Route', 'group'
+          6        SEND_VAL_EX                                              <array>
+          7        DECLARE_LAMBDA_FUNCTION                          ~2      [1]
+   53     8        SEND_VAL_EX                                              ~2
+          9        DO_FCALL                                      0          
+   55    10        INIT_STATIC_METHOD_CALL                                  'Route', 'group'
+         11        SEND_VAL_EX                                              <array>
+         12        DECLARE_LAMBDA_FUNCTION                          ~4      [2]
+   58    13        SEND_VAL_EX                                              ~4
+         14        DO_FCALL                                      0          
+   60    15        INIT_STATIC_METHOD_CALL                                  'Route', 'group'
+         16        SEND_VAL_EX                                              <array>
+         17        DECLARE_LAMBDA_FUNCTION                          ~6      [3]
+   65    18        SEND_VAL_EX                                              ~6
+         19        DO_FCALL                                      0          
+   66    20      > RETURN                                                   null
+
+
+Dynamic Functions:
+Dynamic Function 0
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /home/sean/hello.txt
+function name:  {closure}
+number of ops:  17
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+   28     0  E >   INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+          1        SEND_VAL_EX                                              '%2F%7Bmodule%7D'
+          2        SEND_VAL_EX                                              <array>
+          3        DO_FCALL                                      0          
+   29     4        INIT_STATIC_METHOD_CALL                                  'Route', 'post'
+          5        SEND_VAL_EX                                              '%2F%7Bmodule%7D%2Fpost'
+          6        SEND_VAL_EX                                              <array>
+          7        DO_FCALL                                      0          
+   30     8        INIT_STATIC_METHOD_CALL                                  'Route', 'put'
+          9        SEND_VAL_EX                                              '%2F%7Bmodule%7D%2Fput%2F%7Bid%7D'
+         10        SEND_VAL_EX                                              <array>
+         11        DO_FCALL                                      0          
+   31    12        INIT_STATIC_METHOD_CALL                                  'Route', 'delete'
+         13        SEND_VAL_EX                                              '%2F%7Bmodule%7D%2Fdelete%2F%7Bid%7D'
+         14        SEND_VAL_EX                                              <array>
+         15        DO_FCALL                                      0          
+   32    16      > RETURN                                                   null
+
+End of Dynamic Function 0
+
+Dynamic Function 1
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /home/sean/hello.txt
+function name:  {closure}
+number of ops:  49
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+   35     0  E >   INIT_STATIC_METHOD_CALL                                  'Route', 'get'
+          1        SEND_VAL_EX                                              '%2Fbrowse%2F%7Bmodule_type%3F%7D'
+          2        SEND_VAL_EX                                              <array>
+          3        DO_FCALL                                      0          
+   36     4        INIT_STATIC_METHOD_CALL                                  'Route', 'get'
+          5        SEND_VAL_EX                                              '%2Fmodule%2Fview%2F%7Bid%7D'
+          6        SEND_VAL_EX                                              <array>
+          7        DO_FCALL                                      0          
+   38     8        INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+          9        SEND_VAL_EX                                              '%2Finstall%2Ftheme%2F%7Bid%7D'
+         10        SEND_VAL_EX                                              <array>
+         11        DO_FCALL                                      0          
+   39    12        INIT_STATIC_METHOD_CALL                                  'Route', 'post'
+         13        SEND_VAL_EX                                              '%2Finstall%2Fthemes'
+         14        SEND_VAL_EX                                              <array>
+         15        DO_FCALL                                      0          
+   41    16        INIT_STATIC_METHOD_CALL                                  'Route', 'post'
+         17        SEND_VAL_EX                                              '%2Finstall%2Fplugins'
+         18        SEND_VAL_EX                                              <array>
+         19        DO_FCALL                                      0          
+   42    20        INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+         21        SEND_VAL_EX                                              '%2Finstall%2Fplugin%2F%7Bid%7D'
+         22        SEND_VAL_EX                                              <array>
+         23        DO_FCALL                                      0          
+   44    24        INIT_STATIC_METHOD_CALL                                  'Route', 'post'
+         25        SEND_VAL_EX                                              '%2Fupdate%2Fthemes'
+         26        SEND_VAL_EX                                              <array>
+         27        DO_FCALL                                      0          
+   45    28        INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+         29        SEND_VAL_EX                                              '%2Fupdate%2Ftheme%2F%7Bid%7D'
+         30        SEND_VAL_EX                                              <array>
+         31        DO_FCALL                                      0          
+   47    32        INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+         33        SEND_VAL_EX                                              '%2Fupdate%2Fplugins'
+         34        SEND_VAL_EX                                              <array>
+         35        DO_FCALL                                      0          
+   48    36        INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+         37        SEND_VAL_EX                                              '%2Fupdate%2Fplugin%2F%7Bid%7D'
+         38        SEND_VAL_EX                                              <array>
+         39        DO_FCALL                                      0          
+   50    40        INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+         41        SEND_VAL_EX                                              '%2Fupgrade%2F%7Btype%7D'
+         42        SEND_VAL_EX                                              <array>
+         43        DO_FCALL                                      0          
+   52    44        INIT_STATIC_METHOD_CALL                                  'Route', 'get'
+         45        SEND_VAL_EX                                              '%2F'
+         46        SEND_VAL_EX                                              <array>
+         47        DO_FCALL                                      0          
+   53    48      > RETURN                                                   null
+
+End of Dynamic Function 1
+
+Dynamic Function 2
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /home/sean/hello.txt
+function name:  {closure}
+number of ops:  17
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+   56     0  E >   INIT_STATIC_METHOD_CALL                                  'Route', 'get'
+          1        SEND_VAL_EX                                              '%2Faccount'
+          2        SEND_VAL_EX                                              <array>
+          3        DO_FCALL                                      0  $0      
+          4        INIT_METHOD_CALL                                         $0, 'middleware'
+          5        SEND_VAL_EX                                              'auth%3Aapi'
+          6        SEND_VAL_EX                                              'scopes%3Aaccount%2Cpaid-extensions'
+          7        DO_FCALL                                      0          
+   57     8        INIT_STATIC_METHOD_CALL                                  'Route', 'get'
+          9        SEND_VAL_EX                                              '%2Fpurchase%2F%7Bid%7D'
+         10        SEND_VAL_EX                                              <array>
+         11        DO_FCALL                                      0  $2      
+         12        INIT_METHOD_CALL                                         $2, 'middleware'
+         13        SEND_VAL_EX                                              'auth%3Aapi'
+         14        SEND_VAL_EX                                              'scopes%3Aaccount%2Cpaid-extensions'
+         15        DO_FCALL                                      0          
+   58    16      > RETURN                                                   null
+
+End of Dynamic Function 2
+
+Dynamic Function 3
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /home/sean/hello.txt
+function name:  {closure}
+number of ops:  17
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+   61     0  E >   INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+          1        SEND_VAL_EX                                              '%2F'
+          2        SEND_VAL_EX                                              <array>
+          3        DO_FCALL                                      0          
+   62     4        INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+          5        SEND_VAL_EX                                              '%2Fadd'
+          6        SEND_VAL_EX                                              <array>
+          7        DO_FCALL                                      0          
+   63     8        INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+          9        SEND_VAL_EX                                              '%2Fadd%2Fcategory'
+         10        SEND_VAL_EX                                              <array>
+         11        DO_FCALL                                      0          
+   64    12        INIT_STATIC_METHOD_CALL                                  'Route', 'any'
+         13        SEND_VAL_EX                                              '%2Fsimple-save'
+         14        SEND_VAL_EX                                              <array>
+         15        DO_FCALL                                      0          
+   65    16      > RETURN                                                   null
+
+End of Dynamic Function 3
+
+End of Dynamic Function 2
+
+branch: #  0; line:    14-   67; sop:     0; eop:    15; out0:  -2
+path #1: 0, 
+branch: #  0; line:    15-   20; sop:     0; eop:    20; out0:  -2
+path #1: 0, 
+branch: #  0; line:    23-   24; sop:     0; eop:     4; out0:  -2
+path #1: 0, 
+branch: #  0; line:    27-   66; sop:     0; eop:    20; out0:  -2
+path #1: 0, 
+branch: #  0; line:    28-   32; sop:     0; eop:    16; out0:  -2
+path #1: 0, 
+branch: #  0; line:    35-   53; sop:     0; eop:    48; out0:  -2
+path #1: 0, 
+branch: #  0; line:    56-   58; sop:     0; eop:    16; out0:  -2
+path #1: 0, 
+branch: #  0; line:    61-   65; sop:     0; eop:    16; out0:  -2
+path #1: 0,

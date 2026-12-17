@@ -1,0 +1,31 @@
+{% import 'control_evidence.html' as evidence %}
+<section class="guide trace" aria-label="Variable reference graph">
+    <p class="kicker">Variable trace · {{ trace.steps|length }} occurrences</p>
+    <h2><code>{{ variable.name }}</code> in {{ name(scope) }}</h2>
+    <p>Each arrow links a source occurrence to its use. Select a block to read the surrounding code.</p>
+    <small>Only simple local assignments and matched positional calls are linked. Branches, aliases, dynamic dispatch and other expressions can interrupt the chain. A last reference does not prove where execution ends.</small>
+    {% if trace.limited or projection[0]=='1' %}<p class="notice">Partial graph. An indexing, file, recursion or step limit was reached.</p>{% endif %}
+    <ol class="trace-steps">
+        {% for point in trace.steps[:1] recursive %}
+        <li id="ref-{{ point.number }}">
+            {% if point.parent %}<div class="trace-edge"><a href="#ref-{{ point.parent }}">From {{ point.parent }}</a> ↓ {{ point.reason }}</div>{% endif %}
+            <a class="trace-card" href="{{ url_for(link,variable=point.id,**navigation) }}">
+                <strong>{{ point.number }} · {{ point.role }}</strong> · {{ point.scope_name }}
+                <small>{{ point.path }}:{{ point.span.start_line }}</small>
+                <code>{{ point.prefix }}<mark>{{ point.name }}</mark>{{ point.suffix }}</code>
+            </a>
+            {% if point.control %}
+            <div class="trace-control">
+                {{ evidence.status(point.control) }}
+                <a href="{{ url_for(link,control=point.control.id,**navigation) }}">{{ point.control.name }}</a>
+                · {{ origins[point.control.origin] }} · {{ evidence.usage(point.control) }}
+                {{ evidence.pattern(point.control, model) }}
+            </div>
+            {% endif %}
+            {% if point.issue %}<small>{{ point.issue }}</small>{% endif %}
+            {% if point.children %}<ol{% if point.children|length>1 %} class="fork"{% endif %}>{{ loop(point.children) }}</ol>{% endif %}
+        </li>
+        {% endfor %}
+    </ol>
+    {% if trace.steps|length==1 %}<p>No further linked occurrence was recorded for this selection.</p>{% endif %}
+</section>

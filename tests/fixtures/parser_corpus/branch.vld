@@ -1,0 +1,46 @@
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       branch.php
+function name:  (null)
+number of ops:  5
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+   10     0  E >   INIT_FCALL                                               'swatch'
+          1        SEND_VAL                                                 <true>
+          2        DO_FCALL                                      0  $0      
+          3        ECHO                                                     $0
+   11     4      > RETURN                                                   1
+
+Function swatch:
+Finding entry points
+Branch analysis from position: 0
+2 jumps found. (Code = 43) Position 1 = 2, Position 2 = 4
+Branch analysis from position: 2
+1 jumps found. (Code = 62) Position 1 = -2
+Branch analysis from position: 4
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       branch.php
+function name:  swatch
+number of ops:  6
+compiled vars:  !0 = $dark
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    2     0  E >   RECV                                             !0      
+    3     1      > JMPZ                                                     !0, ->4
+    4     2    > > RETURN                                                   'navy'
+    3     3*       JMP                                                      ->5
+    6     4    > > RETURN                                                   'sky'
+    8     5*     > RETURN                                                   null
+
+End of function swatch
+
+No syntax errors detected in branch.php
+branch: #  0; line:    10-   11; sop:     0; eop:     4; out0:  -2
+path #1: 0, 
+branch: #  0; line:     2-    3; sop:     0; eop:     1; out0:   2; out1:   4
+branch: #  2; line:     4-    4; sop:     2; eop:     2; out0:  -2
+branch: #  4; line:     6-    8; sop:     4; eop:     5
+path #1: 0, 2, 
+path #2: 0, 4, 

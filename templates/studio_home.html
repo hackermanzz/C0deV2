@@ -1,0 +1,66 @@
+{% extends 'studio_base.html' %}
+{% block content %}
+<main class="home">
+    <p class="kicker">PHP workspace</p>
+    <h1>{{ 'Submit a new revision' if prior else 'Start a review' }}</h1>
+    {% if prior %}
+    <p class="intro">The original {{ prior|studio_name }} stays available. <a href="{{ url_for('index') }}">Cancel</a></p>
+    {% else %}
+    <p class="intro">Start with an input, follow its path through the code or explore how directories connect.</p>
+    {% endif %}
+    <div class="start-grid">
+        <form id="submit-project" action="{{ url_for('resubmit',del_filename=prior) if prior else url_for('upload_file') }}" method="post" enctype="multipart/form-data" class="paper upload">
+            <label class="drop">
+                <input id="project-file" type="file" name="file" accept=".php,.zip" required>
+                {{ icon('upload') }}<strong id="chosen-name">Choose a file or drop it here</strong>
+                <span>PHP file or ZIP archive</span>
+            </label>
+            {% with picker_id='studio-model' %}{% include 'review_model_select.html' %}{% endwith %}
+            <label class="check"><input name="render_mode" type="checkbox" value="classic"> Also build classic diagrams</label>
+            <small>Studio draws only the selected view. Classic adds prebuilt route, scope and project graphs where supported.</small>
+            <button class="primary" type="submit">Analyze project {{ icon('arrow') }}</button>
+        </form>
+        <section class="sample">
+            <div class="sample-title"><span class="kicker">Try the workspace</span><span class="chip">Static only</span></div>
+            <h2>Explore a sample</h2>
+            <p>Inspect a header and follow a query parameter through a greeting. The sample creates a private revision.</p>
+            <div class="mini">{{ icon('file') }} Greeting.php</div>
+            <pre id="sample-code">&lt;?php
+function greeting() {
+    $name = $_SERVER['HTTP_X_NAME'];
+    if ($name) {
+        return welcome($name);
+    }
+    return 'Hello, guest';
+}
+
+function welcome($name) {
+    return 'Hello, ' . $name;
+}
+
+function home() {
+    $title = $_GET['title'];
+    echo $title;
+    return greeting();
+}</pre>
+            <button type="button" id="open-sample" data-upload="{{ url_for('upload_file') }}">Open sample {{ icon('arrow') }}</button>
+        </section>
+    </div>
+    {% if not prior %}{% include 'connect_accounts.html' %}{% endif %}
+    <p id="progress" role="status" hidden></p>
+    <noscript>Enable JavaScript to submit a file or use the sample.</noscript>
+    <section class="projects" id="projects"><h2>Saved revisions <span class="count">{{ projects|length }}</span></h2>
+        {% for name in projects %}
+        <div class="project">{{ icon('file') }}<a href="{{ url_for('studio_revision', filename=name) }}" title="{{ name }}">{{ name|studio_name }}</a>
+            <nav><a href="{{ url_for('explore_revision', filename=name) }}">Explore</a>
+                <a href="{{ url_for('index', resubmit=name) }}">Resubmit</a>
+                <a href="{{ url_for('compare_revision_review',filename=name) }}">Compare</a>
+                <form class="remove" action="{{ url_for('delete_file', filename=name) }}" method="post">
+                    <input type="hidden" name="request_token" value="{{ request_token() }}">
+                    <button type="submit" data-name="{{ name|studio_name }}">Delete</button>
+                </form>
+            </nav></div>
+        {% else %}<p>Your completed revisions will appear here in this browser session.</p>{% endfor %}
+    </section>
+</main>
+{% endblock %}

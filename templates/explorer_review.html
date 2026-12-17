@@ -1,0 +1,137 @@
+{% macro instruction_link(scope_id, point, path) -%}
+<a href="{{ url_for('view_graph_source', filename=filename, scope_id=scope_id, kind='instruction', source_index=point.index) }}">{{ path }}:{{ point.line }}</a>
+{%- endmacro %}
+
+<section id="explorer-review" class="review-panel" aria-labelledby="explorer-review-title">
+    <header class="review-heading">
+        <h2 id="explorer-review-title">Potential flow leads</h2>
+        <span class="flow-count">{{ lead_count }}{% if leads and leads.truncated %}+{% endif %}</span>
+    </header>
+    {% for message in get_flashed_messages(category_filter=['review']) %}
+    <p class="review-message" role="status">{{ message }}</p>
+    {% endfor %}
+    {% if not leads %}
+    <p>Saved flow leads are unavailable for this revision.</p>
+    {% elif not lead_count %}
+    <p>Zero potential flow leads in the supported patterns.</p>
+    {% if leads.coverage is undefined %}
+    <p>This saved result predates the coverage summary. Run review to count input references and eligible calls.</p>
+    {% endif %}
+    {% else %}
+    <p>These potential input-to-output paths need human review.</p>
+    {% endif %}
+    {% if review_pending %}
+    <p role="status">Review is running for this revision.</p>
+    {% elif model_status.state in ['complete', 'partial'] %}
+    <p role="status">{{ 'Local AI' if model_provider == 'Local model' else model_provider }} reviewed
+        {{ model_status.reviewed }} of {{ lead_count }} leads and {{ model_status.input_reviewed|default(0) }} input markers.</p>
+    {% elif model_status.state == 'unavailable' %}
+    <p role="status">{% if model_provider == 'Local model' %}The local AI review{% else %}{{ model_provider }} review{% endif %} was unavailable. The saved evidence is ready to inspect.</p>
+    {% elif model_status.state == 'disabled' %}
+    <p>Model review is disabled for this report.</p>
+    {% elif model_status.state in ['no_leads', 'no_evidence'] %}
+    <p>AI reviewed 0 records in this report.</p>
+    {% endif %}
+    {% if leads and leads.inputs is defined %}
+    <p><a href="{{ url_for('explore_input_map', filename=filename) }}">Open the input map</a> to inspect headers, request data, and other input markers.</p>
+    {% endif %}
+    {% if can_refresh_review and not review_pending %}
+    <form method="post" action="{{ url_for('prepare_revision_explorer', filename=filename, refresh_review=True) }}">
+        <input type="hidden" name="request_token" value="{{ request_token() }}">
+        <button type="submit">Run review for this revision</button>
+    </form>
+    {% endif %}
+    {% if leads and leads.coverage is defined %}
+    <section id="flow-coverage" aria-labelledby="flow-coverage-title">
+        <h3 id="flow-coverage-title">What the analyzer could inspect</h3>
+        <p>{{ leads.coverage.eligible_cross_file_calls }} of {{ leads.coverage.resolved_cross_file_calls }}
+            resolved cross-file calls qualified for value tracing.</p>
+        {% if leads.coverage.request_references %}
+        <p>Direct request-related PHP global references by distinct file and line</p>
+        <ul>
+            {% for name, count in leads.coverage.request_references.items() %}
+            <li><code>{{ name }}</code> · {{ count }}</li>
+            {% endfor %}
+        </ul>
+        {% else %}
+        <p>Zero direct request-related PHP global references recorded in the compiled listings.</p>
+        {% endif %}
+        <p>Framework input handlers, dynamic dispatch, and indirect reads need separate review.</p>
+    </section>
+    {% endif %}
+    {% if lead_items %}
+    <ol class="flow-leads">
+        {% for item in lead_items %}
+        <li>
+            <div class="flow-endpoints">
+                <div><strong>Input · {{ item.origin.label }}</strong>
+                    {{ instruction_link(item.origin.scope_id|default(item.scope_id), item.origin, item.origin.path|default(item.path)) }}</div>
+                <div><strong>Output · {{ item.sink.label }}</strong>
+                    {{ instruction_link(item.sink.scope_id|default(item.scope_id), item.sink, item.sink.path|default(item.path)) }}</div>
+            </div>
+            <p>{{ item.reason }}</p>
+            {% if item.ai_guidance %}
+            <p><strong>AI review focus</strong> {{ item.ai_guidance }}</p>
+            {% endif %}
+            <p><a href="{{ url_for('explore_revision', filename=filename, scope=item.scope_id, _anchor='explorer-review') }}">Explore scope</a></p>
+            <details>
+                <summary>Show evidence steps</summary>
+                <ol>
+                    {% for step in item.steps %}
+                    <li><code>{{ step.label }}</code>
+                        {% if step.span %}{{ instruction_link(step.scope_id|default(item.scope_id), step, step.path|default(item.path)) }}{% endif %}
+                        <span>{{ step.reason }}</span></li>
+                    {% endfor %}
+                </ol>
+            </details>
+        </li>
+        {% endfor %}
+    </ol>
+    {% endif %}
+    {% if lead_page > 1 or has_next_lead_page %}
+    <nav class="pager" aria-label="Flow lead pages">
+        {% if lead_page > 1 %}<a href="{{ url_for('explore_revision', filename=filename, scope=selected.id, q=query, file=file_filter, page=results.page, lead_page=lead_page-1, _anchor='explorer-review') }}">Previous leads</a>{% endif %}
+        {% if has_next_lead_page %}<a href="{{ url_for('explore_revision', filename=filename, scope=selected.id, q=query, file=file_filter, page=results.page, lead_page=lead_page+1, _anchor='explorer-review') }}">Next leads</a>{% endif %}
+    </nav>
+    {% endif %}
+    {% if leads and leads.limitations %}
+    <details class="flow-limitations">
+        <summary>Analysis limitations</summary>
+        <ul>{% for limitation in leads.limitations %}<li>{{ limitation }}</li>{% endfor %}</ul>
+    </details>
+    {% endif %}
+    <details class="model-review"{% if suggestions %} open{% endif %}>
+        <summary>Manual review exchange and saved suggestions</summary>
+    <section aria-labelledby="model-review-title">
+        <h3 id="model-review-title">Model review for {{ selected.name }}</h3>
+        <p>Use this scope's saved evidence with a model you choose. The packet describes the JSON format for a suggestion.</p>
+        <div class="packet-downloads">
+            <a href="{{ url_for('download_explorer_packet', filename=filename, scope_id=selected.id) }}">Download evidence JSON</a>
+            <a href="{{ url_for('download_explorer_packet', filename=filename, scope_id=selected.id, source=1) }}">Download with source excerpts</a>
+        </div>
+        <details>
+            <summary>Import a model suggestion</summary>
+            <form method="post" action="{{ url_for('import_explorer_suggestion', filename=filename, scope_id=selected.id) }}">
+                <input type="hidden" name="request_token" value="{{ request_token() }}">
+                <label for="model-suggestion">Suggestion JSON for {{ selected.name }}</label>
+                <textarea id="model-suggestion" name="suggestion" rows="6" maxlength="9000" required></textarea>
+                <button type="submit">Save for review</button>
+            </form>
+        </details>
+        {% if suggestions is none %}<p>Saved model suggestions are unavailable.</p>{% endif %}
+        {% if suggestions %}
+        <ul class="flow-leads">
+            {% for note in suggestions %}
+            <li><strong>Model suggestion · Review required</strong>
+                <p>{{ note.note }}</p>
+                <p>Suggested origin {{ instruction_link(note.origin.scope_id, {'index': note.origin.index, 'line': note.origin.span.start_line}, note.origin.path) }}</p>
+                <p>Suggested output {{ instruction_link(note.anchor.scope_id, {'index': note.anchor.index, 'line': note.anchor.span.start_line}, note.anchor.path) }}</p>
+                <p><strong>Uncertainty</strong> {{ note.uncertainty }}</p>
+                <p><strong>Remediation</strong> {{ note.remediation }}</p>
+            </li>
+            {% endfor %}
+        </ul>
+        {% endif %}
+    </section>
+    </details>
+</section>

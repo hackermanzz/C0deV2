@@ -1,0 +1,35 @@
+<section class="guide" aria-label="Guided flow">
+{% if not flow %}
+    <h2>No supported flow leads</h2>
+    <p>Input markers can still be present. Review them in <a href="{{ url_for(link,view='source',**context) }}">Source</a>. Indirect reads, dynamic calls and unsupported instructions can interrupt a trace.</p>
+{% else %}
+    {% if separate_lead %}<p class="notice">No recorded path matched the previous selection. This is the first separate lead in the revision.</p>{% endif %}
+    <form method="get" class="lead-picker">
+        <input type="hidden" name="view" value="flow">
+        {% for key,value in navigation.items() if key != 'filename' and value %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}
+        <label for="lead">Revision leads · {{ lead_count }}{{ '+' if lead_limited }}</label>
+        <select id="lead" name="lead">
+            {% for path in paths %}
+            <option value="{{ loop.index }}"{% if loop.index==lead_number %} selected{% endif %}>{{ loop.index }} · {{ path.origin.path|default(path.path) }}:{{ path.origin.line }} → {{ path.sink.path|default(path.path) }}:{{ path.sink.line }}</option>
+            {% endfor %}
+        </select>
+        <button>Show path</button>
+    </form>
+    <p>{{ flow.reason }} This is a possible path. Runtime reachability is unverified.</p>
+    <nav class="steps" aria-label="Flow steps">
+        {% for point in flow.steps %}
+        <a href="{{ url_for(link,view='flow',lead=lead_number,step=loop.index,**navigation) }}" title="{{ point.label }}"{% if loop.index==step_number %} aria-current="step"{% endif %}>{{ loop.index }}</a>
+        {% endfor %}
+    </nav>
+    <article>
+        <p class="kicker">Step {{ step_number }} of {{ flow.steps|length }} · {{ 'Input' if step_number==1 else ('Output' if step_number==flow.steps|length else 'Transfer') }}</p>
+        <h2>{{ step.label }}</h2>
+        <p>{{ step.reason }}</p>
+        {% if not anchor %}<p class="notice">No verified source line is available for this instruction.</p>{% endif %}
+    </article>
+    <nav class="pager">
+        {% if step_number>1 %}<a href="{{ url_for(link,view='flow',lead=lead_number,step=step_number-1,**navigation) }}">← Previous step</a>{% endif %}
+        {% if step_number<flow.steps|length %}<a href="{{ url_for(link,view='flow',lead=lead_number,step=step_number+1,**navigation) }}">Next step →</a>{% endif %}
+    </nav>
+{% endif %}
+</section>

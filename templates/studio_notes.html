@@ -1,0 +1,34 @@
+<section id="scope-notes">
+    <h3>Scope notes <span class="count">{{ notes|length if notes is not none else '–' }}</span></h3>
+    {% if notes is none %}<p>Notes are unavailable.</p>
+    {% else %}
+    {% if anchor %}
+    <details class="write-note"{% if not notes %} open{% endif %}>
+        <summary>Add note · {{ note_anchor.split(':')[0] }}{% if mode!='blocks' %} L{{ anchor.span.start_line }}{% endif %}</summary>
+        <form action="{{ url_for('add_revision_review_note',filename=filename, **selection) }}" method="post">
+            <input type="hidden" name="studio" value="1">
+            <input type="hidden" name="request_token" value="{{ request_token() }}">
+            <input type="hidden" name="scope_id" value="{{ scope.id }}">
+            <input type="hidden" name="note_id" value="{{ note_id }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="anchor" value="{{ note_anchor }}">
+            <textarea name="note" aria-label="Review note" placeholder="What needs review?" rows="3" maxlength="2000" required></textarea>
+            <details><summary>Uncertainty and remediation</summary>
+                <textarea name="uncertainty" aria-label="Uncertainty" placeholder="What remains unclear?" maxlength="1000"></textarea>
+                <textarea name="remediation" aria-label="Remediation" placeholder="Suggested change" maxlength="2000"></textarea>
+            </details>
+            <button type="submit">Save note</button>
+        </form>
+    </details>
+    {% endif %}
+    <div class="saved-notes">
+    {% for note in notes|reverse %}
+        <article><a href="{{ url_for('view_note_source',filename=filename,note_id=note.id) }}">{{ 'Model suggestion' if note.provenance=='model' else 'Note' }} · L{{ note.anchor.span.start_line }}</a>
+            <p>{{ note.note }}</p>
+            {% if note.uncertainty %}<small>Uncertainty · {{ note.uncertainty }}</small>{% endif %}
+            {% if note.remediation %}<small>Remediation · {{ note.remediation }}</small>{% endif %}
+        </article>
+    {% endfor %}
+    </div>
+    {% endif %}
+</section>

@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="codevisor-request-token" content="{{ request_token() }}">
+    {% if prepare_state == 'pending' or review_pending %}<meta http-equiv="refresh" content="3">{% endif %}
+    <title>Explore revision</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='explore_revision.css') }}">
+    <script defer src="{{ url_for('static', filename='explore_revision.js') }}"></script>
+    <script src="{{ url_for('static',filename='palette.js') }}"></script>
+    <link rel="stylesheet" href="{{ url_for('static',filename='palette.css') }}">
+</head>
+<body>
+{% macro scope_ref(scope) -%}
+<a class="scope-ref" href="{{ url_for('explore_revision', filename=filename, q=query, file=file_filter, scope=scope.id) }}">{{ scope_name(scope) }}</a>
+<span class="scope-ref-meta">{{ scope.path }}{% if scope.line is not none %}:{{ scope.line }}{% endif %}</span>
+{%- endmacro %}
+{% macro scope_name(scope) -%}
+{{ scope.path.rsplit('/', 1)[-1] if scope.kind == 'file' else scope.name }}
+{%- endmacro %}
+<main class="explore" data-revision="{{ filename }}">
+    <header class="page-head">
+        <div><p class="eyebrow">Revision explorer</p><h1>Explore relationships</h1>
+        <p class="revision-name"><span>Revision</span> <code>{{ filename }}</code></p></div>
+        <nav aria-label="Revision views">
+            <a href="{{ url_for('index') }}">Home</a>
+            <a href="{{ url_for('studio_revision', filename=filename, scope=selected.id if selected else None) }}">Studio</a>
+            <a href="{{ url_for('view_graph', filename=filename) }}">Route map</a>
+            <a href="{{ url_for('explore_input_map', filename=filename) }}">Input map</a>
+            {% if selected %}<a class="selected-shortcut" href="#selected-scope">Jump to selected scope</a>{% endif %}
+        </nav>
+    </header>
+
+    {% if prepare_state in ['unavailable', 'pending', 'failed'] or not available %}
+    <section class="notice notice-warn" aria-labelledby="unavailable-title">
+        {% if prepare_state == 'pending' %}
+        <h2 id="unavailable-title">Preparing relationship index</h2><p>This revision’s Explore index is being prepared. This page will check again shortly.</p>
+        <p><a href="{{ url_for('explore_revision', filename=filename, q=query, file=file_filter, scope=selected.id if selected else '') }}">Refresh status</a></p>
+        {% elif prepare_state == 'failed' %}
+        <h2 id="unavailable-title">Relationship index preparation failed</h2><p>Explore could not prepare an index for this revision. You can retry preparation or use the legacy line graph.</p>
+        <form method="post" action="{{ url_for('prepare_revision_explorer', filename=filename) }}"><input type="hidden" name="request_token" value="{{ request_token() }}"><button type="submit">Retry index preparation</button></form>
+        {% elif prepare_state == 'unavailable' %}
+        <h2 id="unavailable-title">Relationship index unavailable</h2>
+        <p>This older revision has no Explore index. Resubmit the project to create a new revision with current relationship evidence, or use the legacy line graph if it is available.</p>
+        <p><a href="{{ url_for('index') }}">Go to upload page to resubmit</a></p>
+        {% else %}
+        <h2 id="unavailable-title">Relationship index unavailable</h2><p>This revision does not have a usable Explore index. Use the legacy line graph if it is available.</p>
+        {% endif %}
+        {% if prepare_state == 'available' %}<form method="post" action="{{ url_for('prepare_revision_explorer', filename=filename) }}"><input type="hidden" name="request_token" value="{{ request_token() }}"><button type="submit">Prepare Explore index</button></form>{% endif %}
+        <p><a href="{{ url_for('view_graph', filename=filename) }}">Open route map</a></p>
+    </section>
+    {% else %}
+    {% if inputs.total %}
+    <section class="input-start" aria-label="Potentially untrusted inputs">
+        <strong>Start with potentially untrusted input</strong>
+        <a href="{{ url_for('explore_input_map', filename=filename) }}">{{ inputs.total }} potential input marker{{ 's' if inputs.total != 1 }}</a>
+        {% if inputs.headers %}<a href="{{ url_for('explore_input_map', filename=filename, category='headers') }}">{{ inputs.headers }} HTTP header marker{{ 's' if inputs.headers != 1 }}</a>{% endif %}
+        {% if inputs.flagged %}<a class="flagged" href="{{ url_for('explore_input_map', filename=filename, focus='flagged') }}">{{ inputs.flagged }} flagged by AI</a>{% endif %}
+    </section>
+    {% endif %}
+    <div class="layout">
+        <aside class="scope-panel" aria-label="Scope search and selection">
+            <div class="panel-title"><div><h2>Scopes</h2><p>{{ counts.scopes }} scopes · {{ counts.files }} files</p></div></div>
+            <form class="search-form" method="get" action="{{ url_for('explore_revision', filename=filename) }}">
+                <input type="hidden" name="scope" value="{{ selected.id if selected else '' }}">
+                <label for="scope-query">Search scopes</label>
+                <input id="scope-query" name="q" type="search" maxlength="160" value="{{ query }}" placeholder="Name or path">
+                <label for="file-filter">Exact file path <span class="optional">optional</span></label>
+                <input id="file-filter" name="file" type="text" value="{{ file_filter }}" placeholder="src/Handler.php">
+                <button type="submit">Find scopes</button>
+                {% if query or file_filter %}
+                <a href="{{ url_for('explore_revision', filename=filename, scope=selected.id if selected else None) }}">Clear filters</a>
+                {% endif %}
+            </form>
+            <section class="pins" aria-labelledby="pins-title">
+                <div class="section-heading"><h3 id="pins-title">Quick pins</h3><span class="quiet">This browser</span></div>
+                <p class="pin-empty" data-pin-empty>Pinned scopes appear here.</p>
+                <ul class="pin-list" data-pin-list aria-live="polite"></ul>
+            </section>
+            <section class="scope-results" aria-labelledby="scope-results-title">
+                <div class="section-heading"><h3 id="scope-results-title">Matching scopes</h3><span class="quiet">Page {{ results.page }}</span></div>
+                {% if results['items'] %}<ul class="scope-list">
+                    {% for item in results['items'] %}
+                    <li><a class="scope-choice{% if selected and item.id == selected.id %} is-current{% endif %}" href="{{ url_for('explore_revision', filename=filename, q=query, file=file_filter, scope=item.id) }}">
+                        <strong>{{ scope_name(item) }}</strong><span class="scope-meta">{{ item.kind }} · {{ item.path }}{% if item.line is not none %}:{{ item.line }}{% endif %}</span>
+                    </a></li>
+                    {% endfor %}
+                </ul>{% else %}
+                <p class="empty">{% if query or file_filter %}No scopes match these filters.{% else %}No scopes are indexed for this revision.{% endif %}</p>
+                {% endif %}
+                <div class="pager" aria-label="Scope pages">
+                    {% if results.page > 1 %}<a href="{{ url_for('explore_revision', filename=filename, q=query, file=file_filter, scope=selected.id if selected else '', page=results.page-1) }}">Previous</a>{% endif %}
+                    {% if results.has_next %}<a href="{{ url_for('explore_revision', filename=filename, q=query, file=file_filter, scope=selected.id if selected else '', page=results.page+1) }}">Next</a>{% endif %}
+                </div>
+            </section>
+        </aside>
+
+        <section class="relationship-panel" id="selected-scope" aria-label="Selected scope relationships">
+            {% if selected %}
+            <header class="selected-head">
+                <div><p class="eyebrow">Selected scope · {{ selected.kind }}</p><h2>{{ scope_name(selected) }}</h2>
+                <p class="selected-path"><code>{{ selected.path }}</code>{% if selected.line is not none %}<span>Line {{ selected.line }}</span>{% endif %}</p></div>
+                <div class="selected-actions">
+                    <button type="button" class="pin-button" data-pin-button data-scope-id="{{ selected.id }}" data-scope-name="{{ scope_name(selected) }}" data-scope-path="{{ selected.path }}" data-scope-line="{{ selected.line if selected.line is not none else '' }}">Pin scope</button>
+                    <a href="{{ url_for('explore_revision', filename=filename, q=query, file=selected.path, scope=selected.id) }}">Filter to this file</a>
+                    {% if selected.has_source %}<a href="{{ url_for('view_graph_source', filename=filename, scope_id=selected.id, kind='declaration') }}">Open declaration source</a>{% else %}<span class="quiet">Declaration source unavailable</span>{% endif %}
+                    <a href="{{ url_for('view_graph', filename=filename, func_id=selected.id) }}">Legacy line graph</a>
+                    <a href="{{ url_for('view_revision_review', filename=filename, scope=selected.id) }}">Review scope</a>
+                    <a href="#explorer-review">Review leads{% if lead_count %} ({{ lead_count }}{% if leads.truncated %}+{% endif %}){% endif %}</a>
+                </div>
+            </header>
+
+            <div class="relationship-columns">
+            <section class="edge-section" aria-labelledby="incoming-title">
+                <div class="edge-heading"><div><p class="eyebrow">Incoming</p><h3 id="incoming-title">Calls into this scope</h3></div><span class="page-label">Page {{ incoming.page }}</span></div>
+                {% if incoming['items'] %}<ol class="edge-list">
+                {% for call in incoming['items'] %}
+                    <li class="edge-card"><div class="edge-direction"><span class="edge-scope">{{ scope_ref(call.caller) }}</span><b aria-label="calls into">→</b><span class="edge-scope">{{ scope_ref(selected) }}</span></div>
+                        <p class="edge-source"><code>{{ call.spelling }}</code><span>Call at {{ call.caller.path }}:{{ call.line }}</span></p>
+                        <div class="edge-foot"><span class="status status-{{ call.status }}">{{ call.status }}</span>{% if call.reason %}<span>{{ call.reason }}</span>{% endif %}
+                            <a href="{{ url_for('view_graph_source', filename=filename, scope_id=call.caller.id, kind='call', source_index=call.ordinal) }}">Open call source · line {{ call.line }}</a></div>
+                    </li>
+                {% endfor %}</ol>{% else %}<p class="empty">No incoming call candidates are recorded for this scope.</p>{% endif %}
+                <div class="pager">{% if incoming.page > 1 %}<a href="{{ url_for('explore_revision', filename=filename, q=query, file=file_filter, scope=selected.id, incoming_page=incoming.page-1, outgoing_page=outgoing.page) }}#incoming-title">Previous incoming</a>{% endif %}{% if incoming.has_next %}<a href="{{ url_for('explore_revision', filename=filename, q=query, file=file_filter, scope=selected.id, incoming_page=incoming.page+1, outgoing_page=outgoing.page) }}#incoming-title">Next incoming</a>{% endif %}</div>
+            </section>
+
+            <section class="edge-section" aria-labelledby="outgoing-title">
+                <div class="edge-heading"><div><p class="eyebrow">Outgoing</p><h3 id="outgoing-title">Calls from this scope</h3></div><span class="page-label">Page {{ outgoing.page }}</span></div>
+                {% if outgoing['items'] %}<ol class="edge-list">
+                {% for call in outgoing['items'] %}
+                    <li class="edge-card"><div class="edge-direction"><span class="edge-scope">{{ scope_ref(selected) }}</span>{% if call.status == 'ambiguous' %}<span class="ambiguous-label">Possible targets (ambiguous)</span>{% else %}<b aria-label="calls to">→</b><span class="edge-scope">{% if call.target %}{{ scope_ref(call.target) }}{% else %}Unresolved target{% endif %}</span>{% endif %}</div>
+                        <p class="edge-source"><code>{{ call.spelling }}</code><span>Call at {{ call.caller.path }}:{{ call.line }}</span></p>
+                        {% if call.status == 'ambiguous' and call.candidates %}<div class="candidate-list"><strong>Possible scopes{% if call.candidate_count %} ({{ call.candidate_count }}){% endif %}; no target was selected</strong><ul>{% for candidate in call.candidates %}<li>{{ scope_ref(candidate) }}</li>{% endfor %}</ul></div>{% endif %}
+                        <div class="edge-foot"><span class="status status-{{ call.status }}">{{ call.status }}</span>{% if call.reason %}<span>{{ call.reason }}</span>{% endif %}
+                            <a href="{{ url_for('view_graph_source', filename=filename, scope_id=call.caller.id, kind='call', source_index=call.ordinal) }}">Open call source · line {{ call.line }}</a></div>
+                    </li>
+                {% endfor %}</ol>{% else %}<p class="empty">No outgoing calls are recorded for this scope.</p>{% endif %}
+                <div class="pager">{% if outgoing.page > 1 %}<a href="{{ url_for('explore_revision', filename=filename, q=query, file=file_filter, scope=selected.id, incoming_page=incoming.page, outgoing_page=outgoing.page-1) }}#outgoing-title">Previous outgoing</a>{% endif %}{% if outgoing.has_next %}<a href="{{ url_for('explore_revision', filename=filename, q=query, file=file_filter, scope=selected.id, incoming_page=incoming.page, outgoing_page=outgoing.page+1) }}#outgoing-title">Next outgoing</a>{% endif %}</div>
+            </section>
+            </div>
+            {% include 'explorer_review.html' %}
+            {% else %}
+            <section class="notice"><p class="eyebrow">Choose a scope</p><h2>Select a scope to inspect its relationships</h2><p>Search by name or path, or filter to an exact file. The list stays paginated so large revisions remain readable.</p></section>
+            {% endif %}
+        </section>
+    </div>
+    {% endif %}
+</main>
+</body>
+</html>

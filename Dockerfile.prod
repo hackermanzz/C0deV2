@@ -1,0 +1,70 @@
+ARG PYTHON_IMAGE=python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1
+
+FROM ${PYTHON_IMAGE} AS vld
+COPY docker/install-runtime.sh /tmp/install-runtime.sh
+RUN sh /tmp/install-runtime.sh build
+
+FROM ${PYTHON_IMAGE} AS redis
+COPY docker/install-runtime.sh /tmp/install-runtime.sh
+RUN sh /tmp/install-runtime.sh redis \
+    && useradd --uid 10001 --no-create-home visor \
+    && install -d -m 0700 -o visor -g visor /run/codevisor /var/lib/codevisor-redis \
+    && python -m pip uninstall -y pip setuptools wheel \
+    && rm /tmp/install-runtime.sh
+USER visor
+CMD ["redis-server", "--port", "0", "--unixsocket", "/run/codevisor/redis.sock", "--unixsocketperm", "700", "--dir", "/var/lib/codevisor-redis", "--appendonly", "yes", "--appendfsync", "always", "--maxmemory", "96mb", "--maxmemory-policy", "noeviction"]
+
+FROM ${PYTHON_IMAGE} AS review-broker
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+RUN useradd --uid 10001 --no-create-home visor && install -d -m 0700 -o visor -g visor /run/codevisor-cloud
+COPY review_protocol.py review_broker.py codex_link.py claude_link.py triage_protocol.py summary_protocol.py confirm_protocol.py confirm_link.py ./
+USER visor
+CMD ["python", "-m", "review_broker"]
+
+FROM ${PYTHON_IMAGE} AS codevisor
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 XDG_CACHE_HOME=/tmp/codevisor-cache
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir --no-deps --only-binary=:all: -r requirements.txt && pip check
+RUN useradd --create-home --uid 10001 visor \
+    && install -d -m 0700 -o visor -g visor uploads/user_upload
+USER visor
+
+FROM scratch AS source
+COPY *.py /app/
+COPY templates/ /app/templates/
+COPY static/ /app/static/
+COPY docker/*.sh /app/docker/
+
+FROM codevisor AS web
+ENV CODEVISOR_ISOLATED_WORKER=1
+COPY --from=source /app /app
+EXPOSE 5000
+CMD ["sh", "docker/start-web.sh"]
+
+FROM codevisor AS native
+USER root
+COPY docker/install-runtime.sh docker/graphviz.sh /tmp/
+RUN sh /tmp/install-runtime.sh worker \
+    && install -m 0755 /tmp/graphviz.sh /usr/local/bin/codevisor-graphviz \
+    && ln -s codevisor-graphviz /usr/local/bin/dot \
+    && ln -s codevisor-graphviz /usr/local/bin/neato \
+    && rm /tmp/install-runtime.sh /tmp/graphviz.sh
+COPY --from=vld /usr/lib/php/20220829/vld.so /usr/lib/php/20220829/vld.so
+COPY --from=vld /etc/php/8.2/cli/conf.d/30-vld.ini /etc/php/8.2/cli/conf.d/30-vld.ini
+RUN php --ri vld > /dev/null
+
+FROM native AS worker
+COPY --from=source /app /app
+USER visor
+CMD ["sh", "docker/start-worker.sh"]
+
+FROM native AS standalone
+COPY docker/install-runtime.sh /tmp/install-runtime.sh
+RUN sh /tmp/install-runtime.sh redis && rm /tmp/install-runtime.sh
+COPY --from=source /app /app
+COPY tests/ tests/
+USER visor
+EXPOSE 5000
+CMD ["sh", "docker/start.sh"]

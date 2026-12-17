@@ -1,0 +1,455 @@
+"""Host-side test harness for one confirmation spec (stdlib only, duck-typed sandbox).
+
+`run_test(sandbox, spec, finding, run_id)` expands the spec's placeholders with per-run values, creates
+the fixtures and sessions, sends a control request and the marker request through the sandbox's runner,
+and lets confirm_oracles decide. Values never enter PHP source: every wp_eval receives them as a JSON
+payload on stdin and the PHP below is constant.
+"""
+
+import json
+import os
+import re
+import secrets
+import urllib.parse
+import subprocess
+
+import confirm_oracles
+import confirm_protocol
+
+MU_PLUGIN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "docker", "confirm", "mu-plugins")
+
+SCRATCH_DIR = "/tmp/cvm-scratch"
+PROBE_LOG = "/tmp/cvm-probe.log"
+PHP_ERROR_LOG = "/tmp/cvm-php-errors.log"
+LISTENER_URL = "http://cvm-listener:8080/"
+EVIDENCE_BODY_CAP = 256 * 1024
+EVIDENCE_LOG_CAP = 1024 * 1024
+RESULT_TAG = "@@CVM@@"
+
+PHP_SCRATCH = r"""
+$p = json_decode(stream_get_contents(STDIN), true);
+if (!is_dir($p['dir'])) { mkdir($p['dir'], 0777, true); }
+chmod($p['dir'], 0777);
+foreach ($p['files'] as $f) { file_put_contents($f['path'], $f['content']); chmod($f['path'], 0644); }
+echo "@@CVM@@" . json_encode(['ok' => true]);
+"""
+
+PHP_FIXTURES = r"""
+$p = json_decode(stream_get_contents(STDIN), true);
+kses_remove_filters();
+$coerce = function ($v, $t) {
+    if ($t === 'int') { return (int) $v; }
+    if ($t === 'bool') { return $v === 'true'; }
+    if ($t === 'json') { return json_decode($v, true); }
+    return $v;
+};
+$out = array();
+foreach ($p['fixtures'] as $f) {
+    $row = array('kind' => $f['kind']);
+    if ($f['kind'] === 'create_post' || $f['kind'] === 'create_protected_post') {
+        $post = array('post_title' => 'cvm fixture', 'post_content' => $f['value'], 'post_type' => 'post',
+                      'post_status' => $f['kind'] === 'create_post' ? $f['status'] : 'publish');
+        if ($f['kind'] === 'create_protected_post') { $post['post_password'] = $f['password']; }
+        $row['id'] = wp_insert_post(wp_slash($post), true);
+        if (is_wp_error($row['id'])) { $row['id'] = null; } else { $row['path'] = wp_make_link_relative(get_permalink($row['id'])); }
+    } elseif ($f['kind'] === 'set_option') {
+        update_option($f['name'], $coerce($f['value'], $f['value_type']));
+        $row['name'] = $f['name'];
+    } elseif ($f['kind'] === 'update_option_key') {
+        $cur = get_option($f['name']);
+        if (!is_array($cur)) { $cur = array(); }
+        $cur[$f['key']] = $coerce($f['value'], $f['value_type']);
+        update_option($f['name'], $cur);
+        $row['name'] = $f['name'];
+        $row['key'] = $f['key'];
+    }
+    $out[] = $row;
+}
+echo "@@CVM@@" . json_encode($out);
+"""
+
+PHP_SESSIONS = r"""
+$p = json_decode(stream_get_contents(STDIN), true);
+$out = array();
+foreach ($p['sessions'] as $s) {
+    $uid = (int) $s['user'];
+    $cookies = array();
+    if ($uid > 0) {
+        $exp = time() + DAY_IN_SECONDS;
+        $token = WP_Session_Tokens::get_instance($uid)->create($exp);
+        $cookies[AUTH_COOKIE] = wp_generate_auth_cookie($uid, $exp, 'auth', $token);
+        $cookies[LOGGED_IN_COOKIE] = wp_generate_auth_cookie($uid, $exp, 'logged_in', $token);
+        $_COOKIE[LOGGED_IN_COOKIE] = $cookies[LOGGED_IN_COOKIE];
+    } else {
+        unset($_COOKIE[LOGGED_IN_COOKIE]);
+    }
+    wp_set_current_user($uid);
+    $nonces = array();
+    foreach ($s['actions'] as $action) { $nonces[$action] = wp_create_nonce($action); }
+    $out[$s['role']] = array('cookies' => $cookies, 'nonces' => $nonces);
+}
+echo "@@CVM@@" . json_encode($out);
+"""
+
+PHP_OBSERVE = r"""
+$p = json_decode(stream_get_contents(STDIN), true);
+global $wpdb;
+if ($p['type'] === 'option') {
+    $v = get_option($p['name']);
+} elseif ($p['type'] === 'option_key') {
+    $opt = get_option($p['name']);
+    $v = (is_array($opt) && array_key_exists($p['key'], $opt)) ? $opt[$p['key']] : null;
+} else {
+    $v = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type <> 'revision' AND post_status <> 'auto-draft'");
+}
+echo "@@CVM@@" . json_encode(array('v' => $v));
+"""
+
+
+class HarnessFailure(Exception):
+    """Raised inside a run for an outcome that is already a (result, reason)."""
+
+    def __init__(self, result, reason, detail):
+        super().__init__(detail)
+        self.result, self.reason, self.detail = result, reason, detail
+
+
+def _eval_json(sandbox, php, payload):
+    output = sandbox.wp_eval(php, payload)
+    index = (output or "").rfind(RESULT_TAG)
+    if index < 0:
+        raise HarnessFailure("harness_error", "sandbox_failed", "wp eval gave no result: %s" % (output or "")[:200])
+    try:
+        return json.loads(output[index + len(RESULT_TAG):].strip().splitlines()[0])
+    except (ValueError, IndexError):
+        raise HarnessFailure("harness_error", "invalid_response", "wp eval result was not JSON")
+
+
+def new_token():
+    return "cvm" + secrets.token_hex(8)
+
+
+def build_values(token, files=True):
+    """Placeholder expansion for one token. File paths use their own random names, never the token."""
+    values = {
+        "MARKER": token,
+        "MARKER_TAG": "<cvm-%s></cvm-%s>" % (token[3:], token[3:]),
+        "MARKER_SQL": "%s'/*%s*/" % (token, token),
+        "MARKER_URL": LISTENER_URL + token,
+        "MARKER_SERIALIZED": 'O:%d:"Cvm_%s":0:{}' % (len(token) + 4, token),
+    }
+    values["MARKER_FILE"] = "%s/r%s.txt" % (SCRATCH_DIR, secrets.token_hex(6))
+    values["MARKER_WRITE"] = "%s/w%s.out" % (SCRATCH_DIR, secrets.token_hex(6))
+    return values
+
+
+def expand(text, values):
+    if not isinstance(text, str):
+        return text
+    return confirm_protocol.PLACEHOLDER.sub(lambda match: values.get(match.group(1), match.group(0)), text)
+
+
+def shortcode_markup(tag, attributes):
+    """[tag name="value"] with values escaped so they cannot close the quote or the shortcode."""
+    parts = [tag]
+    for name, value in attributes:
+        safe = str(value).replace('"', "&quot;").replace("[", "&#91;").replace("]", "&#93;")
+        safe = re.sub(r"[\r\n]+", " ", safe)
+        parts.append('%s="%s"' % (re.sub(r"[^A-Za-z0-9_-]", "", name), safe))
+    return "[" + " ".join(parts) + "]"
+
+
+def build_request(sandbox, spec, values, session, label, shortcode_post=None):
+    """One request dict for the runner. `session` is {cookies, nonces} for the acting role."""
+    template, method = spec["template"], spec["method"]
+    groups = {"body": {}, "query": {}, "json": {}, "attribute": []}
+    for param in spec["params"]:
+        value = expand(param["value"], values)
+        if param["location"] == "attribute":
+            groups["attribute"].append((param["name"], value))
+        else:
+            groups[param["location"]][param["name"]] = value
+    nonce = spec.get("nonce")
+    headers = {}
+    if nonce:
+        nonce_value = session["nonces"].get(nonce["action"], "")
+        place = "query" if method == "GET" or template == "shortcode_render" else "body"
+        if template == "rest_route" and groups["json"]:
+            place = "json"
+        groups[place][nonce["param"]] = nonce_value
+    if template in ("wp_ajax", "admin_post"):
+        path = "/wp-admin/admin-ajax.php" if template == "wp_ajax" else "/wp-admin/admin-post.php"
+        merged = dict(groups["body"], **groups["json"])
+        merged["action"] = spec["action"]
+        if method == "GET":
+            return _request(label, method, path, dict(groups["query"], **merged), None, None, headers, session)
+        return _request(label, method, path, groups["query"], merged, None, headers, session)
+    if template == "rest_route":
+        if session["cookies"]:
+            headers["X-WP-Nonce"] = session["nonces"].get("wp_rest", "")
+        path, query = _rest_target(sandbox, spec["route"])
+        query.update(groups["query"])
+        if method == "GET":
+            query.update(groups["body"])
+            query.update(groups["json"])
+            return _request(label, method, path, query, None, None, headers, session)
+        if groups["json"]:
+            return _request(label, method, path, query, None, dict(groups["body"], **groups["json"]), headers,
+                            session)
+        return _request(label, method, path, query, groups["body"] or None, None, headers, session)
+    # Request the canonical permalink: WordPress answers ?p=<id> with a redirect once pretty permalinks are on.
+    post_id, permalink = shortcode_post if isinstance(shortcode_post, tuple) else (shortcode_post, None)
+    path, query = "/", {"p": str(post_id)}
+    if isinstance(permalink, str) and permalink.startswith("/"):
+        parts = urllib.parse.urlsplit(permalink)
+        path, query = parts.path or "/", dict(urllib.parse.parse_qsl(parts.query))
+    query.update(groups["query"])
+    query.update(groups["body"])
+    return _request(label, "GET", path, query, None, None, headers, session)
+
+
+def _rest_target(sandbox, route):
+    if getattr(sandbox, "pretty_permalinks", False):
+        return "/wp-json" + route, {}
+    return "/index.php", {"rest_route": route}
+
+
+def _request(label, method, path, query, body, json_body, headers, session):
+    return {"label": label, "method": method, "path": path, "query": dict(query or {}), "body": body,
+            "json": json_body, "headers": headers, "cookies": dict(session["cookies"])}
+
+
+def redact(request):
+    shown = dict(request)
+    shown["cookies"] = {name: "<redacted>" for name in request.get("cookies") or {}}
+    return shown
+
+
+def _truncate_response(response):
+    shown = dict(response)
+    body = shown.get("body") or ""
+    if len(body.encode("utf-8", "replace")) > EVIDENCE_BODY_CAP:
+        shown["body"] = body.encode("utf-8", "replace")[:EVIDENCE_BODY_CAP].decode("utf-8", "ignore")
+        shown["body_truncated"] = True
+    return shown
+
+
+def _describe(response, marker):
+    if response is None:
+        return "not sent"
+    if response.get("error"):
+        return "transport error: %s" % response["error"][:120]
+    body = response.get("body") or ""
+    return "HTTP %s, %d characters, marker %s" % (response.get("status"), len(body),
+                                                  "present" if marker in body else "absent")
+
+
+class Run:
+    def __init__(self, sandbox, spec, finding, run_id):
+        self.sandbox, self.spec, self.finding, self.run_id = sandbox, spec, finding, run_id
+        self.marker = new_token()
+        self.control_token = new_token()
+        while self.control_token == self.marker:
+            self.control_token = new_token()
+        self.marker_values = build_values(self.marker)
+        self.control_values = build_values(self.control_token)
+        self.evidence = {}
+        self.observations = []
+        self.sent = 0
+        self.fixture_rows = []
+        self.sessions = {}
+        self.shortcode_post = None
+        self.control_post = None
+
+    def observe(self, label, text):
+        if len(self.observations) < confirm_protocol.MAX_OBSERVATIONS:
+            self.observations.append({"label": label[:80], "text": text[:400]})
+
+    def uses(self, name):
+        return ("{{%s}}" % name) in json.dumps(self.spec)
+
+    # --- setup ---------------------------------------------------------------------------
+
+    def prepare_files(self):
+        files = []
+        if self.uses("MARKER_FILE"):
+            for token, values in ((self.marker, self.marker_values), (self.control_token, self.control_values)):
+                files.append({"path": values["MARKER_FILE"], "content": "CVM-FILE %s\n" % token})
+        if self.uses("MARKER_FILE") or self.uses("MARKER_WRITE") or self.spec["oracle"]["kind"] == "file_write":
+            _eval_json(self.sandbox, PHP_SCRATCH, {"dir": SCRATCH_DIR, "files": files})
+
+    def create_fixtures(self):
+        items = []
+        for fixture in self.spec["fixtures"]:
+            item = dict(fixture, value=expand(fixture["value"], self.marker_values))
+            if fixture["kind"] == "create_protected_post":
+                item["password"] = "pw" + secrets.token_hex(6)
+            items.append(item)
+        if self.spec["template"] == "shortcode_render":
+            # One post per value set: the control request renders a post built from the control values.
+            for values in (self.control_values, self.marker_values):
+                attributes = [(p["name"], expand(p["value"], values))
+                              for p in self.spec["params"] if p["location"] == "attribute"]
+                items.append({"kind": "create_post", "name": None, "key": None, "status": "publish",
+                              "value_type": "string",
+                              "value": shortcode_markup(self.spec["shortcode"], attributes)})
+        if not items:
+            return
+        rows = _eval_json(self.sandbox, PHP_FIXTURES, {"fixtures": items})
+        for item, row in zip(items, rows):
+            row = dict(row)
+            if item.get("password"):
+                row["password"] = item["password"]
+            self.fixture_rows.append(row)
+        if self.spec["template"] == "shortcode_render":
+            self.control_post = (rows[-2].get("id"), rows[-2].get("path"))
+            self.shortcode_post = (rows[-1].get("id"), rows[-1].get("path"))
+            if not self.shortcode_post[0] or not self.control_post[0]:
+                raise HarnessFailure("harness_error", "sandbox_failed", "The shortcode post was not created.")
+
+    def create_sessions(self):
+        spec = self.spec
+        roles = [spec["role"]]
+        if spec["oracle"]["kind"] == "differential_content":
+            roles.append(spec["oracle"]["compare_role"])
+        send_nonce = spec.get("nonce") and self.finding.get("class") != "csrf"
+        sessions = []
+        for role in roles:
+            actions = []
+            if send_nonce:
+                actions.append(spec["nonce"]["action"])
+            if spec["template"] == "rest_route" and role != "anonymous":
+                actions.append("wp_rest")
+            user = 0 if role == "anonymous" else self.sandbox.users[role]
+            sessions.append({"role": role, "user": user, "actions": actions})
+        self.sessions = _eval_json(self.sandbox, PHP_SESSIONS, {"sessions": sessions})
+        for role in roles:
+            entry = self.sessions.setdefault(role, {})
+            for key in ("cookies", "nonces"):
+                entry[key] = dict(entry.get(key) or {})  # PHP encodes an empty map as []
+
+    def effective_spec(self):
+        if self.finding.get("class") == "csrf" and self.spec.get("nonce"):
+            return dict(self.spec, nonce=None)
+        return self.spec
+
+    # --- requests ------------------------------------------------------------------------
+
+    def send(self, label, values, role, title):
+        request = build_request(self.sandbox, self.effective_spec(), values, self.sessions[role], label,
+                                self.control_post if values is self.control_values else self.shortcode_post)
+        responses = self.sandbox.http([request])
+        if not isinstance(responses, list) or len(responses) != 1 or not isinstance(responses[0], dict):
+            raise HarnessFailure("harness_error", "invalid_response", "The runner returned an unexpected reply.")
+        response = responses[0]
+        self.sent += 1
+        self.evidence["requests/%02d-%s.json" % (self.sent, label)] = json.dumps(
+            {"request": redact(request), "response": _truncate_response(response)}, indent=2, default=str)
+        self.observe("%s (%s)" % (title, role), _describe(response, self.marker))
+        return response
+
+    def marker_request(self):
+        response = self.send("marker", self.marker_values, self.spec["role"], "Marker request")
+        if response.get("error"):
+            reason = "timeout" if "timeout" in response["error"].lower() else "sandbox_failed"
+            raise HarnessFailure("harness_error", reason, "The marker request failed: %s" % response["error"][:200])
+        return response
+
+    def control_request(self):
+        return self.send("control", self.control_values, self.spec["role"], "Control request")
+
+    def observe_state(self):
+        observe = self.spec["oracle"]["observe"]
+        if observe["type"] == "file":
+            path = expand(observe.get("name") or "{{MARKER_WRITE}}", self.marker_values)
+            data = self.sandbox.read_file(path)
+            return None if data is None else data.decode("utf-8", "replace")
+        payload = {"type": observe["type"], "name": observe.get("name"), "key": observe.get("key")}
+        return _eval_json(self.sandbox, PHP_OBSERVE, payload)["v"]
+
+    # --- main ----------------------------------------------------------------------------
+
+    def execute(self):
+        spec, kind = self.spec, self.spec["oracle"]["kind"]
+        self.evidence["spec.json"] = json.dumps(spec, indent=2)
+        self.prepare_files()
+        self.create_fixtures()
+        self.evidence["fixtures.json"] = json.dumps(
+            {"marker": self.marker, "control_token": self.control_token, "values": self.marker_values,
+             "control_values": self.control_values, "fixtures": self.fixture_rows,
+             "users": dict(getattr(self.sandbox, "users", {}) or {})}, indent=2)
+        if self.fixture_rows:
+            self.observe("Fixtures", "; ".join("%s%s" % (row["kind"], " #%s" % row["id"] if row.get("id") else
+                                                        " " + str(row.get("name", ""))) for row in self.fixture_rows))
+        self.create_sessions()
+        obs = {"marker": self.marker, "control_token": self.control_token, "values": self.marker_values}
+        if kind == "state_change":
+            obs["before"] = self.observe_state()
+            obs["marker_response"] = self.marker_request()
+            obs["after"] = self.observe_state()
+            if confirm_protocol.PLACEHOLDER.search(json.dumps(spec["params"])):
+                obs["control"] = self.control_request()
+        else:
+            # Without a placeholder in the request the control would be the marker request again, so it could
+            # not tell the two apart; the marker then lives only in fixture content and the compare role checks it.
+            if confirm_protocol.PLACEHOLDER.search(json.dumps(spec["params"])):
+                obs["control"] = self.control_request()
+            else:
+                self.observe("Control request", "Skipped: the request carries no marker, only the fixture content does.")
+            if kind == "file_write" and self.sandbox.read_file(self.marker_values["MARKER_WRITE"]) is not None:
+                raise HarnessFailure("harness_error", "sandbox_failed", "The marker path existed before the request.")
+            if kind == "query_log":
+                self.sandbox.mark_query_log()
+            obs["marker_response"] = self.marker_request()
+            if kind == "differential_content":
+                compare_role = spec["oracle"]["compare_role"]
+                obs["compare"] = self.send("compare", self.marker_values, compare_role, "Compare request")
+            elif kind == "query_log":
+                obs["query_log"] = self.sandbox.query_log() or ""
+                self.evidence["logs/query.log"] = obs["query_log"][:EVIDENCE_LOG_CAP]
+            elif kind == "listener":
+                obs["hits"] = self.sandbox.listener_hits() or []
+                self.evidence["logs/listener-hits.json"] = json.dumps(obs["hits"][:200], indent=2)[:EVIDENCE_LOG_CAP]
+            elif kind == "file_write":
+                obs["write_exists"] = self.sandbox.read_file(self.marker_values["MARKER_WRITE"]) is not None
+            elif kind == "unserialize":
+                data = self.sandbox.read_file(PROBE_LOG)
+                obs["probe_log"] = (data or b"").decode("utf-8", "replace")
+        decision = confirm_oracles.decide(kind, obs)
+        self.evidence["oracle.json"] = json.dumps(confirm_oracles.summarize(kind, obs, decision), indent=2,
+                                                  default=str)
+        self.observe("Oracle %s" % kind, decision[2])
+        self.collect_logs()
+        return decision
+
+    def collect_logs(self):
+        for name, path in (("logs/probe.log", PROBE_LOG), ("logs/php-errors.log", PHP_ERROR_LOG)):
+            try:
+                data = self.sandbox.read_file(path)
+            except Exception:
+                data = None
+            if data:
+                self.evidence[name] = data[:EVIDENCE_LOG_CAP].decode("utf-8", "replace")
+
+
+def _outcome(result, reason, detail, run):
+    return {"result": result, "reason": reason, "detail": str(detail)[:confirm_protocol.LIMITS["detail"]],
+            "observations": run.observations[:confirm_protocol.MAX_OBSERVATIONS] if run else [],
+            "evidence": run.evidence if run else {}}
+
+
+def run_test(sandbox, spec, finding, run_id):
+    run = None
+    try:
+        problem = confirm_protocol.validate_spec(spec, finding)
+        run = Run(sandbox, spec, finding, run_id)
+        if problem:
+            return _outcome("not_testable", "spec_rejected", problem, run)
+        result, reason, detail = run.execute()
+        return _outcome(result, reason, detail, run)
+    except HarnessFailure as failure:
+        return _outcome(failure.result, failure.reason, failure.detail, run)
+    except subprocess.TimeoutExpired:
+        return _outcome("harness_error", "timeout", "A sandbox command timed out.", run)
+    except Exception as error:
+        return _outcome("harness_error", "sandbox_failed", "%s: %s" % (type(error).__name__, str(error)[:300]), run)

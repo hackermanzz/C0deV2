@@ -1,0 +1,452 @@
+"""Worker confirmation job against a fake broker on a Unix socket."""
+
+import json
+import logging
+import os
+import shutil
+import socketserver
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from unittest import TestCase
+from unittest.mock import patch
+from zipfile import ZipFile
+
+import Backend
+import confirm_protocol as cp
+import finding_confirm
+from explorer_artifacts import FINDINGS_NAME
+from finding_confirm import (confirm_findings, enqueue_confirmation, helper_connected, read_confirmation,
+                             select_candidates)
+
+PLUGIN = """<?php
+add_action('wp_ajax_nopriv_cv_a', 'cv_a');
+add_action('wp_ajax_nopriv_cv_b', 'cv_b');
+add_action('wp_ajax_cv_c', 'cv_c');
+add_action('wp_ajax_nopriv_cv_d', 'cv_d');
+function cv_a() { global $wpdb; $t = $_GET['t']; $wpdb->get_results("SELECT * FROM x WHERE a = '$t'"); }
+function cv_b() { echo $_GET['name']; }
+function cv_c() { global $wpdb; $t = $_POST['t']; $wpdb->query("DELETE FROM x WHERE a = '$t'"); }
+function cv_d() { include $_GET['page']; }
+"""
+SECRET = "SECRET-DETAIL-TEXT"
+ORACLES = {"sqli": "query_log", "xss": "html_marker", "file_inclusion": "file_read",
+           "missing_authorization": "differential_content", "csrf": "state_change"}
+
+
+def spec_for(finding):
+    entry = cp.testable_entries(finding)[0]
+    kind = finding["class"]
+    return {"template": "wp_ajax", "entry_id": entry["id"],
+            "role": "anonymous" if entry["kind"].endswith("nopriv") else "subscriber",
+            "action": cp.action_for(entry), "route": None, "method": "GET", "shortcode": None, "nonce": None,
+            "params": [{"name": "t", "value": "{{MARKER}}", "location": "query"}], "fixtures": [],
+            "oracle": {"kind": ORACLES[kind], "compare_role": "administrator" if kind == "missing_authorization"
+                       else None,
+                       "observe": {"type": "option", "name": "cv_opt", "key": None} if kind == "csrf" else None},
+            "rationale": "Send the marker through the handler."}
+
+
+def result_for(run_id, result="confirmed", reason="oracle_observed", detail=""):
+    return cp.make_result(run_id, result, reason, detail, environment={"wordpress": "6.9", "php": "8.3"},
+                          observations=[{"label": "oracle", "text": "marker seen"}],
+                          evidence_path="confirmations/rev/F1/20260101T000000Z-abcd1234", duration_ms=1500)
+
+
+class Broker(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, path, report):
+        self.report = report
+        self.connected = True
+        self.spec_script = None
+        self.run_script = None
+        self.spec_calls = []
+        self.run_calls = []
+        super().__init__(path, Handler)
+
+    def finding(self, ident):
+        return next(item for item in self.report["findings"] if item["id"] == ident)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send_json(self, status, data):
+        raw = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        self.send_json(200, {"connected": self.server.connected})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        server = self.server
+        if self.path.startswith("/spec/"):
+            request = body["request"]
+            server.spec_calls.append((self.path, self.headers.get("X-Codevisor-Model"), request))
+            finding = server.finding(request["finding"]["id"])
+            status, data = server.spec_script(request, finding, len(server.spec_calls))
+        else:
+            server.run_calls.append(body)
+            status, data = server.run_script(body, len(server.run_calls))
+        self.send_json(status, data)
+
+
+def good_spec(request, finding, number):
+    return 200, {"spec": spec_for(finding), "model": "claude-test", "duration_ms": 900}
+
+
+def good_run(body, number):
+    return 200, result_for(body["run_id"])
+
+
+class ConfirmJobTests(TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.owner = "confirm-owner"
+        folder = self.root / ("wp-" + "a" * 32)
+        folder.mkdir()
+        archive = folder / "plugin.zip"
+        with ZipFile(archive, "w") as bundle:
+            bundle.writestr("plugin.php", PLUGIN)
+        Backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
+        self.folder = folder
+        self.report = json.loads((folder / FINDINGS_NAME).read_bytes())
+        self.ids = [item["id"] for item in sorted(self.report["findings"], key=lambda f: (-f["priority"], f["id"]))]
+        self.assertGreaterEqual(len(self.ids), 6)
+        self.dir = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.sock = os.path.join(self.dir, "b.sock")
+        self.server = Broker(self.sock, self.report)
+        self.server.spec_script, self.server.run_script = good_spec, good_run
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (self.server.shutdown(), self.server.server_close()))
+        for name in ("RETRY_DELAY",):
+            patcher = patch.object(finding_confirm, name, 0)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_job(self, ids=None, trigger="manual"):
+        ids = self.ids[:2] if ids is None else ids
+        return confirm_findings(self.folder, self.owner, "claude_code", "claude-test", ids, trigger,
+                                socket_path=self.sock)
+
+    def saved(self):
+        return json.loads((self.folder / cp.CONFIRM_NAME).read_bytes())
+
+    def test_upload_record_written_at_intake(self):
+        record = json.loads((self.folder / cp.UPLOAD_NAME).read_bytes())
+        self.assertEqual(record["file"], "plugin.zip")
+        self.assertEqual(record["bytes"], (self.folder / "plugin.zip").stat().st_size)
+        self.assertTrue(cp.SHA256.fullmatch(record["sha256"]))
+
+    def test_manual_run_persists_the_interface_document(self):
+        seen = []
+        original = good_run
+
+        def run_script(body, number):
+            document = read_confirmation(self.folder)
+            seen.append((document["job"]["state"], {k: v["state"] for k, v in document["findings"].items()}))
+            return original(body, number)
+
+        self.server.run_script = run_script
+        self.assertEqual(self.run_job(self.ids[:2]), "done")
+        self.assertEqual(seen[0], ("running", {self.ids[0]: "running", self.ids[1]: "queued"}))
+        self.assertEqual(seen[1][1], {self.ids[0]: "done", self.ids[1]: "running"})
+        document = self.saved()
+        self.assertEqual(document["schema"], 1)
+        self.assertEqual(len(document["report_digest"]), 64)
+        job = document["job"]
+        self.assertEqual((job["state"], job["provider"], job["model"], job["requested"], job["done"], job["failed"],
+                          job["trigger"]), ("done", "claude_code", "claude-test", 2, 2, 0, "manual"))
+        self.assertIsNotNone(job["finished"])
+        self.assertEqual(document["helper"], {"connected": True})
+        record = document["findings"][self.ids[0]]
+        self.assertEqual((record["state"], record["result"], record["reason"], record["attempts"], record["model"]),
+                         ("done", "confirmed", "oracle_observed", 1, "claude-test"))
+        self.assertEqual(record["rejections"], [])
+        self.assertEqual(record["spec"], spec_for(self.server.finding(self.ids[0])))
+        self.assertEqual(record["environment"], {"wordpress": "6.9", "php": "8.3"})
+        self.assertEqual(record["evidence_path"], "confirmations/rev/F1/20260101T000000Z-abcd1234")
+        self.assertTrue(cp.RUN_ID.fullmatch(record["run_id"]))
+        self.assertEqual(record["duration_ms"], 1500)
+        self.assertEqual(record["observations"], [{"label": "oracle", "text": "marker seen"}])
+        # The run request carries the retained upload, the revision and the compact finding digest.
+        body = self.server.run_calls[0]
+        upload = json.loads((self.folder / cp.UPLOAD_NAME).read_bytes())
+        self.assertEqual((body["revision"], body["archive"], body["archive_sha256"]),
+                         (self.folder.name, "plugin.zip", upload["sha256"]))
+        self.assertIsNone(cp.validate_run_request(body))
+        self.assertEqual(self.server.spec_calls[0][:2], ("/spec/claude_code", "claude-test"))
+
+    def test_auto_selection_uses_triage_priority_and_limit(self):
+        findings = [{"id": "F%016x" % n, "priority": 100 - n, "class": "sqli",
+                     "reachability": {"entries": [{"id": "E1", "kind": "wp_ajax", "hook": "wp_ajax_x"}]}}
+                    for n in range(8)]
+        findings.append({"id": "F" + "f" * 16, "priority": 100, "class": "sqli", "reachability": {"entries": []}})
+        findings.append({"id": "F" + "e" * 16, "priority": 99, "class": "xss",
+                         "reachability": {"entries": [{"id": "E1", "kind": "wp_ajax", "hook": "wp_ajax_x"}]}})
+        report = {"findings": findings}
+
+        def verdicts(kind, state="done"):
+            return {"state": state, "verdict": {"verdict": kind}}
+
+        triage = {"findings": {item["id"]: verdicts("likely_true_positive") for item in findings}}
+        triage["findings"][findings[0]["id"]] = verdicts("likely_false_positive")
+        triage["findings"][findings[1]["id"]] = verdicts("needs_human")
+        triage["findings"][findings[2]["id"]] = {"state": "failed"}
+        del triage["findings"][findings[3]["id"]]
+        triage["findings"]["F" + "e" * 16] = verdicts("likely_true_positive")
+        confirmation = {"findings": {findings[4]["id"]: {"state": "done"}, findings[5]["id"]: {"state": "failed"}}}
+        chosen = select_candidates(report, triage, confirmation)
+        # f-id has no entries (not testable); the priority tie at 99 breaks on id.
+        self.assertEqual(chosen, [findings[1]["id"], "F" + "e" * 16, findings[5]["id"], findings[6]["id"],
+                                  findings[7]["id"]])
+        self.assertEqual(select_candidates(report, None, None), [])
+        self.assertEqual(select_candidates(report, triage, None, [findings[0]["id"], "F" + "9" * 16, findings[9]["id"]]),
+                         [findings[0]["id"], findings[9]["id"]])
+
+    def test_manual_non_testable_findings_are_decided_locally(self):
+        report = {"findings": [{"id": "F" + "1" * 16, "class": "sqli", "reachability": {"entries": []}},
+                               {"id": "F" + "2" * 16, "class": "unknown_class",
+                                "reachability": {"entries": [{"id": "E1", "kind": "wp_ajax", "hook": "wp_ajax_x"}]}}]}
+        for item in report["findings"]:
+            self.assertFalse(cp.is_testable(item))
+        run = finding_confirm._Run(self.folder, self.owner, "claude_code", "m", "j", "manual")
+        self.assertEqual(finding_confirm._local_reason(report["findings"][0])[0], "no_template")
+        self.assertEqual(finding_confirm._local_reason(report["findings"][1])[0], "no_oracle")
+        self.assertIsNone(finding_confirm._local_reason(self.server.finding(self.ids[0])))
+        del run
+
+    def test_spec_correction_loop_includes_helper_side_rejection(self):
+        def spec_script(request, finding, number):
+            if number == 1:
+                broken = spec_for(finding)
+                broken["action"] = "wrong"
+                return 200, {"spec": broken, "model": "claude-test", "duration_ms": 1}
+            if number == 2:
+                return 200, {"spec": None, "model": "claude-test", "duration_ms": 1,
+                             "rejection": "route must be null for this template."}
+            return good_spec(request, finding, number)
+
+        self.server.spec_script = spec_script
+        self.assertEqual(self.run_job(self.ids[:1]), "done")
+        self.assertEqual(len(self.server.run_calls), 1)
+        self.assertEqual(self.server.spec_calls[0][2]["rejections"], [])
+        self.assertEqual(self.server.spec_calls[1][2]["rejections"][0][:15], "action must be ")
+        self.assertEqual(self.server.spec_calls[2][2]["rejections"][1], "route must be null for this template.")
+        record = self.saved()["findings"][self.ids[0]]
+        self.assertEqual((record["result"], record["attempts"], len(record["rejections"])), ("confirmed", 3, 2))
+
+        # A helper-side not_testable/spec_rejected feeds its detail into the next attempt of the same budget.
+        def run_script(body, number):
+            if number == 1:
+                return 200, result_for(body["run_id"], "not_testable", "spec_rejected", SECRET)
+            return good_run(body, number)
+
+        self.server.spec_script, self.server.run_script = good_spec, run_script
+        self.server.spec_calls.clear()
+        self.server.run_calls.clear()
+        self.assertEqual(self.run_job(self.ids[:1]), "done")
+        self.assertEqual(self.server.spec_calls[1][2]["rejections"], [SECRET])
+        record = self.saved()["findings"][self.ids[0]]
+        self.assertEqual((record["result"], record["attempts"], record["rejections"]), ("confirmed", 2, [SECRET]))
+        self.assertNotEqual(self.server.run_calls[0]["run_id"], self.server.run_calls[1]["run_id"])
+
+    def test_compare_silent_result_is_fed_back_for_another_spec(self):
+        def run_script(body, number):
+            if number == 1:
+                return 200, result_for(body["run_id"], "not_reproduced", "compare_silent", SECRET)
+            return good_run(body, number)
+
+        self.server.spec_script, self.server.run_script = good_spec, run_script
+        self.assertEqual(self.run_job(self.ids[:1]), "done")
+        self.assertEqual(len(self.server.run_calls), 2)
+        self.assertEqual(self.server.spec_calls[1][2]["rejections"], [SECRET])
+        record = self.saved()["findings"][self.ids[0]]
+        self.assertEqual((record["result"], record["attempts"]), ("confirmed", 2))
+
+    def test_compare_silent_on_last_attempt_is_kept(self):
+        self.server.spec_script = good_spec
+        self.server.run_script = lambda body, number: (
+            200, result_for(body["run_id"], "not_reproduced", "compare_silent", "silent %d" % number))
+        self.assertEqual(self.run_job(self.ids[:1]), "done")
+        self.assertEqual(len(self.server.run_calls), cp.SPEC_ATTEMPTS)
+        record = self.saved()["findings"][self.ids[0]]
+        self.assertEqual((record["state"], record["result"], record["reason"]), ("done", "not_reproduced", "compare_silent"))
+
+    def test_exhausted_spec_budget_is_spec_rejected(self):
+        self.server.spec_script = lambda request, finding, number: (
+            200, {"spec": None, "model": "claude-test", "duration_ms": 1, "rejection": "nope %d" % number})
+        self.assertEqual(self.run_job(self.ids[:1]), "done")
+        self.assertEqual(self.server.run_calls, [])
+        record = self.saved()["findings"][self.ids[0]]
+        self.assertEqual((record["state"], record["result"], record["reason"], record["attempts"]),
+                         ("failed", "not_testable", "spec_rejected", cp.SPEC_ATTEMPTS))
+        self.assertEqual(record["rejections"], ["nope %d" % number for number in range(1, cp.SPEC_ATTEMPTS + 1)])
+        self.assertEqual(self.saved()["job"]["failed"], 1)
+
+    def test_helper_keeps_rejecting_on_the_last_attempt(self):
+        self.server.run_script = lambda body, number: (200, result_for(body["run_id"], "not_testable",
+                                                                       "spec_rejected", "bad nonce"))
+        self.run_job(self.ids[:1])
+        self.assertEqual(len(self.server.spec_calls), cp.SPEC_ATTEMPTS)
+        record = self.saved()["findings"][self.ids[0]]
+        self.assertEqual((record["result"], record["reason"], record["attempts"]),
+                         ("not_testable", "spec_rejected", cp.SPEC_ATTEMPTS))
+
+    def test_provider_unavailable(self):
+        self.server.spec_script = lambda request, finding, number: (502, {})
+        self.run_job(self.ids[:1])
+        record = self.saved()["findings"][self.ids[0]]
+        self.assertEqual((record["result"], record["reason"]), ("not_testable", "provider_unavailable"))
+        self.server.spec_script = lambda request, finding, number: (404, {})
+        self.run_job(self.ids[:1])
+        self.assertEqual(self.saved()["findings"][self.ids[0]]["reason"], "provider_unavailable")
+
+    def test_digest_mismatch_never_contacts_the_helper(self):
+        (self.folder / "plugin.zip").write_bytes(b"tampered")
+        self.assertEqual(self.run_job(self.ids[:2]), "done")
+        self.assertEqual((self.server.spec_calls, self.server.run_calls), ([], []))
+        for ident in self.ids[:2]:
+            record = self.saved()["findings"][ident]
+            self.assertEqual((record["result"], record["reason"]), ("not_testable", "digest_mismatch"))
+        (self.folder / cp.UPLOAD_NAME).unlink()
+        self.run_job(self.ids[:1])
+        self.assertEqual(self.saved()["findings"][self.ids[0]]["reason"], "digest_mismatch")
+
+    def test_helper_unavailable_records_all_and_stops(self):
+        self.server.connected = False
+        self.assertEqual(self.run_job(self.ids[:3]), "done")
+        self.assertEqual((self.server.spec_calls, self.server.run_calls), ([], []))
+        document = self.saved()
+        self.assertEqual(document["helper"], {"connected": False})
+        for ident in self.ids[:3]:
+            record = document["findings"][ident]
+            self.assertEqual((record["state"], record["result"], record["reason"]),
+                             ("failed", "harness_error", "helper_unavailable"))
+        self.assertEqual(document["job"]["failed"], 3)
+
+    def test_run_failures_map_to_reasons(self):
+        outcomes = {404: "helper_unavailable", 503: "busy", 400: "invalid_response", 502: "sandbox_failed"}
+        for status, reason in outcomes.items():
+            self.server.run_script = lambda body, number, status=status: (status, {})
+            self.run_job(self.ids[:1])
+            record = self.saved()["findings"][self.ids[0]]
+            self.assertEqual((record["state"], record["result"], record["reason"]),
+                             ("failed", "harness_error", reason), status)
+        for bad in (lambda body: {**result_for(body["run_id"]), "run_id": "0" * 32},
+                    lambda body: {**result_for(body["run_id"]), "result": "confirmed", "reason": "busy"},
+                    lambda body: {"result": "confirmed"}):
+            self.server.run_script = lambda body, number, bad=bad: (200, bad(body))
+            self.run_job(self.ids[:1])
+            self.assertEqual(self.saved()["findings"][self.ids[0]]["reason"], "invalid_response")
+
+    def test_not_reproduced_and_not_testable_results_are_done(self):
+        self.server.run_script = lambda body, number: (200, result_for(body["run_id"], "not_reproduced",
+                                                                       "control_matched"))
+        self.run_job(self.ids[:1])
+        record = self.saved()["findings"][self.ids[0]]
+        self.assertEqual((record["state"], record["result"], record["reason"]), ("done", "not_reproduced",
+                                                                              "control_matched"))
+        self.assertEqual(self.saved()["job"]["done"], 1)
+
+    def test_stale_revision_stops_the_job(self):
+        def run_script(body, number):
+            (self.folder / FINDINGS_NAME).write_bytes((self.folder / FINDINGS_NAME).read_bytes() + b" ")
+            return good_run(body, number)
+
+        self.server.run_script = run_script
+        self.assertEqual(self.run_job(self.ids[:3]), "stale")
+        self.assertEqual(len(self.server.run_calls), 1)
+
+    def test_deleted_revision_and_other_owner_stop(self):
+        self.assertEqual(confirm_findings(self.folder, "someone-else", "claude_code", "m", self.ids[:1], "manual",
+                                          socket_path=self.sock), "stale")
+        self.assertEqual(self.server.spec_calls, [])
+        self.assertFalse((self.folder / cp.CONFIRM_NAME).exists())
+        self.assertEqual(confirm_findings(self.folder, self.owner, "codex", "m", self.ids[:1], "manual",
+                                          socket_path=self.sock), "unsupported")
+
+    def test_model_change_stops_with_state(self):
+        self.server.spec_script = lambda request, finding, number: (
+            good_spec(request, finding, number) if number == 1 else (409, {}))
+        self.assertEqual(self.run_job(self.ids[:4]), "model_changed")
+        document = self.saved()
+        self.assertEqual(document["job"]["state"], "model_changed")
+        self.assertEqual(document["findings"][self.ids[0]]["state"], "done")
+        self.assertEqual(document["findings"][self.ids[1]]["state"], "skipped")
+        self.assertEqual(document["findings"][self.ids[3]]["state"], "skipped")
+
+    def test_missing_socket_records_helper_unavailable(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CODEVISOR_CLOUD_SOCKET", None)
+            confirm_findings(self.folder, self.owner, "claude_code", "m", self.ids[:1], "manual")
+        self.assertEqual(self.saved()["findings"][self.ids[0]]["reason"], "helper_unavailable")
+
+    def test_helper_connected_reads_the_broker(self):
+        self.assertTrue(helper_connected(self.sock))
+        self.server.connected = False
+        self.assertFalse(helper_connected(self.sock))
+        self.assertFalse(helper_connected(os.path.join(self.dir, "missing.sock")))
+        self.assertFalse(helper_connected(None))
+
+    def test_read_confirmation_drops_unknown_findings_and_symlinks(self):
+        self.run_job(self.ids[:1])
+        self.assertEqual(list(read_confirmation(self.folder, set(self.ids))["findings"]), [self.ids[0]])
+        self.assertEqual(read_confirmation(self.folder, {self.ids[3]})["findings"], {})
+        self.assertIsNone(read_confirmation(self.root / "missing"))
+
+    def test_logs_never_contain_spec_or_result_text(self):
+        records = []
+
+        class Collect(logging.Handler):
+            def emit(self, record):
+                records.append(record.getMessage())
+
+        handler = Collect(level=logging.DEBUG)
+        logging.getLogger().addHandler(handler)
+        old = logging.getLogger().level
+        logging.getLogger().setLevel(logging.DEBUG)
+        self.addCleanup(lambda: (logging.getLogger().removeHandler(handler), logging.getLogger().setLevel(old)))
+        self.server.run_script = lambda body, number: (200, result_for(body["run_id"], "not_testable",
+                                                                       "spec_rejected", SECRET))
+        self.run_job(self.ids[:2])
+        text = "\n".join(records)
+        for fragment in (SECRET, "wpdb", "SELECT", "$_GET", "{{MARKER}}"):
+            self.assertNotIn(fragment, text)
+
+    def test_enqueue_refuses_when_nothing_qualifies_or_a_job_is_active(self):
+        calls = []
+        queue = type("Queue", (), {"connection": object(), "enqueue_call": lambda self, *a, **k: calls.append(k)})()
+        with patch.object(finding_confirm, "confirmation_active", return_value=False):
+            self.assertFalse(enqueue_confirmation(self.folder, self.owner, "claude_code", "m", queue=queue))
+            self.assertFalse(enqueue_confirmation(self.folder, self.owner, "codex", "m", queue=queue,
+                                                  finding_ids=self.ids[:1]))
+            self.assertTrue(enqueue_confirmation(self.folder, self.owner, "claude_code", "m", queue=queue,
+                                                 finding_ids=self.ids[:1], trigger="manual"))
+        self.assertEqual(calls[0]["job_id"], finding_confirm.confirm_job_id(self.folder.name))
+        self.assertEqual(calls[0]["args"][4:], (self.ids[:1], "manual"))
+        with patch.object(finding_confirm, "confirmation_active", return_value=True):
+            self.assertFalse(enqueue_confirmation(self.folder, self.owner, "claude_code", "m", queue=queue,
+                                                  finding_ids=self.ids[:1]))
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(enqueue_confirmation(self.folder, self.owner, "claude_code", "m"))
+
+    def test_triage_completion_queues_auto_confirmation(self):
+        import finding_triage
+        with patch("finding_confirm.enqueue_confirmation") as enqueue:
+            finding_triage._start_confirmation(self.folder, self.owner, "claude_code", "m")
+            enqueue.assert_called_once_with(self.folder, self.owner, "claude_code", "m", trigger="auto")
+        with patch("finding_confirm.enqueue_confirmation", side_effect=RuntimeError("boom")):
+            finding_triage._start_confirmation(self.folder, self.owner, "claude_code", "m")

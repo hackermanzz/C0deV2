@@ -1,0 +1,77 @@
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /app/uploads/user_uploads/app/example.php
+function name:  (null)
+number of ops:  9
+compiled vars:  !0 = $t
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+   16     0  E >   FETCH_R                      global              ~1      '_COOKIE'
+          1        FETCH_DIM_R                                      ~2      ~1, 'cmd'
+          2        ASSIGN                                                   !0, ~2
+   17     3        INIT_FCALL                                               'exec'
+          4        CONCAT                                           ~4      'cat+%2Fvar%2Flog%2Fapache2%2Faccess.log+%7C+grep+', !0
+          5        SEND_VAL                                                 ~4
+          6        DO_ICALL                                                 
+   18     7        ECHO                                                     '++'
+          8      > RETURN                                                   1
+
+Function myfunction:
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /app/uploads/user_uploads/app/example.php
+function name:  myfunction
+number of ops:  17
+compiled vars:  !0 = $a, !1 = $cmd
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    4     0  E >   RECV                                             !0      
+    5     1        FETCH_R                      global              ~2      '_COOKIE'
+          2        FETCH_DIM_R                                      ~3      ~2, 'cmd'
+          3        ASSIGN                                                   !1, ~3
+    6     4        INIT_FCALL                                               'exec'
+          5        CONCAT                                           ~5      'cat+%2Fvar%2Flog%2Fapache2%2Faccess.log+%7C+grep+', !1
+          6        SEND_VAL                                                 ~5
+          7        DO_ICALL                                                 
+    7     8        INIT_FCALL_BY_NAME                                       'test2'
+          9        SEND_VAR_EX                                              !1
+         10        DO_FCALL                                      0          
+    8    11        ECHO                                                     !1
+    9    12        INIT_FCALL                                               'exec'
+         13        CONCAT                                           ~8      'cat+%2Fvar%2Flog%2Fapache2%2Faccess.log+%7C+grep+', !1
+         14        SEND_VAL                                                 ~8
+         15        DO_ICALL                                                 
+   11    16      > RETURN                                                   null
+
+End of function myfunction
+
+Function test2:
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /app/uploads/user_uploads/app/example.php
+function name:  test2
+number of ops:  9
+compiled vars:  !0 = $b, !1 = $input
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+   12     0  E >   RECV                                             !0      
+   13     1        FETCH_R                      global              ~2      '_COOKIE'
+          2        FETCH_DIM_R                                      ~3      ~2, 'input'
+          3        ASSIGN                                                   !1, ~3
+   14     4        INIT_FCALL                                               'exec'
+          5        CONCAT                                           ~5      'cat+%2Fvar%2Flog%2Fapache2%2Faccess.log+%7C+grep+', !1
+          6        SEND_VAL                                                 ~5
+          7        DO_ICALL                                                 
+   15     8      > RETURN                                                   null
+
+End of function test2
+
+branch: #  0; line:    16-   18; sop:     0; eop:     8; out0:  -2
+path #1: 0, 
+branch: #  0; line:     4-   11; sop:     0; eop:    16; out0:  -2
+path #1: 0, 
+branch: #  0; line:    12-   15; sop:     0; eop:     8; out0:  -2
+path #1: 0, 

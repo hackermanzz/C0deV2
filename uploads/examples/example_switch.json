@@ -1,0 +1,65 @@
+{
+    "func": {
+      "ID": "1",
+      "Name": "funcname",
+      "Depend": "None",
+      "Exports": "None",
+      "Lines": {
+        "3": "$randomNum = [];",
+        "21": "$i = 0;",
+        "for1": {
+          "4": "for ($i = 0; $i < 5; $i++) {",
+          "11": "}",
+          "for1_if1": {
+            "5": "if ($i==3){",
+            "6": "   $randomNum[] = 3",
+            "7": "}"
+          }, 
+          "for1_else1": {
+            "8": "else{",
+            "9": "   $randomNum[] = rand(1, 10);",
+            "10": "}"
+          }
+        },
+        "if1": {
+          "12": "if (in_array(5, $randomNum)) {",
+          "13": "   echo 'found';",
+          "14": "}"
+        },
+        "if1_elseif1": {
+          "15": "elseif (in_array(3, $randomNum)) {",
+          "16": "   echo '3 found';",
+          "17": "}"
+        },
+        "else1": {
+          "18": "else {",
+          "19": "   echo 'not found';",
+          "20": "}"
+        },
+        "do1": {
+          "22": "do {",
+          "23": "   echo $i;",
+          "24": "} while ($i > 0);"
+        },
+        "switch1": {
+          "25": "switch ($i) {",
+          "35": "}",
+          "case1": {
+            "26": "case 0:",
+            "27": "   echo 'i equals 0';",
+            "28": "   break;"
+          },
+          "case2": {
+            "29": "case 1:",
+            "30": "   echo 'i equals 1';",
+            "31": "   break;"
+          },
+          "case3": {
+            "32": "case 2:",
+            "33": "   echo 'i equals 2';",
+            "34": "   break;"
+          }
+        }
+      }
+    }
+  }

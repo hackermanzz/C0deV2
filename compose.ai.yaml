@@ -1,0 +1,60 @@
+services:
+  web:
+    environment:
+      CODEVISOR_REVIEW_SOCKET: /run/codevisor-ai/review.sock
+
+  worker:
+    environment:
+      CODEVISOR_REVIEW_SOCKET: /run/codevisor-ai/review.sock
+    volumes:
+      - review-socket:/run/codevisor-ai:ro
+    depends_on:
+      review-model:
+        condition: service_healthy
+
+  review-model:
+    build:
+      context: .
+      dockerfile: Dockerfile.review-model
+    platform: linux/amd64
+    init: true
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    restart: unless-stopped
+    mem_limit: 3g
+    cpus: 2.0
+    command:
+      - --host
+      - /run/codevisor-ai/review.sock
+      - --model
+      - /opt/model/review.gguf
+      - --alias
+      - codevisor-review
+      - --ctx-size
+      - "4096"
+      - --threads
+      - "2"
+      - --parallel
+      - "1"
+      - --no-webui
+    volumes:
+      - review-socket:/run/codevisor-ai
+      - type: bind
+        source: ${CODEVISOR_REVIEW_MODEL_FILE:?Set CODEVISOR_REVIEW_MODEL_FILE to the local GGUF model.}
+        target: /opt/model/review.gguf
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/run/codevisor-ai/review.sock'); s.sendall(b'GET /health HTTP/1.0\\r\\n\\r\\n'); assert b' 200 ' in s.recv(64)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  review-socket:

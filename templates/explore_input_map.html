@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Input map · Code Visualizer</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='explore_revision.css') }}">
+    <script src="{{ url_for('static',filename='palette.js') }}"></script>
+    <script defer src="{{ url_for('static',filename='input_map.js') }}"></script>
+    <link rel="stylesheet" href="{{ url_for('static',filename='palette.css') }}">
+</head>
+<body>
+<main class="explore">
+    <header class="page-head">
+        <div><h1>Input map</h1><p class="revision-name"><code>{{ filename }}</code></p></div>
+        <nav aria-label="Revision navigation">
+            <a href="{{ url_for('studio_revision',**studio_args) }}">Studio</a>
+            <a href="{{ url_for('studio_revision',view='security',**studio_args) }}">Security functions</a>
+            <a href="{{ url_for('explore_revision', filename=filename) }}">Back to Explore</a>
+            <a href="{{ url_for('explore_revision', filename=filename, _anchor='explorer-review') }}">Flow review</a>
+        </nav>
+    </header>
+    <section class="relationship-panel input-map" aria-label="Input evidence">
+        {% if not inventory %}
+        <p>This revision predates the input map.</p>
+        <a href="{{ url_for('explore_revision', filename=filename, _anchor='explorer-review') }}">Open review controls</a>
+        {% else %}
+        <h2>{{ inputs.total }} potential input marker{{ 's' if inputs.total != 1 }}</h2>
+        <p>Follow a source link to inspect who supplies the value and how the application validates it.
+            Dynamic keys, indirect reads and framework request objects may be missed. Environment values can come from the host or the request.</p>
+        {% if model_status.state == 'pending' %}
+        <p role="status" data-review-status="{{ url_for('studio_model_status',filename=filename) }}">{{ model_provider }} is reviewing these markers.
+            <noscript>Reload to check for results.</noscript>
+        </p>
+        {% elif model_status.state == 'disabled' %}
+        <p>Model review was off for this report.</p>
+        {% elif model_status.state == 'unavailable' %}
+        <p>{{ model_provider }} review was unavailable. The source markers are ready to inspect.</p>
+        {% else %}
+        <p>{{ model_provider }} reviewed {{ model_status.input_reviewed|default(0) }} of {{ inputs.total }} input marker{{ 's' if inputs.total != 1 }}.
+            {% if inputs.total > sample_limit %}The sample covers up to {{ sample_limit }} markers, taking different categories first.{% endif %}
+            {% if inventory.controls %}The model uses the category, rule and a summary of nearby handling to suggest a next check.{% else %}This review used category and rule only.{% endif %}
+            Local checks verify saved bytes or reparse syntax.</p>
+        {% endif %}
+        <p>These checks cannot establish runtime reachability, control of a value or effective validation. Uploaded PHP is never run.</p>
+        {% if inventory.skipped_files %}
+        <p>{{ inventory.skipped_files }} files were skipped because the source could not be verified or parsed.</p>
+        {% endif %}
+        {% if inventory.truncated %}
+        <p>Counts include all detected markers. This report saved {{ inventory['items']|length }} source links.</p>
+        {% endif %}
+        <nav class="input-filters" aria-label="Filter input markers">
+            <a href="{{ url_for('explore_input_map', **map_args) }}"{% if not category and not focus %} aria-current="page"{% endif %}>All</a>
+            {% if inputs.flagged %}<a class="flagged" href="{{ url_for('explore_input_map', focus=none if focus else 'flagged', category=category, **map_args) }}"{% if focus %} aria-current="page"{% endif %}>AI flagged · {{ inputs.flagged }}</a>{% endif %}
+            {% for id, label in categories.items() %}
+            {% if inventory.counts.get(id) %}
+            <a href="{{ url_for('explore_input_map', category=none if category==id else id, focus=focus, **map_args) }}"{% if category == id %} aria-current="page"{% endif %}>{{ label }} · {{ inventory.counts[id] }}</a>
+            {% endif %}
+            {% endfor %}
+        </nav>
+        {% if items %}
+        <ul class="flow-leads">
+            {% for item in items %}
+            <li id="input-{{ item.id }}">
+                <strong>{{ categories[item.category] }}</strong>
+                <p><a href="{{ url_for('studio_revision', input=item.id, **studio_args) }}"><code>{{ item.path }}:{{ item.span.start_line }}</code></a></p>
+                {% if item.handling %}{% include 'input_handling.html' %}{% endif %}
+                {% if item.rule == 'environment_header' %}
+                <p><code>getenv</code> reads a header-shaped key. Check how the server populates the environment.</p>
+                {% elif item.rule == 'filtered_header' %}
+                <p><code>filter_input</code> requests a header key from <code>INPUT_SERVER</code>. Check which filter was applied.</p>
+                {% elif item.rule == 'header_function' %}
+                <p>A PHP function requests the incoming headers.</p>
+                {% elif item.rule == 'server_header' %}
+                <p>The server array key matches an HTTP header name.</p>
+                {% endif %}
+                {% if item.compiled_read %}
+                <p>{% if item.compiled_read.matched %}VLD recorded a read of <code>{{ item.compiled_read.name }}</code> on this line.
+                {% else %}No matching compiled read of <code>{{ item.compiled_read.name }}</code> was confirmed on this line.{% endif %}</p>
+                {% endif %}
+                {% if item.model_review %}
+                <p>{% if item.model_review.focus == 'entry_boundary' %}<a class="flagged" href="{{ url_for('studio_revision',input=item.id,**studio_args) }}">AI flagged for review</a>{% else %}<strong>Model review</strong>{% endif %} · {{ item.model_review.guidance }}</p>
+                <p>{{ 'Source syntax check' if item.model_review.check == 'syntax' else 'Source anchor check' }} · {{ item.model_review.result }}</p>
+                {% elif model_status.state in ['complete', 'partial'] %}
+                <p>Outside the model sample</p>
+                {% endif %}
+            </li>
+            {% endfor %}
+        </ul>
+        {% else %}
+        <p>No saved markers match this view.</p>
+        {% endif %}
+        <nav class="pager" aria-label="Input map pages">
+            {% if page > 1 %}<a href="{{ url_for('explore_input_map', category=category, focus=focus, page=page-1, **map_args) }}">Previous markers</a>{% endif %}
+            {% if has_next %}<a href="{{ url_for('explore_input_map', category=category, focus=focus, page=page+1, **map_args) }}">Next markers</a>{% endif %}
+        </nav>
+        {% endif %}
+    </section>
+</main>
+</body>
+</html>

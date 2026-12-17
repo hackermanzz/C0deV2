@@ -1,0 +1,10 @@
+{% macro ai_badge(rec) -%}
+{%- if rec and rec.verdict -%}<span class="ai-badge ai-{{ rec.verdict.verdict }}">{{ ai_verdicts[rec.verdict.verdict] }} · {{ rec.verdict.confidence }}</span>
+{%- elif rec and rec.state in ['queued','running'] -%}<span class="ai-badge">Claude is checking</span>
+{%- elif rec and rec.state=='failed' -%}<span class="ai-badge">AI check failed</span>
+{%- else -%}<span class="ai-badge">Not yet reviewed by AI</span>{%- endif -%}
+{%- endmacro %}
+{% macro confirm_badge(crec) -%}
+{%- set key = confirm_view(crec, confirmation.active).key if confirmation else none -%}
+{%- if key %} <span class="ai-badge confirm-badge confirm-{{ key }}" data-confirm="{{ key }}" title="Dynamic confirmation in a disposable offline sandbox">{{ confirm_labels[key] }}</span>{% endif -%}
+{%- endmacro %}

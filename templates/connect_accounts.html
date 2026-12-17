@@ -1,0 +1,35 @@
+{% set options = review_providers() %}
+{% set accounts = [
+    {'id': 'codex', 'name': 'Codex (ChatGPT)', 'url': url_for('codex_availability'),
+     'steps': [('Install the CLI once', 'npm install -g @openai/codex'),
+               ('Sign in with ChatGPT', 'codex login'),
+               ('Connect automatically at Windows sign-in', '.\\Codex-Autoconnect.ps1')]},
+    {'id': 'claude_code', 'name': 'Claude (Claude Code)', 'url': url_for('claude_availability'),
+     'steps': [('Install the CLI once', 'npm install -g @anthropic-ai/claude-code'),
+               ('Sign in with your claude.ai account', 'claude auth login'),
+               ('Start the helper and leave it running', '.\\Connect-Claude.cmd')]},
+    {'id': 'claude_code_opus', 'name': 'Claude Opus (Claude Code)', 'url': url_for('claude_opus_availability'),
+     'steps': [('After Claude is signed in, start the Opus helper and leave it running', '.\\Connect-Claude-Opus.cmd')]},
+] %}
+<section class="paper connect" id="connect-accounts" aria-labelledby="connect-title">
+    <h2 id="connect-title">Connect accounts</h2>
+    <p class="intro">Reviews can use your ChatGPT or Claude subscription. Sign-in happens on this computer in a terminal, never in the browser, and no API key is stored. Run the commands in PowerShell from the project folder. This page updates by itself when a connection comes up.</p>
+    {% for account in accounts %}
+    {% set model = (options|selectattr('id', 'equalto', account.id)|first).model %}
+    <details class="connect-row" data-connect-status="{{ account.url }}" data-connect-id="{{ account.id }}"{% if not model %} open{% endif %}>
+        <summary>
+            <span class="connect-name">{{ account.name }}</span>
+            <span class="connect-state" role="status" data-state="{{ 'connected' if model else 'waiting' }}">{{ 'Connected · ' ~ model if model else 'Not connected' }}</span>
+        </summary>
+        <ol class="connect-steps">
+            {% for label, command in account.steps %}
+            <li><span>{{ label }}</span>
+                <span class="connect-cmd"><code>{{ command }}</code><button type="button" data-copy="{{ command }}">Copy</button></span>
+            </li>
+            {% endfor %}
+        </ol>
+    </details>
+    {% endfor %}
+    <small>Anyone who can use this workbench can spend a connected plan's allowance, and the code a model reads is sent to its provider. Connect only on a trusted workstation. Local or static review stays the default until you choose a connected model.</small>
+</section>
+<script type="module" src="{{ url_for('static', filename='connect_panel.js') }}"></script>

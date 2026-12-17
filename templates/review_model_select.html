@@ -1,0 +1,46 @@
+{% set options = review_providers() %}
+{% set local_available = options|selectattr('id', 'equalto', 'local')|selectattr('model')|list %}
+<div class="upload-review-choice">
+    <label for="{{ picker_id }}">Review model</label>
+    <select id="{{ picker_id }}" name="review_provider" aria-describedby="{{ picker_id }}-note">
+        {% for option in options if option.id != 'claude' or option.model %}
+        <option value="{{ option.id }}"{% if not option.model %} disabled{% elif option.id == 'local' or (option.id == 'off' and not local_available) %} selected{% endif %}>
+            {{ option.label }}{% if not option.model %} · Setup required{% elif option.id in ('codex', 'claude', 'claude_code', 'claude_code_opus') %} · {{ option.model }}{% endif %}
+        </option>
+        {% endfor %}
+    </select>
+    <small id="{{ picker_id }}-note">Every upload gets a local input map. Codex uses the workstation’s ChatGPT sign-in and counts toward its usage limits. Only categories, rules, handling labels, call patterns and operation summaries leave the workstation.</small>
+    {% if options|selectattr('id', 'equalto', 'codex')|rejectattr('model')|list %}
+    <details data-codex-status="{{ url_for('codex_availability') }}">
+        <summary>Waiting for Codex · connection help</summary>
+        <small>On Windows, the automatic connector uses your ChatGPT sign-in when this project's review service starts.
+            If it stays disconnected, check <code>codex login status</code> and the automatic connection setup in the README.</small>
+    </details>
+    {% else %}
+    <small>Codex connected through ChatGPT. Select it above to use it for this revision.</small>
+    {% endif %}
+    {% set opus_options = options|selectattr('id', 'equalto', 'claude_code_opus')|list %}
+    {% if opus_options and not opus_options[0].model %}
+    <details data-claude-opus-status="{{ url_for('claude_opus_availability') }}">
+        <summary>Waiting for Claude Opus · connection help</summary>
+        <small>Run <code>Connect-Claude-Opus.cmd</code> on the host. Check with <code>py -3 connect_claude.py --opus --status</code>.</small>
+    </details>
+    {% elif opus_options %}
+    <small>Claude Opus connected through Claude Code. Select it above to use it for this revision.</small>
+    {% endif %}
+    {% set claude_options = options|selectattr('id', 'equalto', 'claude_code')|list %}
+    {% if claude_options %}
+    <small class="cloud-disclosure" data-claude-disclosure>Claude reads code from this upload through read-only tools to check findings. What it reads is sent to Anthropic under your Claude plan.</small>
+    {% if not claude_options[0].model %}
+    <details data-claude-status="{{ url_for('claude_availability') }}">
+        <summary>Waiting for Claude · connection help</summary>
+        <small>Run <code>claude auth login</code> on the host if needed, then <code>Connect-Claude.cmd</code>. Check with <code>py -3 connect_claude.py --status</code>.</small>
+    </details>
+    {% else %}
+    <small>Claude connected through Claude Code. Select it above to use it for this revision.</small>
+    {% endif %}
+    {% endif %}
+    {% if options|selectattr('id', 'in', ('codex', 'claude_code', 'claude_code_opus'))|rejectattr('model')|list %}
+    <script type="module" src="{{ url_for('static', filename='codex_status.js') }}"></script>
+    {% endif %}
+</div>

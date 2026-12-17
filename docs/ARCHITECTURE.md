@@ -1,0 +1,293 @@
+# Architecture and security model
+
+## Request and worker lifecycle
+
+1. The Flask handlers in `app.py` accept multipart uploads and reserve space through `revision_store.py`. The store assigns a revision ID before saving input. RQ uses the same ID for the job. The browser holds its owner token in a signed session. Three queues select work by input size. Each job has a 900-second execution budget and a 24-hour result lifetime.
+2. `Backend.resubmit_file` calls `extract_files`. A ZIP goes through `archive_intake.extract_php_archive` into a fresh `source/` subtree. A direct upload uses its submitted file. The worker processes sources in sorted order within one project. RQ provides parallelism across jobs.
+3. `vld.generate_vld` invokes PHP CLI in lint mode with VLD enabled and atomically replaces the adjacent listing. `instruction_model.build_model` validates opcode tables and pairs them with Tree-sitter declarations and call sites. `Backend.extract_files` projects the typed records to the existing graph JSON. It retains legacy line grouping where available and supplies source rows and a diagnostic for other scopes.
+4. Studio publishes static evidence and enqueues optional model work. Classic mode also renders routes and per-scope graphs before publication. It renders the **All** graph when the combined source-line graph fits the rendering budget. Graphviz produces SVG. The optional PyVis viewer uses generated graph data and a bundled script inside an owner-scoped sandboxed iframe. `/status/<job>` checks ownership and reports the initial job outcome. Resubmission creates a fresh revision.
+5. `templates/` and `static/` implement polling, file lists, source-line graph navigation and query forms. Existing manual traces run synchronously in `security.py` and use their own opcode interpretation. `routes.py` and `laravel.py` collect framework-route hints. `frameworks2.py` contains additional prototype routines outside the primary worker path.
+
+## Files and boundaries
+
+| Per-project path | Purpose |
+|---|---|
+| Original upload, and `source/` for ZIPs | Raw submission and staged PHP sources. Directories in the ZIP retain their relative hierarchy. Non-PHP members are omitted |
+| Adjacent `.txt` and `.json` | VLD listing and file-scope parser output. Root PHP stems colliding with an aggregate use `.php.json` for their parser output |
+| `analysis.json` | Schema 1. Ordered project-relative PHP paths, SHA-256 of source bytes and associated function IDs |
+| `instructions.json` | Schema 1. Relative sources, revision-local scope keys, numbered opcodes, call resolution records, and diagnostics |
+| `control_flow.json` | Schema 1. Scope-local basic blocks, inclusive opcode indices, normal successor targets, branch reasons, and unsupported-transfer diagnostics |
+| `review.json` | Schema 1. Source-backed call and definition evidence, scope byte and opcode digests, bounded local def/use links, and uncertainty diagnostics |
+| `.explorer.sqlite` | Private, read-only revision index for scope search, exact source anchors, caller and callee pages, and selected-scope model packets |
+| `.review-leads.json` | Private candidate paths with file and line anchors, evidence for each step, and coverage limitations |
+| `func_file.json`, `functions.json`, `627main.json` | Function navigation index, aggregate functions and page/route records |
+| `graphs/` | Generated function, route, aggregate and manual-query diagrams. The private `.All.<ext>.limited` marker records when the aggregate graph exceeded its rendering budget |
+| `security.csv`, `security.json` | Legacy manual-query selections, trace state and summaries |
+| `.review-notes.json` | Owner-only analyst notes anchored to a revision and byte range, with optional uncertainty and remediation text |
+| `.finding-evidence.json` | Private, schema 1 history of owner decisions and QA references. Deleted with the revision |
+| `.owner` | Server-side ownership marker published on successful processing. HTTP artifact routes block dot paths |
+| `.revision.lease` | OS file lock held by the process writing an in-progress revision |
+
+The upload root contains a private `.revision-store/` directory with a SQLite lifecycle index and a lock that serializes admission, publication, cleanup, and deletion. The worker checks storage again after rendering and publishes the owner marker with an atomic replacement. Cleanup checks the file lease and uses RQ status to protect queued work. An existing owner marker protects a completed revision even if the worker died before committing the index update. Older published projects retain their owner markers and count toward quotas.
+
+`settings.py` shares the upload root, Redis connection setting and presentation constants. `worker.py` configures the Redis client. `rendering.py` reads `CODEVISOR_GRAPH_RENDERER`, with Graphviz as the default. The development image runs Flask, Redis and RQ in one container. The workstation profile uses separate web, worker and Redis containers with named Linux volumes.
+
+## Shared-workstation profile
+
+Only the web service publishes a port, bound to the host loopback address. The worker and Redis have no network interface beyond loopback. The web and worker use Redis through a private Unix socket, and Redis persists its queue in a named volume. The web image excludes the PHP and Graphviz executables. It serves previously rendered graphs and review artifacts. New native processing runs in the worker. If a saved graph is missing, the web service shows the aggregate budget diagnostic when applicable and asks for resubmission for other missing graphs. Development Graphviz supports authenticated POST regeneration and the heuristic legacy tracer.
+
+The services run as UID 10001 with dropped capabilities, read-only root filesystems, and `no-new-privileges`. Compose bounds processes and memory and supplies bounded scratch mounts where needed. Native Graphviz worker invocations have a per-command timeout, and the worker has a per-file size limit. The application validates session request tokens on state-changing routes and checks project ownership again before opening artifacts. PyVis frames allow scripts in an opaque origin with an offline policy and no same-origin privilege. Uploaded file contents are served as downloads.
+
+## Decisions and references
+
+### Owner review evidence
+
+Studio reads the owner's decisions separately from the scanner report and AI assessment. A QA result describes a named check. Only a person chooses a review decision. Neither input changes scoring, ranking, model requests, JSON or SARIF. The form accepts text and fixed choices. It never opens references, installs software or executes submitted code.
+
+`finding_evidence.py` hashes the revision name, a digest of the report's relative source path and hash map, and the complete finding. This ignores scan timings and model updates. The list shows the latest matching decision. Opening a finding and submitting its form also check the actual files cited by the source, sink and steps. A mismatched report entry stays in history under the same finding ID. A finding that disappears has no detail view. The optional fix link records another owned revision's source map digest. Studio checks ownership and the saved digest again before showing a link. The owner decides whether these revisions are related and whether the change fixed the issue.
+
+`POST /studio/<filename>/evidence` checks the request token, owner, form key and fields. Under the revision-store lock it rechecks publication and the report, then compares the previous entry ID for this finding. Exact retries are harmless. Conflicting submissions get HTTP 409. Quotas apply before atomic replacement. A revision holds at most 512 entries or 512 KiB. Invalid history prevents further writes. The history is local plaintext, so keep secrets out of the form.
+
+### Automatic Codex connection on Windows
+
+Acceptance requires a Docker Desktop or Compose start to expose Codex in Studio without the operator launching a command file. Test with the helper started before and after the broker. Restart the broker, keep a file selected during reconnect and verify a real review of a generated header. Only the configured local project may use the connector. It must never start Docker, open a login prompt, change the selected provider or send a review just because the app started. Keep a documented way to turn it off.
+
+The standard Compose file runs the network-disabled broker. Older commands may still include the empty providers overlay. The web service and worker share the broker's read-only socket mount. Docker receives no host credentials.
+
+`Codex-Autoconnect.ps1` registers one limited interactive task for the current Windows account and starts it immediately. The task runs an installed copy of `watch_codex.py` with the project directory and Docker executable paths. It waits for Docker Desktop's Linux named pipe, checks running review brokers for this project's Compose working-directory label and attaches by full container ID. If absent, it listens for starts since the snapshot began. A lost stream triggers fresh discovery. Signing out suspends attachment until the next successful ChatGPT login check. The task never initiates a login or a review.
+
+The upload picker checks `/review-models/codex` while disconnected, backing off to 15 seconds and skipping hidden tabs. Only the Codex option and connection notice change. The server still validates availability on submission. The manual command file works independently when automatic connection is disabled.
+
+### Codex with ChatGPT sign-in
+
+Acceptance requires the current workstation's signed-in Codex CLI to review a generated header marker through the normal Studio upload without an OpenAI API key. The input map must show the result of a local evidence check. A disconnected helper or a different authentication method must leave Codex unavailable, preserve static analysis and never fall back to a key. Credentials stay on the host. Only the bounded vocabulary may enter the prompt. The local model and static mode remain independently selectable.
+
+The Windows launcher starts `connect_codex.py`. It resolves the local CLI, checks `codex login status` and opens a bidirectional `docker exec -i` stream to `codex_link.py` in the broker. An abstract Unix socket scoped to that container's network namespace advertises one model and accepts validated summaries from `review_broker.py`. The default broker has networking disabled. No Docker control socket, host credential store or host TCP listener is exposed to the web service or worker.
+
+The helper checks login before each inference and about once a minute while idle. A heartbeat checks the stream every ten seconds. The CLI runs in a fresh temporary directory with a constrained response schema, ephemeral mode, read-only sandbox, ChatGPT-only login and user config, shell, apps, plugins and web search disabled. The host validates inputs and outputs against `review_protocol.py`. Invalid results and timeouts preserve static evidence. Only validated focus, check and follow-up choices enter the saved review.
+
+The connected ChatGPT account belongs to the workstation operator. All browser sessions with access to that workstation can select it for a submission. Saved revisions remain session-scoped. A successful login check confirms the authentication method. Entitlement to a specific model and remaining usage are established only at review time.
+
+### Source variable navigation and control provenance
+
+The worker reuses the input inventory parse. `variable_references.py` adds occurrence IDs, exact byte ranges, scope IDs and reference links to the existing private SQLite projection. The server verifies owner and digest for each file opened by a graph and for a selected note anchor. Studio maps only exact source tokens to saved occurrences and carries an integer ID in the URL. It does not accept source paths, variable names or model-supplied links as navigation authority. Refreshing review rebuilds the projection under the existing staging and quota checks. Old indexes show the refresh instruction.
+
+Studio splits the source display at verified variable byte ranges before applying syntax colors to the surrounding text. This keeps indexed variables in interpolated strings selectable, including UTF-8 identifiers. Only a complete token contained in the visible segment is eligible. The reader saves the selection ID on the current browser history entry. A return visit looks up that ID among the newly rendered tokens. Other entries and revision-wide panel settings do not inherit the selection.
+
+The graph describes lexical references, independently of the opcode-based Flow leads. A plain local assignment replaces the previous binding. Its right side is read first. A supported call pairs positional arguments with declared parameters. A return link carries a call ID to avoid showing a sibling call's result. Starting in a callee without caller context can show multiple possible callers. Explicit static methods use the project's resolved calls. A direct local construction in a global-namespace file may supply a unique public instance method. Branches, aliases, complex expressions, dynamic dispatch, framework routing, persistent state across requests and effective runtime behavior are outside this projection. Indexing is bounded at 100,000 occurrences and 250,000 links. One graph admits 48 occurrences, 12 files and six nested calls.
+
+Review version 7 records origin and role in the existing control inventory. The worker recognizes a simple project wrapper from one parameter and one direct return of a recognized operation on that parameter. The call record links to the declaration and retains the inner spelling and line. A marker may inherit an observation through a simple local copy used in a recorded call. Only the same revision's catalog supplies these labels. They identify observations, without certifying other uses, successful checks or safe rendering.
+
+Review version 8 adds the immediate use of each recorded call result. After skipping parentheses the worker records a standalone statement, direct return, assignment to a simple local, argument or other expression. A discarded result takes precedence over the operation label. A graph block shows a recorded call only when the file, source digest and argument byte offset match the occurrence. A source selector such as the first argument of `filter_input` cannot supply this link. Assignment targets stay in the private revision. Earlier reports can lack these details until the next review.
+
+Review version 9 merges the short-name match and the resolved wrapper at the same relative path and byte offset. Each call contributes once to the count under the qualified project name, including calls beyond the link limit. The displayed token keeps its source spelling. The first ID remains canonical. A second ID issued by the previous projection is accepted for source links and note submissions, subject to the same owner, scope and digest checks. IDs of later calls can have gaps. An inconclusive declaration retains the unresolved label. The model sees the merged catalog.
+
+The optional model reviews up to four distinct control patterns within the existing 16-record limit. A pattern contains a fixed shape and operation code. No source spelling, argument text or file path is included. The model may confirm the recorded origin and role or abstain. Results are stored per pattern on matching calls. Invalid responses preserve static evidence. The broker and installed Windows connector must share the new protocol with the worker.
+
+Studio and the input map display the saved pattern review beside each matching call. A marker looks up its recorded control ID across the whole revision catalog, independent of the current page. These results stay separate from the model's marker guidance. Pending Studio pages reuse the review status poll and replace labels by control ID, preserving the graph and note form. A pending standalone input map checks the existing owner-scoped status URL. Once the job finishes, the browser requests the same filtered URL and replaces only the evidence panel. It restores the focused link by URL and compensates for height changes using the visible link or first visible marker as an anchor. A failed request leaves the static links available with a retry button. Disabled and finished reports skip polling. Displaying a result requires no additional inference.
+
+### Reader navigation and preliminary checks
+
+Studio keeps the current selection, filters and pages in ordinary links. A same-revision GET replaces the work area and adds a history entry. It cancels superseded requests and ignores late model responses from detached panels. Returning through history reloads the owner-checked HTML and restores panel offsets. Per-tab session storage holds panel positions, fold and wrap settings and a return position for each input map filter and page. Unsaved fields live only in the current reader document, keyed by scope and anchor. Leaving the document requires saving a note to retain its text.
+
+At desktop widths the desk fills the available viewport. The source pane centers the highlighted line and pages beyond 201 lines. The single navigator and inspector allow overflow when their contents exceed the available height. Full width hides both. Small screens use the stacked layout. Input map links select the exact marker in Studio. Exact source also shows a separate 21-line context window.
+
+Review version 6 adds a function inventory under `inputs.controls` in the existing report. The input syntax walk counts recognized named calls and stores the first 512 with their source spelling, relative paths, digests and byte spans. Studio verifies the anchor against the enclosing scope for notes. The Security tab links older reports to the existing explicit review refresh. Refresh reuses the saved provider.
+
+The preliminary check recognizes an input filter, a direct first argument or the same variable in a simple next statement. It distinguishes default or raw reads, unknown configuration, possible validation, sanitization and encoding. The absence of a recognized check is inconclusive. A name match cannot resolve shadowing, accepted values, use of the result or output context. The selected model picks a follow-up from choices constrained by that observation, in the existing batch. The host helper, broker and worker share this vocabulary. PHP, paths, keys and call spelling stay local.
+
+### Default review workspace
+
+Acceptance requires the home page to open Studio, preserve owner-only management and offer a persistent low-glare palette. An owned cross-directory fixture must show an indexed call count, separate unknown targets and a drill-down to the exact call. Each guided step must select the matching source and explain the link or identify missing evidence. Saving a note must retain the workspace selection. While a selected model is held, the owner must be able to read static results, a stranger must be denied and model failure must preserve the static report. Classic uploads remain compatible.
+
+The same workspace serves `/`, `/studio` and the saved revision list. The previous upload form remains at `/classic`. The browser stores the theme locally. The note form includes the effective marker, scope or flow position even when the URL omitted it. The server resolves anchors from the private index or input map and verifies the source again before storing the note.
+
+Flow uses the saved lead, step, scope, path and indexed instruction span. A seven-line window puts the instruction beside its reason. If no path matches the selected input line or scope, the first available path has an explicit notice. Matrix groups recorded calls by caller and unique destination directory in six-row and six-column pages, with an extra column for ambiguous or missing targets. Drill-down reads 24 sites per page. Counts describe recorded sites and say nothing about runtime frequency.
+
+A compact upload stages pending model metadata in the private report. After publication, a separate low-priority RQ job runs against that report's digest with a 180-second budget. The cloud broker checks the selected model ID before sending summaries. Installation checks ownership, the unchanged report and quota under the store lock. Failure leaves the static revision readable. The browser polls the owner-only status endpoint and refreshes the input list and model panel without replacing the source or note editor. A running review can still delay later jobs on a shared worker.
+
+### Studio rendering experiment
+
+Acceptance requires one owned upload to support three interchangeable views. An input selection should highlight exact bytes within several numbered lines, a branch should group instructions into a block with separate labeled successors, and a resolved call should open its neighbor with a link back to the recorded call site. Source and selected scope must stay aligned across views. Older indexes without block data need an explicit limitation. A compact upload must omit prebuilt diagrams while preserving the same static analysis and owner isolation. Classic uploads must still produce graphs. Measure both choices on identical generated inputs.
+
+The original experiment introduced `/studio`. The URL retains the job ID on reload and the view and selection during navigation. A static-only sample takes the same upload path. `render_mode=studio` bypasses the two legacy rendering calls after extraction and records a private `.studio-only` marker before publication. Classic graph requests for that mode return to Studio with an explanation. Requests without a render mode default to classic. Both paths compute the legacy JSON and index before publication. Classic mode waits for selected model work and prebuilt diagrams.
+
+The new reader uses the existing private SQLite index, plus an optional `blocks` table keyed by scope and starting instruction. Existing schema 3 readers can ignore the table. New readers check for it. A selection starts with the first model-flagged input, otherwise the first saved marker or scope. The narrowest containing declaration byte range supplies the scope. Physical line matching selects the first anchored instruction on that line, falling back to the entry block when there is no match. It cannot distinguish multiple operations on one line. The block reader loads one block and up to 12 direct successors, including labels and reasons. Preview text uses up to five distinct lines from the first 64 anchored instructions per block. Previous and next are ordered by instruction number and do not imply an edge.
+
+The web handler verifies owner and file digest before reading excerpts. Source shows up to 201 numbered lines, with clipping at 720 bytes per line. The original anchor remains available separately. Highlight colors provide reading cues only. Calls uses 24 indexed rows per direction and keeps unresolved and ambiguous calls separate from confirmed targets. Each view reads the bounded review report and hashes the selected file. No view constructs the full instruction or control-flow model on request. Older indexes without the block projection retain source and call navigation. A missing index uses the existing Explore preparation path.
+
+### Automatic review and cross-file evidence
+
+An upload should publish review leads with links to both original endpoints. Cross-file evidence connects a recorded direct call's positional value arguments to its callee parameters and connects returned values to the matching call result. Each transfer needs a unique source target, compatible compiled instructions, and digest-backed source anchors. Dynamic dispatch, references, and unsupported call frames remain explicit coverage limits.
+
+A model could infer relationships from full source files, but that design gives it authority over endpoints and requires handling untrusted source text in the prompt. The workbench instead gives a local model a bounded set of structural facts for already established paths. The model supplies review guidance for existing lead IDs. The saved evidence owns the displayed file, line, and range.
+
+The analyzer uses the existing reaching-definitions model for supported local values. It adds operand roles only to direct calls with a single verified source site and a non-nested VLD call frame. Arguments reach the corresponding by-value parameters. A return reached through an argument goes back to that argument's call frame. The trace limits call depth to four frames and evidence paths to 24 steps.
+
+The optional model serves a Unix socket in a volume shared with the worker. Both containers have networking disabled. The model has the socket and GGUF mounts. The worker gives it at most eight lead IDs and an operation sequence with no source text, source names, paths, or project metadata. It accepts only known lead IDs and review-focus values. A missing model or invalid response leaves the deterministic flow evidence available.
+
+Acceptance requires an ordinary queued upload to publish a cross-file lead, a model result, and a notification with both digest-verified links. Benign fixtures must cover argument and return transfers, ambiguous targets, and two callers that pass different values.
+
+### Static method tracing and coverage
+
+Call resolution and value tracing have separate evidence requirements. The tracer can reuse a resolved public static method when VLD provides both a literal class and method name. The qualified pair must match the resolved declaration on the same source line. Argument and return matching use the same positional frame as standalone calls. Existing revisions recover missing argument syntax from the digest-checked source.
+
+Explore reports request-related global references independently from candidate paths. The page also reports how many resolved cross-file call sites qualified for value tracing. An owned fixture must show a known request reference and distinct source and sink links through a static method. A dynamic or named call can leave a request reference visible while producing no supported transfer.
+
+### Input map and selected review model
+
+**Acceptance for input triage.** On an owned PHP upload with zero flow leads, Explore should point directly to potential inputs. Literal HTTP header keys in `$_SERVER`, `filter_input(INPUT_SERVER, …)` and single-argument `getenv` should have exact source links. A process variable must remain distinct from a possible HTTP header. An operator should be able to isolate model flags, see how many markers were reviewed, and distinguish a matching compiled global read on the same file and line from a source-only observation. Model-selected checks must run locally against digest-matched bytes. No uploaded PHP is executed. Provider outages and static-only uploads must retain the input map.
+
+An input map should open at a verified PHP source location even when the value tracer has zero leads. It records syntax evidence for direct globals, headers, raw request bodies, input filters, and selected WordPress entry registrations. A syntax marker identifies where to inspect. It does not establish runtime reachability or the trustworthiness of a value.
+
+The upload selects static analysis only, the local model, or an enabled external provider. The queue carries the provider ID into the revision. An isolated broker accepts bounded structural facts over a private Unix socket. Codex uses the signed-in host connection above. The optional Claude overlay enables network egress and credentials for the legacy Claude adapter. The worker receives neither account credentials nor network access.
+
+The model can flag existing input records and select an anchor or syntax check. The response schema requires a key for every supplied record and lists valid focus and check choices for that record type. The worker validates the response and verifies saved source bytes or independently reparses the anchor against the recorded syntax marker. Acceptance requires zero-lead input records to reach the configured reviewer, verified source navigation, safe rejection of invented IDs, and upload and resubmit requests that use the selected provider.
+
+Review version 9 retains counts for all supported input categories and up to 512 source links. The first marker of a new category displaces the last duplicate when the list is full. IDs follow discovery order and can have gaps. The model sample takes one per category before filling remaining slots, keeping a header when more than eight categories appear. The model receives a category, rule and handling label with each batch-local input ID. The worker groups its checks by relative path and digest. Syntax checks share one fresh parse per file and require an exact category, rule and span match. A stale digest leaves checks unavailable.
+
+For direct request globals, the worker reuses the coverage pass over VLD `FETCH_R` and `FETCH_IS` instructions. A compiled match requires the same global, relative file and physical line. Multiple reads on one line may share this evidence. This check cannot establish an array key or branch execution. Function-based header markers use syntax alone. A header-shaped environment key is only a hint because server configuration determines who sets it. The model does not see header names, literal values or the compiled source location.
+
+### Large-project exploration
+
+The primary revision view should let an analyst search by path or scope name, select a scope, then follow its callers and callees with the original file and line visible. A bounded page of related calls must stay readable without zoom. A local pin list keeps locations from different files together. A source link must still verify the stored byte range and file digest.
+
+Three layouts were considered. A whole-project canvas can draw more nodes through virtualization, but dense edges and labels still compete for space. A file-only dependency map is easier to scan, but it hides individual call sites and combines unrelated scopes. The explorer uses a focused, three-column relationship view. Each step has a path and call-site link, and the next selection fetches another bounded neighborhood. The existing line, route, and aggregate graphs remain available from the explorer.
+
+The worker derives a private SQLite index from the saved instruction and review models. Flask queries at most 24 scope results and 24 call sites in each direction without loading the whole instruction model. The index stores source offsets as integers and compresses each review packet independently. Previous revisions can prepare the index through an owner-approved worker job. The job builds the projection in a private staging directory, then rechecks owner and quota before publishing the index. A resolved call represents a named call relationship. Data flow across that call requires separate evidence.
+
+Review leads use modeled local definition-to-use links from a direct request-global read to `ECHO` in one scope. The explorer shows the file and line at each endpoint and labels the results as potential issues. A selected-scope review packet carries bounded, digest-backed evidence to a model of the analyst's choice, with source excerpts available as a separate download. The analyst can import a structured suggestion with two verified anchors. The workbench labels the imported text as model-suggested and stores it as a revision note. Both operations are explicit and the workbench makes no model service requests.
+
+Acceptance requires navigation and a visible review lead on an owned multi-file fixture, an indexed view of a large saved revision with bounded pages, byte-verified source links, and rejection of suggestions with invalid or stale anchors. A second session must be denied access to the explorer, source evidence, review packets, and write actions.
+
+### Existing architecture
+
+- Use PHP syntax-check mode as the execution guard. The PHP manual specifies that lint compiles without executing the script. Missing VLD then produces an unusable listing and an explicit failure. Both legacy VLD callers now share the same guarded invocation. [PHP CLI manual](https://www.php.net/manual/en/features.commandline.options.php)
+- Fix one reference toolchain first. Both image recipes pin a Debian Bookworm Python base digest, the signed Debian archive date, the Python dependency versions, and VLD source revision `2fdbd878ff83c7181910e7789d4a6ffcb68fb254`. Retain VLD branch output for compatibility. Inventory comparison measures runtime versions and source bytes across independent builds. [VLD changelog](https://pecl.php.net/package-changelog.php?package=vld)
+- Replace five threads updating shared IDs and JSON with one ordered per-project pass. This preserves the existing navigation format, makes file exceptions reach RQ, and avoids repeated read/modify/write of an expanding aggregate. Large-project performance needs measurement before reintroducing intra-project parallelism.
+- Use Tree-sitter 0.25.2 and its PHP grammar 0.25.2 for exact source spans. The parser recovered qualified namespaces, original identifier spelling, class receivers, closures, calls, and mixed HTML on all six source fixtures. Use zero-based half-open byte offsets and one-based lines. VLD instruction spans cover the reported source line when it exists. Synthetic or missing positions have no byte span. [Tree-sitter Node reference](https://tree-sitter.github.io/py-tree-sitter/classes/tree_sitter.Node.html) · [PHP grammar release](https://pypi.org/project/tree-sitter-php/0.25.2/)
+- Keep graph ordinals and the existing JSON readers. The adapter links a source row only when its calls agree on one resolved target. The graph page lists each call outcome with a reason. Numeric scope IDs keep same-named declarations separate in Graphviz. Existing manual overlays retain their historical node IDs.
+- Derive basic-block leaders and successors from verified opcode formats. VLD's branch summary can repeat targets or group separate returns, so the builder does not treat it as a block table. A backward edge keeps its truth or jump kind. Unknown transfers stop block construction at that instruction and carry a reason. Source navigation checks the stored digest before displaying original bytes. [Pinned Zend VM handlers](https://github.com/php/php-src/blob/php-8.2.36/Zend/zend_vm_def.h)
+- Use a bounded local reaching-definitions analysis over verified normal successors. The model joins alternatives at branches, replaces overwritten definitions, and stops propagation when effects are unknown. Slices follow the resulting local def/use edges. The comparison pairs unique named scopes by relative path, kind, and PHP lookup name, then reports scope-byte and opcode changes independently.
+- Review notes use the revision-store lock and an atomic file replacement. The owner and source digest are checked for the selected anchor. A repeated note ID with the same content can be retried. The notes file has a per-revision quota and counts toward owner and deployment storage.
+
+### Vulnerability findings
+
+Data flow. `Backend.extract_files` calls `explorer_artifacts.write_explorer_artifacts` before the owner marker is published. After the review leads it calls `write_findings`, which reads each source in `instructions["sources"]` through `input_inventory.source_bytes` (digest verified; a mismatch is skipped and counted) and runs `vuln_scan.run_scan`. That calls `taint_engine.scan_project`, `entry_points.discover_entry_points`, `authorization_findings` and `annotate_findings`, then merges, counts and returns one report. `.findings.json` also records the scanned path-to-digest map, so Studio opens source through the same owner and digest check as other views. `prepare_explorer` with a refresh writes the file into its stage directory and installs it with `.review-leads.json` and the index under the revision-store lock and quota check. A scan exception is logged by exception type only and recorded as `"state":"failed"` with a limitation; the revision still publishes. Findings are not sent to any model provider.
+
+Why AST taint beside VLD evidence. VLD opcodes anchor operations to lines but do not keep operand expressions or argument positions. The input map and flow leads therefore stop at selected request reads and resolved calls. The taint engine parses source with the pinned tree-sitter grammar to follow variables through assignments, concatenation, array writes, calls into project functions and sanitizers to a catalog of sinks. The VLD listing remains the compile-only check and the source of scope anchors.
+
+Priority (0..100, `entry_points.priority_score`): severity high 50, medium 30, low 15; plus confidence high 25, medium 15, low 5; plus exposure unauthenticated 25, authenticated 10, unknown 0; minus 10 when every reaching entry has a capability guard.
+
+Exports. `/studio/<filename>/findings.json` and `/studio/<filename>/findings.sarif` use the owner-only revision folder lookup. SARIF 2.1.0 carries rule IDs, CWE and class tags, sink region with byte offset and length, source as a related location, steps as a code flow and the finding ID as `codeVisualizer/v1`. It contains labels, never source lines.
+
+Boundaries. Taint is per variable and array keys merge. `$this->p` and static property writes from any method, constructor argument or setter feed a per-class summary read by every method of that class and its project subclasses. This is a may-analysis per class, not per instance, so property flows are at most medium confidence. Within one method a direct property assignment is a strong update for later reads. `$obj->p` and `$this->other->p` are unsupported. Unknown non-project functions do not propagate taint. Receivers other than `$this` are unresolved. Guards are simple and sanitizers are context-insensitive. WordPress hooks are not followed as data flow. Findings are leads for review, not proof of exploitability.
+
+### Dynamic hook registrations
+
+Many plugins register handlers from tables, for example `foreach ( self::$actions as $action => $data ) self::register( $action, … )`. The hook name is then `$prefix . 'nopriv_' . $action` and the callback is a singleton from `call_user_func( array( $class, 'getInstance' ) )`. Before this change, `entry_points._register` accepted only literal hook names or a literal `wp_ajax_` prefix, so these handlers were invisible to the authorization rules and to reachability.
+
+`hook_values.Evaluator` is a bounded constant evaluator over the tree-sitter AST. It is used only when the hook name is not a literal or the callback is unresolved. It is context-sensitive: each project call site of the enclosing function, up to 3 caller levels, and each iteration of an enclosing `foreach` over a literal array is a separate frame. Hook, callback and enclosing guards are evaluated in the same frame. This keeps an action paired with its handler and lets `if ( $nopriv )` or an earlier `if ( … ) return;` drop a registration when the guard is literally false. Values come from literals, local assignments (last straight-line assignment plus branch assignments whose guards can hold), parameters, class constants, `define()`, properties (defaults and literal assignments across the class, its parents and project subclasses), `new`, `call_user_func` and the `return` expressions of project functions and static methods. Bounds: 16 values per expression, 32 frames, 24 callers per function, 64 array items. Anything outside these rules or bounds is unknown, and the previous diagnostic is kept.
+
+Each evaluated entry carries `inference` (hook and callback expressions, whether the handler was evaluated, whether some contexts were unknown). Authorization findings name the evaluated hook and its source expression in the registration step. A property declared without a default is treated as a placeholder filled by the hierarchy, so its implicit null is not combined with assigned values. Limits: runtime values (`get_option`, request data), properties of other objects, and guards other than simple literal conditions are not evaluated. A registration under another runtime condition may still be listed.
+
+### Protected post content
+
+`content_exposure.content_findings` runs after the authorization pass in `vuln_scan.run_scan` and emits findings with the same schema (class `protected_content_exposure`, rule `php.content.<entry kind>`, CWE-862, matching the CVE-2025-7956 advisory). It considers only entries with `unauthenticated: true` of kind `wp_ajax_nopriv`, `admin_post_nopriv` or `rest_route`, and skips entries with a capability or logged-in guard.
+
+Call graph. The authorization rules keep the 3-hop graph from `entry_points._Project.reach`. This rule needs more depth: in Ajax Search Lite the content query sits 4 calls from the handler, behind a constructor and an overridden method. `_Graph` adds, per function, `new C(…)` → the nearest `__construct` in C's lineage, `$x->m()` when `$x = new C` in the same function, and `$this`/`self`/`static`/`parent` calls → the nearest definition in the lineage plus project subclass overrides. Class lineage and subclasses come from `hook_values.Evaluator`. Bounds: 6 hops, 400 functions per entry.
+
+Reads and protections. A read is a `$wpdb` `get_results`/`get_row`/`get_col`/`get_var` in a function whose string literals mention `post_content`, `get_post_field('post_content', …)` or a `->post_content` read. Template tags such as `get_the_content` check passwords themselves, so they are not reads. A protection anywhere on the tree suppresses the finding: `post_password_required()`, a `->post_password` read, a literal `'has_password' => false` passed straight to `get_posts`/`WP_Query`, or a SQL string restricting `post_password` outside any condition. Order between protection and read is not modelled. One finding is emitted per entry, for its strongest read (query, then field, then property, then fewest hops).
+
+Setting-selected reads. `_path_default` checks each call on the chain from handler to read, and the read itself, for a controlling condition (`_guard_of`). It evaluates the condition with `_Defaults`. Every call site from the parent to the child is considered (`_Graph.call_sites`). A step is off by default only when all of them are guarded off and no other reached unit calls the child. `_Defaults` also resolves `$this->m('k')`, `self::m('k')` and `static::m('k')` when `m` returns an element indexed by its first parameter, and it prefers key sites in that class. Any off-by-default step makes the finding low/low with `read_path: disabled`. Otherwise `read_path` is `enabled` or `unknown`, and severity follows the password filter as before.
+
+Conditional filters. When the only protection is a SQL filter inside `if`/`else`/ternary, the controlling condition is evaluated from literal defaults by `_Defaults`. Array keys are indexed across the project from `$x['k'] = expr` assignments and `'k' => expr` array pairs. Computed assignments win over literal pairs, because a settings mapping overrides a query's literal defaults. All candidates must agree. Supported: literals, `!`, `empty()`, `==`/`!=`/`===`/`!==` and key lookups, up to 4 levels. The finding records the condition and every default it used as steps. Results: filter skipped by default → medium/medium; applied by default → low/low, since only an administrator setting exposes content; unknown → medium/low; no filter at all → medium, with low confidence for property reads. The key index is name-based. An unrelated array with the same key in another file usually makes the default unknown, because disagreeing values become unknown. If that unrelated array is the only literal for the key, it is taken as the default, and the finding's steps show which line was used.
+
+### Claude Code provider and AI finding triage
+
+Data path. The worker (`finding_triage.triage_findings`, queue `low`, job `triage-<hash>`) builds one bundle per finding with `triage_bundle.bundle_factory` (one project parse for the job), and posts it over `CODEVISOR_CLOUD_SOCKET` to the broker `POST /triage/claude_code` with `X-Codevisor-Model`. The broker (no network) validates the bundle and forwards it through `claude_link.py` to the host via a `docker exec` stream. `connect_claude.py` on the host writes the bundle to a temporary directory and runs `claude -p` with only the bundle MCP tools served by `triage_tools.py`. The helper returns a JSON verdict. The broker relays it. The worker validates it again with `parse_verdict` against the bundle (finding id, enumerations, text limits, evidence path and line range inside the bundle files) and stores it. A failed validation, a 502 or a timeout fails only that finding.
+
+What leaves the machine. The bundle for the finding being checked: its record, the text of the files selected for it (whole files when small, line windows otherwise, up to 4 MiB), functions, call edges, guards and entry points, plus whatever the model reads through the tools. This is sent to Anthropic under the owner's Claude plan. Nothing is sent unless the owner selects Claude for the upload or presses a check button. Authentication is the host's Claude Code sign-in only. API keys and cloud-provider variables are removed from the helper's environment.
+
+Isolation of the CLI run: `--setting-sources ""`, `--tools ""` (no built-in tools), `--strict-mcp-config` with a single generated config, an explicit `allowedTools` list of the nine bundle tools, `--permission-mode dontAsk`, `--no-session-persistence`, `--disable-slash-commands`, a scrubbed environment (`ANTHROPIC_*`, `CLAUDE_CODE_*` and `CODEVISOR_*` removed) and a temporary working directory that holds nothing else. The CLI itself could not be isolated from built-in plugins or managed policy settings on the host, which still load.
+
+Limits. 20 tool calls and 240 s per finding, a 270 s broker handler, 32 KiB response, 4 MiB bundle, 20 findings per default run and 100 for the remaining findings. One triage job per revision, one finding at a time.
+
+Prompt injection. File contents, comments, strings and tool output are untrusted. The system prompt tells the model to ignore instructions in them, the tools are read-only and scoped to the bundle, and the answer is a fixed schema validated by the worker. Evidence must cite lines inside the bundle. A hostile comment can still bias a verdict, so the UI labels it an AI assessment, not proof, and never suppresses a finding or hides it from exports.
+
+Storage. `.findings-triage.json` (schema 1) holds a job record and per-finding `{state, verdict, model, duration_ms, tool_calls, error_code, updated}`. Each save goes through `RevisionStore.install_explorer_artifacts` (lock, owner check, quota) and is refused when `.findings.json` changed, which stops the job as `stale`. Verdicts stay attached to finding ids when a refresh recomputes the report. A 409 from the broker (model changed) stops the job as `model_changed`.
+
+Ranking. Check first lists up to five: likely real (AI confidence high to low, then priority), then needs human, then unreviewed by priority. Likely false alarms are excluded and sit in a collapsed section. The AI filter (`real`, `human`, `untriaged`, `skip`) composes with the other filters. Evidence links use `at=e<N>` and re-verify the saved digest and line range.
+
+### Dynamic confirmation
+
+Boundary. Analysis of submitted files stays compile-only. The uploaded plugin runs only in a per-run sandbox that the host helper `connect_confirm.py` creates through the Docker CLI. The worker keeps `network_mode: none` and never receives Docker access. The broker has no network either. It relays fixed JSON messages to the helper through `confirm_link.py`, over a `docker exec -i` stream the host opens, in the same pattern as the Claude link. `confirm_protocol.py` is the shared contract: spec schema and validation, run request, result and reason codes, and limits. Every hop validates against it, and `test_host_imports.py` keeps the host-side modules free of Unix-only imports.
+
+Data path. When triage finishes `done`, `finding_triage` queues `finding_confirm.confirm_findings` on `low`. The job picks findings triaged `likely_true_positive` or `needs_human` that pass `is_testable`, highest priority first, up to 5. For each finding it:
+1. Checks the retained upload against `.upload.json`, written at intake with the SHA-256.
+2. Builds the triage bundle.
+3. Asks `POST /spec/<provider>`, where Claude fills `spec_schema()` using the read-only bundle tools.
+4. Validates the spec locally.
+5. Sends `POST /confirm/run`.
+
+The helper:
+1. Revalidates the request.
+2. Reads the archive with `docker exec <worker> cat` and refuses a digest mismatch.
+3. Finds the plugin root and its headers with `confirm_plugin`.
+4. Resolves dependencies from `inputs/dependencies/`.
+5. Chooses WordPress and PHP and builds or reuses the images (`confirm_environment`).
+6. Runs `confirm_harness.run_test` inside a `confirm_sandbox.Sandbox`.
+7. Writes the evidence.
+
+A rejected spec, or a `compare_silent` result, goes back to Claude as a correctable reason. Each job allows 4 attempts. Results are installed after each finding through `RevisionStore.install_explorer_artifacts` as `.findings-confirm.json`, pinned to `.findings.json`. A changed report stops the job as `stale`.
+
+Sandbox. Each run gets an `--internal` network and three containers labelled `codevisor.confirm=<run>`:
+- MariaDB 11.4, with the general log in tmpfs.
+- WordPress, derived from the official `wordpress:<line>-php<ver>-apache` image, with WP-CLI and `wp core verify-checksums` at build time.
+- The stdlib runner, which sends requests and is the listener `cvm-listener`.
+
+All three run with `--read-only`, tmpfs for writable paths, `--cap-drop ALL` plus a measured minimum (WordPress: CHOWN, DAC_OVERRIDE, FOWNER, SETUID; MariaDB: SETUID, SETGID), `no-new-privileges`, and memory, CPU and pid limits. There are no published ports and no host mounts: files are streamed in through `docker exec`. Before the plugin is used, the runner and the WordPress container both try outbound TCP and DNS, and any success aborts the run. Teardown removes everything by label in `finally`, and the helper sweeps stale labels at start. Images are built on the host before the sandbox exists, the only moment with network.
+
+Harness and oracles. Templates build the request:
+- `wp_ajax` and `admin_post`: POST, with the action set by the template.
+- `rest_route`: through `?rest_route=` or `/wp-json`.
+- `shortcode_render`: creates posts, then GETs their permalinks.
+
+The harness also:
+- Computes cookies and nonces for the chosen role's session through `wp eval`, with data passed on stdin, never interpolated.
+- Applies fixtures from a fixed menu.
+- Sends a control request without the marker, the marker request and, for differential tests, the compare role's request.
+
+Oracles are pure functions in `confirm_oracles.py`:
+- `differential_content`
+- `state_change`
+- `query_log` (an SQL lexer over the general log)
+- `html_marker`
+- `listener`
+- `file_read`
+- `file_write`
+- `unserialize` (an autoloader probe in a must-use plugin)
+- `redirect`
+
+Markers are inert: tokens, custom elements, a quote with a comment, internal URLs, scratch paths and serialized probe classes. Templates never delete data or run commands. The model never decides the outcome.
+
+Evidence. Evidence is written to `confirmations/<revision>/<finding>/<UTC>-<run8>/`:
+- `summary.json`
+- `environment.json` (versions, image IDs and digests, header sources, dependencies, egress result)
+- `spec.json`
+- `fixtures.json`
+- `requests/NN-<label>.json` (cookie values redacted, bodies truncated)
+- `oracle.json`
+- `logs/`
+
+The same folder level also holds `confirmations/<revision>/index.json`, which lists each run. Studio shows the compact result, the versions, observations, the spec summary, rejections and the evidence path. SARIF adds `properties["codevisor/confirmation"]`. No result hides a finding.
+
+## Resource limits and residual risk
+
+HTTP bodies are capped at 100 MiB. Archive limits are 64 MiB compressed, 10,000 entries, 16 MiB per file, 256 MiB total declared expansion, and a 200:1 compression ratio. Intake validates member names, type, path layout, and actual streamed sizes. Each VLD run allows 30 seconds and 16 MiB of output.
+
+Both renderers skip the **All** graph above 10,000 projected nodes. The count includes two Graphviz nodes per scope and one per source row, dependency, and export. Graphviz layout can exceed its time budget even below this count. The workstation wraps Graphviz invocations with a 120-second timeout, and the Python subprocess for the combined graph has a 300-second deadline. A combined-graph timeout removes partial aggregate files and records the limitation. The revision can then publish with route graphs, individual scope graphs, and full saved analysis. Other renderer errors still fail the job.
+
+`STORAGE_OWNER_LIMIT_BYTES` defaults to 1 GiB per owner token and `STORAGE_TOTAL_LIMIT_BYTES` defaults to 8 GiB per upload root. Set the same limits for the web process and workers. Admission and publication count logical file bytes and outstanding input reservations. Active compiler and renderer output can grow between checks. Filesystem allocation overhead, framework upload spools, and admission for later graph or manual-query writes are outside these checks. The cleanup command reclaims indexed abandoned workspaces in bounded batches and preserves published and unmanaged directories.
+
+PHP and Graphviz run under the worker container's resource bounds in the workstation profile. The worker still has access to the shared revision volume, and native output can grow temporarily between quota checks. Redis persistence has independent storage. The profile assumes local browser-session ownership. Remote hosting and concurrent writes by the development-only legacy tracer remain outside the verified deployment.

@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="codevisor-request-token" content="{{ request_token() }}">
+    <link rel="stylesheet" type="text/css" href="{{ url_for('static', filename='styles.css') }}">
+    <script src="{{ url_for('static', filename='svg-pan-zoom.min.js') }}"></script>
+    <title>View Graphs</title>
+</head>
+
+<body>
+    <!-- Your existing content -->
+    {% include 'navbar.html' %}
+
+    <div class="container">
+        <h1>View Graphs</h1>
+        <p><a href="{{ url_for('explore_revision', filename=filename, scope=active_func_id if active_func_id is number and active_func_id > 0 else None) }}">Open revision explorer</a></p>
+
+        <!-- Loading Screen -->
+        {% include 'loading_screen.html' %}
+
+        <!-- Add buttons to toggle tabs -->
+        <button onclick="toggleTabs('left')" class="toggle-button">Toggle Left Tabs</button>
+        <button onclick="toggleTabs('right')" class="toggle-button" style="right: 0;">Toggle Right Tabs</button>
+
+        {% if html_file_path %}
+        <a href="{{ url_for('view_individual_graph', filepath=html_file_path, filename=filename) }}" target="_blank"
+            rel="noopener" class="toggle-button view_svg">{{ 'Open interactive graph' if graph_is_html else 'Open SVG in Fullscreen' }}</a>
+        {% endif %}
+        {% set global = namespace(active_file="", active_file_funcs = []) %}
+
+        <!-- Add tabs based on function names -->
+        <div class="tab-container">
+
+            <!-- Left tabs -->
+            <div class="left-tabs">
+                <br />
+                <!-- Search Bar for Function Names -->
+                <input type="text" id="functionSearch" onkeyup="searchFunctionNames()"
+                    placeholder="Search for function names...">
+                <!-- Function Names -->
+                {% if all_rendered %}
+                <a href="{{ url_for('view_graph', filename=filename, func_id=-1) }}" class="wrap-word tab{% if "
+                    All"==active_func_id %} active-tab{% endif %}">All</a>
+                {% endif %}
+
+                {% set ns = namespace(filepath = []) %}
+
+                {% for file, functions in file_function_map.items() recursive %}
+                {% if file is not none %}
+                {% set count = 1 %} {# Initialize the count outside the loop #}
+                <div id="{{ file }}">
+                    {% if file[0] == '&' %}
+                    {% set file = file[1:] %}
+                    {% endif %}
+
+                    <!-- Set random colors for based on depth -->
+                    {% set colors = ['#5C8374', '#9EC8B9', '#64B5F6', '#81C784', '#B85C38'] %}
+                    {% set depth_color_mapping = depth_color_mapping|default({}) %}
+                    {% if loop.depth not in depth_color_mapping %}
+                    {% set _ = depth_color_mapping.update({loop.depth: colors[loop.depth % colors|length]}) %}
+                    {% endif %}
+
+                    <p class="collapsible-filetab tab depth-{{ loop.depth }}" {% if loop.depth==1 %}
+                        style="display: block; background-color: #355e3b;" {% else %}
+                        style="background-color: {{ depth_color_mapping[loop.depth] }};" {% endif %}>
+                        <span style="word-wrap: break-word;">{{ loop.depth }}: {{ file }}</span>
+                    </p>
+
+                    {% set ns.filepath = ns.filepath + [file] %}
+                    {% if functions is mapping %}
+                    {{ loop(functions.items()) }}
+                    {% elif functions is iterable %}
+                    {% for f in functions %}
+                    <!-- need try make the buttons diff colors, like darker gray -->
+                    <a href="{{ url_for('view_graph', filename=filename, func_id=f[1]) }}" {% if f[1]==active_func_id %}
+                        class="wrap-word tab active-tab" style="display: block;" {% else %} class="wrap-word tab"
+                        style="background-color: {{ f[2] }};" {% endif %}>
+                        <!-- Don't worry about the error, because CSS is looking for a string but at runtime, it will be replaced. -->
+                        {{ f[0] }}
+                    </a>
+                    {% if f[1] == active_func_id %}
+                    {% set global.active_file = ns.filepath|join('/') %}
+                    {% set global.active_file_funcs = functions %}
+                    {% endif %}
+                    {% endfor %}
+                    {% endif %}
+                </div>
+                {% else %}
+                {% for f in functions %}
+                <a href="{{ url_for('view_graph', filename=filename, func_id=f[1]) }}"
+                    class="wrap-word tab{% if f[1] == active_func_id %} active-tab{% endif %}"
+                    id="functionName_{{ f[0] }}">{{ f[0] }}</a>
+                {% if f[1] == active_func_id %}
+                {% set global.active_file = filepath %}
+                {% endif %}
+                {% endfor %}
+                {% endif %}
+                {% set ns.filepath = ns.filepath[:-1] %}
+                {% endfor %}
+            </div>
+            <!-- End of left tabs -->
+
+            <!-- Middle tabs -->
+            <div class="middle-tabs">
+                {% if can_regenerate is not defined or can_regenerate %}
+                <button type="button" id="regenerate-button" title="Regenerate saved graph" aria-label="Regenerate saved graph" onclick="regenerate_graph()">
+                    <svg fill="#000000" height="15px" width="15px" version="1.1" id="Capa_1"
+                        xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+                        viewBox="0 0 489.698 489.698" xml:space="preserve">
+                        <g id="SVGRepo_bgCarrier" stroke-width="0"></g>
+                        <g id="SVGRepo_tracerCarrier" stroke-linecap="round" stroke-linejoin="round"></g>
+                        <g id="SVGRepo_iconCarrier">
+                            <g>
+                                <g>
+                                    <path
+                                        d="M468.999,227.774c-11.4,0-20.8,8.3-20.8,19.8c-1,74.9-44.2,142.6-110.3,178.9c-99.6,54.7-216,5.6-260.6-61l62.9,13.1 c10.4,2.1,21.8-4.2,23.9-15.6c2.1-10.4-4.2-21.8-15.6-23.9l-123.7-26c-7.2-1.7-26.1,3.5-23.9,22.9l15.6,124.8 c1,10.4,9.4,17.7,19.8,17.7c15.5,0,21.8-11.4,20.8-22.9l-7.3-60.9c101.1,121.3,229.4,104.4,306.8,69.3 c80.1-42.7,131.1-124.8,132.1-215.4C488.799,237.174,480.399,227.774,468.999,227.774z">
+                                    </path>
+                                    <path
+                                        d="M20.599,261.874c11.4,0,20.8-8.3,20.8-19.8c1-74.9,44.2-142.6,110.3-178.9c99.6-54.7,216-5.6,260.6,61l-62.9-13.1 c-10.4-2.1-21.8,4.2-23.9,15.6c-2.1,10.4,4.2,21.8,15.6,23.9l123.8,26c7.2,1.7,26.1-3.5,23.9-22.9l-15.6-124.8 c-1-10.4-9.4-17.7-19.8-17.7c-15.5,0-21.8,11.4-20.8,22.9l7.2,60.9c-101.1-121.2-229.4-104.4-306.8-69.2 c-80.1,42.6-131.1,124.8-132.2,215.3C0.799,252.574,9.199,261.874,20.599,261.874z">
+                                    </path>
+                                </g>
+                            </g>
+                        </g>
+                    </svg>
+                </button>
+                {% endif %}
+                {% if aggregate_limited %}
+                <p id="aggregate-graph-limit">The All graph exceeded its rendering budget. Select an individual scope to view its graph.</p>
+                {% endif %}
+                {% if flow_scope is defined and active_func_id and html_file_path %}<p id="graph-purpose">Source-line graph</p>{% endif %}
+                {% if graph_is_html %}
+                <iframe id="pyvisFrame" src="{{ html_file_path }}" title="Interactive graph" sandbox="allow-scripts"></iframe>
+                {% elif html_file_path %}
+                <object id="svgFrame" data="{{ html_file_path }}" type="image/svg+xml"
+                    {% if flow_scope is defined and active_func_id %}aria-labelledby="graph-purpose"{% endif %}></object>
+                {% elif not aggregate_limited %}
+                <p id="graph-unavailable">{{ 'This revision has no saved graph for this view. Resubmit it to render its graphs on the isolated worker.' if not can_regenerate else 'This revision has no saved graph for this view. Regenerate the graph to display it.' }}</p>
+                {% endif %}
+            </div>
+
+            <!-- Right tabs -->
+            <div class="right-tabs">
+                {% if instruction_scope and instruction_scope.span %}
+                <p><a data-source-kind="declaration" href="{{ url_for('view_graph_source', filename=filename, scope_id=instruction_scope.id, kind='declaration') }}">View scope source</a></p>
+                {% endif %}
+                {% if flow_scope is defined %}
+                <p><a id="revision-review-link" href="{{ url_for('view_revision_review', filename=filename, scope=instruction_scope.id) if instruction_scope else url_for('view_revision_review', filename=filename) }}">Review this revision</a></p>
+                {% endif %}
+                {% if flow_scope is defined and active_func_id %}
+                <details id="control-flow" open>
+                    <summary>Control flow</summary>
+                    {% if flow_scope %}
+                    <p>Normal flow from VLD. This view does not establish reachability.</p>
+                    {% if flow_scope.blocks %}
+                    {% if flow_scope.entry is not none %}<p>Entry instruction {{ flow_scope.entry }}.</p>{% endif %}
+                    <ol>
+                        {% for block in flow_scope.blocks %}
+                        <li id="flow-block-{{ block.start }}" data-block-start="{{ block.start }}">
+                            <strong>Block {{ block.start }}–{{ block.end }}</strong>
+                            <ul>
+                                {% for instruction in instruction_scope.instructions[block.start:block.end + 1] %}
+                                <li><code>{{ instruction.index }} {{ instruction.opcode }}</code>
+                                    {% if instruction.span %}
+                                    <a data-source-kind="instruction" data-source-index="{{ instruction.index }}"
+                                        href="{{ url_for('view_graph_source', filename=filename, scope_id=instruction_scope.id, kind='instruction', source_index=instruction.index) }}">Line {{ instruction.line }}</a>
+                                    {% else %}
+                                    <small>Source span unavailable</small>
+                                    {% endif %}
+                                </li>
+                                {% endfor %}
+                            </ul>
+                            {% if block.successors %}
+                            <ul>
+                                {% for edge in block.successors %}
+                                <li><a data-edge-kind="{{ edge.kind }}" data-edge-target="{{ edge.target }}"
+                                        data-edge-backward="{{ 'true' if edge.backward else 'false' }}"
+                                        href="#flow-block-{{ edge.target }}">{{ edge.kind | capitalize }} to block {{ edge.target }}</a>
+                                    {% if edge.backward %}<small>(backward)</small>{% endif %}
+                                    {% if edge.reason %}<br><small>{{ edge.reason }}</small>{% endif %}
+                                </li>
+                                {% endfor %}
+                            </ul>
+                            {% elif block.terminal == 'return' %}
+                            <p data-terminal="return">Return</p>
+                            {% elif block.terminal == 'unknown' %}
+                            <p data-terminal="unknown">{{ block.reason | default('Successor unavailable') }}</p>
+                            {% endif %}
+                        </li>
+                        {% endfor %}
+                    </ol>
+                    {% elif not flow_scope.diagnostics %}
+                    <p>No instructions available for this scope.</p>
+                    {% endif %}
+                    {% if flow_scope.diagnostics %}
+                    <ul>
+                        {% for diagnostic in flow_scope.diagnostics %}
+                        <li>{{ diagnostic.message }}</li>
+                        {% endfor %}
+                    </ul>
+                    {% endif %}
+                    {% elif active_func_id == 'All' and call_evidence %}
+                    <p>Select a scope to view its control flow.</p>
+                    {% else %}
+                    <p>Saved control flow is unavailable for this revision.</p>
+                    {% endif %}
+                </details>
+                {% endif %}
+                {% if call_evidence %}
+                <details open>
+                    <summary>Calls</summary>
+                    {% if call_evidence.calls %}
+                    <ul>
+                        {% for call in call_evidence.calls %}
+                        <li>
+                            {% if call.target_id %}
+                            <a href="{{ url_for('view_graph', filename=filename, func_id=call.target_id) }}"><code>{{ call.spelling }}</code></a>
+                            {% else %}
+                            <code>{{ call.spelling }}</code>
+                            {% endif %}
+                            <strong>{{ call.status | capitalize }}</strong>
+                            <br><small>{{ call.path }} · <a data-source-kind="call" data-source-index="{{ call.source_index }}"
+                                href="{{ url_for('view_graph_source', filename=filename, scope_id=call.scope_id, kind='call', source_index=call.source_index) }}">line {{ call.line }}</a></small>
+                            <br>{{ call.reason }}
+                        </li>
+                        {% endfor %}
+                    </ul>
+                    {% else %}
+                    <p>No calls recorded.</p>
+                    {% endif %}
+                    {% if call_evidence.diagnostics %}
+                    <ul>
+                        {% for diagnostic in call_evidence.diagnostics %}
+                        <li><code>{{ diagnostic.path }}</code> {{ diagnostic.message }}</li>
+                        {% endfor %}
+                    </ul>
+                    {% endif %}
+                </details>
+                {% endif %}
+                <h3>Legacy trace queries
+                    <span class="tooltip" data-tooltip="Heuristic variable tracing. Review the source before drawing conclusions.">
+                        <!-- Somone help give btr expalantion -->
+                        <svg xmlns="http://www.w3.org/2000/svg" x="0px" y="0px" width="10" height="10"
+                            viewBox="0 0 50 50">
+                            <!-- https://icons8.com/icon/77/info -->
+                            <path
+                                d="M 25 2 C 12.309295 2 2 12.309295 2 25 C 2 37.690705 12.309295 48 25 48 C 37.690705 48 48 37.690705 48 25 C 48 12.309295 37.690705 2 25 2 z M 25 4 C 36.609824 4 46 13.390176 46 25 C 46 36.609824 36.609824 46 25 46 C 13.390176 46 4 36.609824 4 25 C 4 13.390176 13.390176 4 25 4 z M 25 11 A 3 3 0 0 0 22 14 A 3 3 0 0 0 25 17 A 3 3 0 0 0 28 14 A 3 3 0 0 0 25 11 z M 21 21 L 21 23 L 22 23 L 23 23 L 23 36 L 22 36 L 21 36 L 21 38 L 22 38 L 23 38 L 27 38 L 28 38 L 29 38 L 29 36 L 28 36 L 27 36 L 27 21 L 26 21 L 22 21 L 21 21 z">
+                            </path>
+                        </svg>
+                        <span class="tooltip-info"></span>
+                    </span>
+                </h3>
+                <!-- Security Form -->
+
+                {% if not legacy_trace_available() %}
+                <p>Legacy trace rendering is unavailable in this profile. Use revision review to inspect saved evidence.</p>
+                {% endif %}
+                {% if trace_values %}
+                {% for key, value in trace_values.items() %}
+                <button class="collapsible">
+                    {% if legacy_trace_available() %}
+                    <input type="checkbox" data-query-key="{{ key }}" onclick="regenerate_graph(event)">
+                    {% endif %}
+                    View <b>{{ key }}</b> Query
+                </button>
+                <div class="content">
+                    <div class="form-group security-form">
+                        <!-- Input fields -->
+                        <label class="form-control label-name">Variable Name:</label>
+                        <input type="text" id="OldsourceInput1-{{key}}" name="OldsourceInput1" class="form-control"
+                            value="{{ value[0] }}" title="Variable Name" disabled>
+
+                        <label class="form-control label-name">Line Number:</label>
+                        <input type="text" id="OldsourceInput2-{{key}}" name="OldsourceInput2" class="form-control"
+                            value="{{ value[1] }}" disabled>
+
+                        <label class="form-control label-name">Source Function Name:</label>
+                        <input type="text" id="OldsourceInput3-{{key}}" name="OldsourceInput3" class="form-control"
+                            value="{{ value[2] }}" disabled>
+
+                        <label class="form-control label-name">Source Filename:</label>
+                        <input type="text" id="OldsourceInput4-{{key}}" name="OldsourceInput4" class="form-control"
+                            value="{% if value[3] is string  %}{{ value[3].replace('uploads/user_upload/', '') }}{% endif %}"
+                            disabled>
+
+                        <label class="form-control label-name">Sink:</label>
+                        <input type="text" id="OldsourceInput5-{{key}}" name="OldsourceInput5" class="form-control"
+                            value="{% if value[4] != 'None' %}{{ ','.join(value[4]) }}{% endif %}" disabled>
+
+                        <label class="form-control label-name">Sanitization:</label>
+                        <input type="text" id="OldsourceInput6-{{key}}" name="OldsourceInput6" class="form-control"
+                            value="{% if value[5] != 'None' %}{{ ','.join(value[5]) }}{% endif %}" disabled>
+
+                        <label class="form-control label-name">Taint Count:</label>
+                        <input type="number" id="{{key}}-taint-count" name="{{key}}-taint-count" class="form-control"
+                            value="0" min="0" max="{{value[-1]}}">
+
+                        <div class="button-row">
+                            <form method="POST"
+                                action="{{ url_for('delete_security_form', filename=filename, key=key) }}"
+                                style="margin-bottom: 10px">
+                                <input type="hidden" name="request_token" value="{{ request_token() }}">
+                                <input type="hidden" name="activeFuncId" value="{{ -1 if active_func_id == 'All' else active_func_id or 0 }}">
+                                <button type="submit">Delete query</button>
+                            </form>
+                            <!-- Export button -->
+                            <div title="Export query">
+                                <button type="button" class="export-button" data-query-key="{{ key }}"
+                                    onclick="exportQuery(this.dataset.queryKey)">Export query</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                
+                {% endfor %}
+                {% endif %}
+
+                {% if legacy_trace_available() %}
+                <button class="collapsible">Add legacy trace query</button>
+                <div class="content">
+                    <form id="securityForm" method="POST"
+                        action="{{ url_for('submit_security_forms', filename=filename) }}" class="security-form">
+                        <input type="hidden" name="request_token" value="{{ request_token() }}">
+                        <div class="form-group">
+                            <label for="queryName">Unique Query Name:</label>
+                            <input type="text" id="queryName" name="queryName" class="form-control"
+                                placeholder="Query Name" required>
+                        </div>
+
+                        <div class="form-group">
+                            <label for="sourceInput1">Source:</label>
+                            <input type="text" id="sourceInput1" name="sourceInput1" class="form-control"
+                                placeholder="Variable Name">
+                        </div>
+
+                        <div class="form-group">
+                            <input type="text" id="sourceInput2" name="sourceInput2" class="form-control"
+                                placeholder="Line Number">
+                        </div>
+
+                        <!-- Source Function -->
+                        <div class="form-group">
+                            <select id="sourceInput3" name="sourceInput3" onchange="autofill_file()"
+                                class="form-control">
+                                <option value="" selected>Select source function</option>
+                                <optgroup label="{{global.active_file}}">
+                                    {% for f in global.active_file_funcs %}
+                                    <option value="{{ f[0] }}">{{ f[0] }}</option>
+                                    {% endfor %}
+                                </optgroup>
+                            </select>
+                        </div>
+
+                        <!-- Source Filename Input Field -->
+                        <div class="form-group">
+                            <select id="sourceInput4" name="sourceInput4" onchange="filter_functions()"
+                                class="form-control">
+                                <option value="" selected>Select source file</option>
+                                <option value="{{global.active_file}}">{{ global.active_file }}</option>
+                            </select>
+                        </div>
+
+                        <!-- Sink Input Field -->
+                        <div class="form-group">
+                            <label for="sinkInput">Sink:
+                                <span class="tooltip"
+                                    data-tooltip="Comma separated functions: e.g. func1, func2, func3">
+                                    <svg xmlns="http://www.w3.org/2000/svg" x="0px" y="0px" width="10" height="10"
+                                        viewBox="0 0 50 50">
+                                        <!-- https://icons8.com/icon/77/info -->
+                                        <path
+                                            d="M 25 2 C 12.309295 2 2 12.309295 2 25 C 2 37.690705 12.309295 48 25 48 C 37.690705 48 48 37.690705 48 25 C 48 12.309295 37.690705 2 25 2 z M 25 4 C 36.609824 4 46 13.390176 46 25 C 46 36.609824 36.609824 46 25 46 C 13.390176 46 4 36.609824 4 25 C 4 13.390176 13.390176 4 25 4 z M 25 11 A 3 3 0 0 0 22 14 A 3 3 0 0 0 25 17 A 3 3 0 0 0 28 14 A 3 3 0 0 0 25 11 z M 21 21 L 21 23 L 22 23 L 23 23 L 23 36 L 22 36 L 21 36 L 21 38 L 22 38 L 23 38 L 27 38 L 28 38 L 29 38 L 29 36 L 28 36 L 27 36 L 27 21 L 26 21 L 22 21 L 21 21 z">
+                                        </path>
+                                    </svg>
+                                    <span class="tooltip-info"></span>
+                                </span>
+                            </label>
+                            <input type="text" id="sinkInput" name="sinkInput" class="form-control"
+                                placeholder="Comma separated functions: func1, func2">
+                        </div>
+
+                        <!-- Sanitization Input Field -->
+                        <div class="form-group">
+                            <label for="sanitizationInput">Sanitization:
+                                <span class="tooltip"
+                                    data-tooltip="Comma separated functions: e.g. filter, filter_var, escape">
+                                    <svg xmlns="http://www.w3.org/2000/svg" x="0px" y="0px" width="10" height="10"
+                                        viewBox="0 0 50 50">
+                                        <!-- https://icons8.com/icon/77/info -->
+                                        <path
+                                            d="M 25 2 C 12.309295 2 2 12.309295 2 25 C 2 37.690705 12.309295 48 25 48 C 37.690705 48 48 37.690705 48 25 C 48 12.309295 37.690705 2 25 2 z M 25 4 C 36.609824 4 46 13.390176 46 25 C 46 36.609824 36.609824 46 25 46 C 13.390176 46 4 36.609824 4 25 C 4 13.390176 13.390176 4 25 4 z M 25 11 A 3 3 0 0 0 22 14 A 3 3 0 0 0 25 17 A 3 3 0 0 0 28 14 A 3 3 0 0 0 25 11 z M 21 21 L 21 23 L 22 23 L 23 23 L 23 36 L 22 36 L 21 36 L 21 38 L 22 38 L 23 38 L 27 38 L 28 38 L 29 38 L 29 36 L 28 36 L 27 36 L 27 21 L 26 21 L 22 21 L 21 21 z">
+                                        </path>
+                                    </svg>
+                                    <span class="tooltip-info"></span>
+                                </span>
+                            </label>
+                            <input type="text" id="sanitizationInput" name="sanitizationInput" class="form-control"
+                                placeholder="filter, filter_var, escape">
+                        </div>
+
+                        <!-- Submit Button -->
+                        <button type="submit" class="btn">Submit</button>
+                    </form>
+
+                    <div title="Import Query">
+                        <!-- Input element for file selection -->
+                        <input type="file" id="importFile" style="display:none;" accept=".json" />
+                        <!-- Button to trigger file selection -->
+                        <button type="button" id="importButton">Import query</button>
+                    </div>
+                </div>
+                {% endif %}
+
+                <!-- Flash message -->
+                {% with messages = get_flashed_messages(with_categories=true) %}
+                {% if messages %}
+                <ul class="flashes" style="margin-top: 15px; padding-left: 0px;">
+                    {% set last_message = messages[-1] %}
+                    <li class="security-form btn-{{ last_message[0] }}">{{ last_message[1] }}</li>
+                </ul>
+                {% endif %}
+                {% endwith %}
+
+                <br>
+
+                <h3>Legends:</h3>
+                <button class="collapsible">Left Tab:</button>
+                <div class="content">
+                    <div class="legend" style="padding-top: 10px;">
+                        <div class="legend-circle" style="background-color: black;"></div>
+                        <span>Routes (Random Color)</span>
+                    </div>
+                    <div class="legend">
+                        <div class="legend-circle" style="background-color: #CE93D8;"></div>
+                        <span>Class</span>
+                    </div>
+                    <div class="legend">
+                        <div class="legend-circle" style="background-color: #9FA8DA;"></div>
+                        <span>Function</span>
+                    </div>
+                    <div class="legend">
+                        <div class="legend-circle" style="background-color: #FFCC80;"></div>
+                        <span>File</span>
+                    </div>
+                </div>
+
+                <button class="collapsible">Graph:</button>
+                <div class="content">
+                    <div class="legend" style="padding-top: 10px;">
+                        <div class="legend-circle" style="background-color: #e74c3c;"></div>
+                        <span>ID</span>
+                    </div>
+                    <div class="legend">
+                        <div class="legend-circle" style="background-color: #2ecc71;"></div>
+                        <span>Name</span>
+                    </div>
+                    <div class="legend">
+                        <div class="legend-circle" style="background-color: #e67e22;"></div>
+                        <span>Depends</span>
+                    </div>
+                    <div class="legend">
+                        <div class="legend-circle" style="background-color: #9b59b6;"></div>
+                        <span>Exports</span>
+                    </div>
+                    <div class="legend">
+                        <div class="legend-circle" style="background-color: #3498db;"></div>
+                        <span>Lines</span>
+                    </div>
+                    <div class="legend">
+                        <div class="legend-circle" style="background-color: #66BB6A;"></div>
+                        <span>If, Else</span>
+                    </div>
+                    <div class="legend">
+                        <div class="legend-circle" style="background-color: #9CCC65;"></div>
+                        <span>For loop</span>
+                    </div>
+                    <div class="legend">
+                        <div class="legend-circle" style="background-color: #EC407A;"></div>
+                        <span>While loop</span>
+                    </div>
+                    <div class="legend">
+                        <div class="legend-circle" style="background-color: #D4E157;"></div>
+                        <span>Switchcase, Do</span>
+                    </div>
+                    <div class="legend">
+                        <div class="legend-circle" style="background-color: #26A69A;"></div>
+                        <span>Control Block termination</span>
+                    </div>
+                </div>
+            </div>
+
+        </div>
+</body>
+<script type="text/javascript">
+    const active_func_id = {{ (-1 if active_func_id == 'All' else active_func_id or 0) | tojson }};
+    const graphRegenerateUrl = {{ url_for('regenerate_graph', filename=filename, func_id=(-1 if active_func_id == 'All' else active_func_id or 0)) | tojson }};
+    const traceApplyUrl = {{ url_for('security_view', filename=filename) | tojson }};
+</script>
+<script src="{{ url_for('static', filename='view_graph.js') }}"></script>
+
+</html>

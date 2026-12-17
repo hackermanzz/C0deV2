@@ -1,0 +1,7 @@
+ARG PYTHON_IMAGE=python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1
+FROM ${PYTHON_IMAGE}
+RUN useradd --system --no-create-home --uid 10001 --shell /usr/sbin/nologin cvmrunner
+COPY confirm_runner.py /runner/confirm_runner.py
+USER cvmrunner
+WORKDIR /tmp
+CMD ["python", "-I", "/runner/confirm_runner.py", "serve"]

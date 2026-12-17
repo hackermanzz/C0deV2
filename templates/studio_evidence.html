@@ -1,0 +1,68 @@
+{% macro observation(entry) %}
+    <div class="observation">
+        <strong>{{ review.decisions[entry.decision] }}</strong>
+        {% if entry.key != review.key or review.error %}<small>Historical · source or finding changed</small>{% endif %}
+        <small><time datetime="{{ entry.saved }}">{{ entry.saved[:10] }} {{ entry.saved[11:16] }} UTC</time></small>
+        <p>{{ entry.note }}</p>
+        {% if entry.versions %}<small>Software · {{ entry.versions }}</small>{% endif %}
+        {% if entry.configuration %}<small>Configuration · {{ entry.configuration }}</small>{% endif %}
+        <small>QA · {{ review.results[entry.result] }}{% if entry.reference %} · {{ entry.reference }}{% endif %}</small>
+        {% if entry.revision %}
+            {% if review.fixes[entry.revision] == entry.fix_sources %}
+            <small>Fix recorded in <a href="{{ url_for('studio_revision', filename=entry.revision, view='findings') }}">{{ entry.revision }}</a></small>
+            {% else %}<small>Fix revision changed or unavailable · {{ entry.revision }}</small>{% endif %}
+        {% endif %}
+    </div>
+{% endmacro %}
+<section id="finding-evidence" aria-label="Review evidence">
+    <h4>Review evidence <span class="count">{{ review.history|length }}</span></h4>
+    {% set current = review.latest.get(finding.id) %}
+    {% if review.error %}<p role="alert">{{ review.error }}</p>
+    {% elif current %}{{ observation(current) }}
+    {% elif review.history %}<p>The finding or source changed. Review the earlier entries before making a new decision.</p>
+    {% else %}<small>No owner review yet.</small>{% endif %}
+    {% if not review.error %}
+    <details class="add-evidence">
+        <summary>{{ 'Add an update' if review.history else 'Record evidence' }}</summary>
+        <form method="post" action="{{ url_for('studio_evidence', filename=filename, finding=finding.id, findings=findings_view.page, **finding_filters) }}">
+            <input type="hidden" name="request_token" value="{{ request_token() }}">
+            <input type="hidden" name="entry_id" value="{{ review.entry_id }}">
+            <input type="hidden" name="key" value="{{ review.key }}">
+            <input type="hidden" name="previous" value="{{ review.previous }}">
+            <small>Private to this revision. Entries stay in the history. Leave out secrets and personal data.</small>
+            <label>Review decision
+                <select name="decision">{% for key,label in review.decisions.items() %}<option value="{{ key }}"{% if current and current.decision == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select>
+            </label>
+            <label>Observation or reason
+                <textarea name="note" required rows="3" maxlength="{{ review.limits.note }}"></textarea>
+            </label>
+            <label>Software and versions
+                <input name="versions" maxlength="{{ review.limits.versions }}" placeholder="Application, plugins, PHP">
+            </label>
+            <label>Configuration notes
+                <textarea name="configuration" rows="2" maxlength="{{ review.limits.configuration }}"></textarea>
+            </label>
+            <label>Existing QA result
+                <select name="result">{% for key,label in review.results.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select>
+            </label>
+            <label>QA check or report reference
+                <input name="reference" maxlength="{{ review.limits.reference }}" placeholder="Required for a QA result">
+            </label>
+            {% if review.revisions %}
+            <label class="fix-revision">Fix revision (optional)
+                <select name="revision"><option value="">No link</option>
+                {% for name in review.revisions %}<option value="{{ name }}"{% if current and current.revision == name and review.fixes[name] == current.fix_sources %} selected{% endif %}>{{ name }}</option>{% endfor %}</select>
+            </label>
+            {% endif %}
+            <button class="primary">Save evidence</button>
+        </form>
+    </details>
+    {% endif %}
+    {% set older = review.history[1:] if current else review.history %}
+    {% if older %}
+    <details><summary>Earlier entries ({{ older|length }})</summary>
+        {% for entry in older %}{{ observation(entry) }}{% endfor %}
+    </details>
+    {% endif %}
+    <small>Owner observations only. Studio does not run checks or verify fixes.</small>
+</section>

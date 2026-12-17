@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Compare revisions</title>
+    <style>
+        body { font: 1rem/1.5 system-ui, sans-serif; margin: 0; }
+        main { margin: 2rem auto; max-width: 65rem; padding: 0 1rem; }
+        table { border-collapse: collapse; width: 100%; }
+        th, td { border-bottom: 1px solid #ddd; padding: .4rem .5rem; text-align: left; vertical-align: top; }
+        code { overflow-wrap: anywhere; }
+    </style>
+    <script src="{{ url_for('static',filename='palette.js') }}"></script>
+    <link rel="stylesheet" href="{{ url_for('static',filename='palette.css') }}">
+</head>
+<body class="detail-page">
+    <a class="workspace-link" href="{{ url_for('studio_revision',filename=filename, scope=scope.id if scope else scope_id|default(none)) }}">&larr; Back to Studio</a>
+{% macro scope_link(revision, scope) -%}
+<a href="{{ url_for('view_revision_review', filename=revision, scope=scope.id) }}"><code>{{ scope.name }}</code></a>
+{%- endmacro %}
+{% macro change(value) -%}
+{% if value is none %}Unavailable{% elif value %}Changed{% else %}Unchanged{% endif %}
+{%- endmacro %}
+<main id="revision-comparison">
+    <a href="{{ url_for('view_revision_review', filename=filename) }}">Back to review</a>
+    <h1>Compare revisions</h1>
+    <p>Current revision <code>{{ filename }}</code></p>
+    {% if choices %}
+    <form method="get" action="{{ url_for('compare_revision_review', filename=filename) }}">
+        <label for="comparison-baseline">Baseline revision</label>
+        <select id="comparison-baseline" name="baseline" required>
+            {% for choice in choices %}
+            <option value="{{ choice }}"{% if choice == baseline %} selected{% endif %}>{{ choice }}</option>
+            {% endfor %}
+        </select>
+        <button>Compare</button>
+    </form>
+    {% else %}
+    <p>No other owned revision is available.</p>
+    {% endif %}
+
+    {% if unavailable %}
+    <p>Saved review evidence is unavailable for one or both selected revisions.</p>
+    {% elif comparison %}
+    <h2>Matched scopes</h2>
+    {% if comparison.paired %}
+    <table>
+        <thead><tr><th scope="col">Baseline</th><th scope="col">Current</th><th scope="col">Scope source</th><th scope="col">File bytes</th><th scope="col">Opcodes</th></tr></thead>
+        <tbody>
+        {% for pair in comparison.paired %}
+        <tr data-compare-scope="{{ pair.after.name }}">
+            <td>{{ scope_link(baseline, pair.before) }}<br><small>{{ pair.before.path }}</small></td>
+            <td>{{ scope_link(filename, pair.after) }}<br><small>{{ pair.after.path }}</small></td>
+            <td>{{ change(pair.source_changed) }}</td>
+            <td>{{ change(pair.file_changed) }}</td>
+            <td>{{ change(pair.opcode_changed) }}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+    <p>No scopes matched by path, kind, and qualified name.</p>
+    {% endif %}
+    {% if comparison.added %}
+    <h2>Added scopes</h2>
+    <ul>{% for item in comparison.added %}<li>{{ scope_link(filename, item) }} · <code>{{ item.path }}</code></li>{% endfor %}</ul>
+    {% endif %}
+    {% if comparison.removed %}
+    <h2>Removed scopes</h2>
+    <ul>{% for item in comparison.removed %}<li>{{ scope_link(baseline, item) }} · <code>{{ item.path }}</code></li>{% endfor %}</ul>
+    {% endif %}
+    {% if comparison.ambiguous %}
+    <h2>Unpaired scopes</h2>
+    <ul>
+        {% for item in comparison.ambiguous %}
+        <li><code>{{ item.name }}</code> · <code>{{ item.path }}</code> · {{ item.reason }}</li>
+        {% endfor %}
+    </ul>
+    {% endif %}
+    <h2>Comparison limits</h2>
+    <ul>{% for limitation in comparison.limitations %}<li>{{ limitation }}</li>{% endfor %}</ul>
+    {% endif %}
+</main>
+</body>
+</html>

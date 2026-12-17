@@ -1,0 +1,33 @@
+{% import 'control_evidence.html' as evidence %}
+<section class="guide security" aria-label="Discovered security functions">
+    <h2>Security functions {% if inventory.controls %}<span class="count">{{ inventory.controls.total }}</span>{% endif %}</h2>
+    {% if inventory.controls %}
+    <ul class="control-counts">
+    {% for name,count in inventory.controls.counts|default({})|dictsort %}
+        <li><code>{{ name }}</code> <span class="count">{{ count }}</span></li>
+    {% endfor %}
+    </ul>
+    <p>Select a call to inspect its arguments. Project wrappers directly return a recognized operation on a parameter.</p>
+    <small>Names alone cannot confirm which function runs or whether a value is safe. Dynamic calls, aliases and more complex helpers may be missed.</small>
+    <p id="control-summary">{% if model.state=='pending' %}Model review is running.{% elif model.control_groups %}Model classification covers {{ model.control_reviewed }} of {{ model.control_groups }} call patterns. The reviewer can agree with a pattern or leave it uncertain.{% else %}No model classification for this inventory.{% endif %}</p>
+    {% if inventory.skipped_files %}<p>{{ inventory.skipped_files }} files could not be verified or parsed.</p>{% endif %}
+    {% if inventory.controls.total > inventory.controls['items']|length %}<p>Showing links for the first {{ inventory.controls['items']|length }} calls.</p>{% endif %}
+    <div id="control-list">
+    {% for item in controls %}
+    <a class="control-row" href="{{ url_for(link, control=item.id, **navigation) }}"{% if control and control.id==item.id %} aria-current="location"{% endif %}>
+        <code>{{ item.name }}</code> · {{ item.path }}:{{ item.span.start_line }}
+        <small>{{ origins.get(item.origin,'Name match') }} · {{ handling_labels[item.kind] }}</small>
+        {% if item.result %}<small>{{ evidence.usage(item) }}</small>{% endif %}
+        {{ evidence.pattern(item, model) }}
+    </a>
+    {% if item.wrapper %}<a class="wrapper-link" href="{{ url_for(link,scope=item.declaration,**navigation) }}">Declaration · {{ item.wrapper.name }} returns {{ item.wrapper.inner }} · {{ item.wrapper.path }}:{{ item.wrapper.line }}</a>{% endif %}
+    {% else %}<p>No matching calls on this page.</p>{% endfor %}
+    </div>
+    <nav class="pager">
+        {% if control_page>1 %}<a href="{{ url_for(link, view=mode, **dict(context,controls=control_page-1)) }}">Previous calls</a>{% endif %}
+        {% if more_controls %}<a href="{{ url_for(link, view=mode, **dict(context,controls=control_page+1)) }}">Next calls</a>{% endif %}
+    </nav>
+    {% else %}
+    <p>This revision predates the security function inventory. <a href="{{ url_for('explore_revision',filename=filename,_anchor='explorer-review') }}">Open Explore</a> and choose “Run review for this revision” to collect it using the saved review setting.</p>
+    {% endif %}
+</section>

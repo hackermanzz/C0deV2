@@ -1,0 +1,32 @@
+{% macro status(call) -%}
+    {% set labels = {'sanitization':'Filter observed', 'encoding':'Encoding observed', 'validation':'Validation observed',
+                     'default_raw':'Raw filter', 'unknown_filter':'Check configuration', 'unseen':'No check recorded'} %}
+    {% if call.result and call.result.use == 'discarded' %}
+    <span class="handling-status discarded">Result discarded</span>
+    {% else %}
+    <span class="handling-status {{ call.kind }}">{{ labels[call.kind] }}</span>
+    {% endif %}
+{%- endmacro %}
+
+{% macro usage(call) -%}
+    {% if call.result %}
+        {% if call.result.use == 'assigned' %}Result assigned to <code>{{ call.result.target }}</code>.
+        {% elif call.result.use == 'returned' %}Result returned by the enclosing function or file.
+        {% elif call.result.use == 'argument' %}Result passed as an argument.
+        {% elif call.result.use == 'discarded' %}This statement ignores the return value.
+        {% else %}Inspect the surrounding expression for how the result is used.{% endif %}
+    {% endif %}
+{%- endmacro %}
+
+{% macro pattern(call, model) -%}
+    {% if call and (call.model_category or model.control_groups or model.state in ['pending', 'unavailable']) %}
+    <small data-control-review="{{ call.id }}" title="The model reviews a shared function pattern. Check the call arguments and result in context.">
+        {%- if call.model_category -%}
+            AI pattern review · {% if call.model_category.agrees %}agrees{% else %}<strong>uncertain, inspect source</strong>{% endif %}
+        {%- elif model.state=='pending' -%}Pattern review pending
+        {%- elif model.state=='unavailable' -%}Pattern review unavailable
+        {%- else -%}Pattern not reviewed
+        {%- endif -%}
+    </small>
+    {% endif %}
+{%- endmacro %}

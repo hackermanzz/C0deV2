@@ -1,0 +1,53 @@
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       direct.php
+function name:  (null)
+number of ops:  4
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+   10     0  E >   INIT_FCALL                                               'displayhue'
+          1        DO_FCALL                                      0  $0      
+          2        ECHO                                                     $0
+   11     3      > RETURN                                                   1
+
+Function choosehue:
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       direct.php
+function name:  chooseHue
+number of ops:  2
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    3     0  E > > RETURN                                                   'ochre'
+    4     1*     > RETURN                                                   null
+
+End of function choosehue
+
+Function displayhue:
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       direct.php
+function name:  displayHue
+number of ops:  4
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    7     0  E >   INIT_FCALL                                               'choosehue'
+          1        DO_FCALL                                      0  $0      
+          2      > RETURN                                                   $0
+    8     3*     > RETURN                                                   null
+
+End of function displayhue
+
+No syntax errors detected in direct.php
+branch: #  0; line:    10-   11; sop:     0; eop:     3; out0:  -2
+path #1: 0, 
+branch: #  0; line:     3-    4; sop:     0; eop:     1
+path #1: 0, 
+branch: #  0; line:     7-    8; sop:     0; eop:     3
+path #1: 0, 

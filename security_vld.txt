@@ -1,0 +1,87 @@
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /in/e4afH
+function name:  (null)
+number of ops:  1
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+   24     0  E > > RETURN                                                   1
+
+Function test1:
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /in/e4afH
+function name:  test1
+number of ops:  7
+compiled vars:  !0 = $a, !1 = $b
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    4     0  E >   ASSIGN                                                   !0, '123'
+    5     1        INIT_FCALL_BY_NAME                                       'test2'
+          2        SEND_VAR_EX                                              !0
+          3        DO_FCALL                                      0  $3      
+          4        ASSIGN                                                   !1, $3
+    6     5        ECHO                                                     !1
+    7     6      > RETURN                                                   null
+
+End of function test1
+
+Function test2:
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /in/e4afH
+function name:  test2
+number of ops:  11
+compiled vars:  !0 = $a, !1 = $b
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    9     0  E >   RECV                                             !0      
+   10     1        ADD                                              ~2      !0, '456'
+          2        ASSIGN                                                   !0, ~2
+   11     3        INIT_FCALL_BY_NAME                                       'test3'
+          4        INIT_FCALL_BY_NAME                                       'test4'
+          5        DO_FCALL                                      0  $4      
+          6        SEND_VAR_NO_REF_EX                                       $4
+          7        DO_FCALL                                      0  $5      
+          8        ASSIGN                                                   !1, $5
+   12     9      > RETURN                                                   !1
+   13    10*     > RETURN                                                   null
+
+End of function test2
+
+Function test3:
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /in/e4afH
+function name:  test3
+number of ops:  5
+compiled vars:  !0 = $a
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+   15     0  E >   RECV                                             !0      
+   16     1        ADD                                              ~1      !0, '789'
+          2        ASSIGN                                                   !0, ~1
+   17     3      > RETURN                                                   !0
+   18     4*     > RETURN                                                   null
+
+End of function test3
+
+Function test4:
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /in/e4afH
+function name:  test4
+number of ops:  2
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+   22     0  E > > RETURN                                                   '246'
+   23     1*     > RETURN                                                   null
+
+End of function test4

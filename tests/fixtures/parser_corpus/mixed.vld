@@ -1,0 +1,37 @@
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       mixed.php
+function name:  (null)
+number of ops:  7
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    1     0  E >   ECHO                                                     '%3Cmain%3E%0A'
+    7     1        ECHO                                                     '%3Cp%3E'
+          2        INIT_FCALL                                               'material'
+          3        DO_FCALL                                      0  $0      
+          4        ECHO                                                     $0
+          5        ECHO                                                     '%3C%2Fp%3E%0A%3C%2Fmain%3E%0A'
+    9     6      > RETURN                                                   1
+
+Function material:
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       mixed.php
+function name:  material
+number of ops:  2
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    4     0  E > > RETURN                                                   'paper'
+    5     1*     > RETURN                                                   null
+
+End of function material
+
+No syntax errors detected in mixed.php
+branch: #  0; line:     1-    9; sop:     0; eop:     6; out0:  -2
+path #1: 0, 
+branch: #  0; line:     4-    5; sop:     0; eop:     1
+path #1: 0, 

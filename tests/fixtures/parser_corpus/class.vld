@@ -1,0 +1,37 @@
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       class.php
+function name:  (null)
+number of ops:  4
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    8     0  E >   INIT_STATIC_METHOD_CALL                                  'PaintBox', 'shade'
+          1        DO_FCALL                                      0  $0      
+          2        ECHO                                                     $0
+    9     3      > RETURN                                                   1
+
+Class PaintBox:
+Function shade:
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       class.php
+function name:  shade
+number of ops:  2
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    4     0  E > > RETURN                                                   'teal'
+    5     1*     > RETURN                                                   null
+
+End of function shade
+
+End of class PaintBox.
+
+No syntax errors detected in class.php
+branch: #  0; line:     8-    9; sop:     0; eop:     3; out0:  -2
+path #1: 0, 
+branch: #  0; line:     4-    5; sop:     0; eop:     1
+path #1: 0, 

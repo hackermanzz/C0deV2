@@ -1,0 +1,7 @@
+# Legacy Claude support requires explicit opt-in after compose.providers.yaml.
+services:
+  review-broker:
+    network_mode: bridge
+    environment:
+      ANTHROPIC_API_KEY: ${CODEVISOR_ANTHROPIC_API_KEY:-}
+      CODEVISOR_CLAUDE_MODEL: ${CODEVISOR_CLAUDE_MODEL:-}

@@ -1,0 +1,141 @@
+{% set report = findings_report %}
+{% from 'studio_finding_macros.html' import ai_badge, confirm_badge with context %}
+{% macro row(item, check_first=false) %}
+    {% set reach = item.reachability %}
+    {% set rec = triage.findings.get(item.id) if triage else none %}
+    {% set crec = confirmation.findings.get(item.id) if confirmation else none %}
+    <article class="control-row finding-row sev-row-{{ item.severity }}" data-finding="{{ item.id }}"{% if finding and finding.id==item.id %} aria-current="location"{% endif %}>
+        <strong class="priority" title="Priority score, 0 to 100">{{ item.priority }}</strong>
+        <div class="finding-body">
+        <a class="finding-title" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, finding=item.id))) }}#finding-detail">{{ item.title }}</a>
+        <small><span class="sev sev-{{ item.severity }}">{{ item.severity|upper }}</span> {{ item.confidence }} · {{ item.cwe }} · {{ item.class }} {{ ai_badge(rec) }}{{ confirm_badge(crec) }}</small>
+        {% set last = review.latest.get(item.id) %}
+        {% if last %}<small class="review-status">Owner review · {{ review.decisions[last.decision] }}</small>{% endif %}
+        {% if check_first %}
+        <small class="check-first-text">{% if rec and rec.verdict %}{{ rec.verdict.check_first or rec.verdict.summary }}{% else %}Not yet reviewed by AI. Start from the sink and follow the value back to its source.{% endif %}</small>
+        {% elif rec and rec.verdict and rec.verdict.verdict=='likely_false_positive' %}
+        <small>{{ fp_causes.get(rec.verdict.fp_cause, 'Other reason') }} · {{ rec.verdict.summary }}</small>
+        {% endif %}
+        <small>Sink <a href="{{ url_for(link, view='source', finding=item.id, at='sink', **navigation) }}">{{ item.sink.path }}:{{ item.sink.span.start_line }}</a>
+            · Source <a href="{{ url_for(link, view='source', finding=item.id, at='source', **navigation) }}">{{ item.source.path }}:{{ item.source.span.start_line }}</a></small>
+        <small>{{ reach.exposure }}{% for entry in reach.entries[:2] %} · {{ entry.kind }}{% if entry.hook %} <code>{{ entry.hook }}</code>{% elif entry.route %} <code>{{ entry.route }}</code>{% endif %}{% endfor %}</small>
+        </div>
+    </article>
+{% endmacro %}
+<section class="guide findings" aria-label="Vulnerability findings">
+    <h2>Findings {% if report %}<span class="count">{{ finding_total }}</span>{% endif %}</h2>
+    {% if not report %}
+    <p>This revision predates the vulnerability scan. <a href="{{ url_for('explore_revision',filename=filename,_anchor='explorer-review') }}">Open Explore</a> and choose &ldquo;Run review for this revision&rdquo; to scan it.</p>
+    {% else %}
+    {% if report.state=='failed' %}<p class="notice" role="status">The scan failed for this revision. Choose &ldquo;Run review for this revision&rdquo; in <a href="{{ url_for('explore_revision',filename=filename,_anchor='explorer-review') }}">Explore</a> to retry.</p>{% endif %}
+    <p>Leads for review, not proof of exploitability. Static source analysis only; no PHP was run.{% if report.truncated %} The report reached its finding limit.{% endif %}
+        <a href="{{ url_for('studio_findings_json',filename=filename) }}">Download JSON</a> · <a href="{{ url_for('studio_findings_sarif',filename=filename) }}">Download SARIF</a></p>
+    <p class="ai-note"><strong>AI assessment, not proof.</strong> Source comments and strings can mislead it.</p>
+    {% if triage_state and triage_state.state in ['queued','running'] %}
+    <p role="status" id="triage-progress" data-triage-status="{{ url_for('studio_triage_status',filename=filename) }}" data-refresh="{{ url_for(link,view='findings',finding=finding.id if finding else none,**dict(navigation, **finding_filters)) }}">
+        {% if triage_state.state=='queued' %}Claude check queued{% else %}Claude is checking {{ [triage_state.done + triage_state.failed + 1, triage_state.requested]|min }} of {{ triage_state.requested }}{% endif %}</p>
+    {% elif triage_state and triage_state.state=='model_changed' %}<p class="notice" role="status">The connected Claude model changed during the check, so it stopped. Start it again to use the new model.</p>
+    {% elif triage_state and triage_state.state=='interrupted' %}<p class="notice" role="status">The Claude check was interrupted. Results so far are kept.</p>
+    {% endif %}
+    {% if confirm_state and confirm_state.state in ['queued','running'] %}
+    <p role="status" id="confirm-progress" data-confirm-status="{{ url_for('studio_confirm_status',filename=filename) }}" data-signature="{{ confirm_state.signature }}" data-refresh="{{ url_for(link,view='findings',finding=finding.id if finding else none,**dict(navigation, **finding_filters)) }}">
+        {% if confirm_state.state=='queued' %}Dynamic confirmation queued{% else %}Dynamic confirmation running: {{ confirm_state.done + confirm_state.failed }} of {{ confirm_state.requested }} finished{% endif %}</p>
+    {% elif confirm_state and confirm_state.state=='model_changed' %}<p class="notice" role="status">The connected Claude model changed during dynamic confirmation, so it stopped. Start it again from a finding.</p>
+    {% elif confirm_state and confirm_state.state=='interrupted' %}<p class="notice" role="status">Dynamic confirmation was interrupted. Results so far are kept.</p>
+    {% endif %}
+    {% if report.state=='ready' and summary %}
+    {% set by = report.counts.by_severity %}
+    {% set summary_busy = summary.state in ['queued','running'] %}
+    <section class="findings-summary" aria-label="Summary of findings">
+        <h3>Summary</h3>
+        <p class="summary-counts"><strong>{{ finding_total }}</strong> potential {{ 'issue' if finding_total==1 else 'issues' }}:
+            <strong>{{ by.get('high',0) }}</strong> high, <strong>{{ by.get('medium',0) }}</strong> medium, <strong>{{ by.get('low',0) }}</strong> low risk
+            <small>(counted by the scanner)</small>
+            {% if findings_view.confirm_counts and findings_view.confirm_counts.confirmed %}<br><strong>{{ findings_view.confirm_counts.confirmed }}</strong> confirmed by dynamic test <small>(observed in a disposable offline sandbox)</small>{% endif %}</p>
+        {% if summary_busy %}
+        <p role="status" data-summary-status="{{ url_for('studio_summary_status',filename=filename) }}" data-refresh="{{ url_for(link,view='findings',finding=finding.id if finding else none,**dict(navigation, **finding_filters)) }}">Claude is writing a summary&hellip;</p>
+        {% elif summary.state=='done' and summary.document.summary %}
+        {% set text = summary.document.summary %}
+        <p>{{ text.overview }}</p>
+        {% if text.issues %}
+        <ol class="summary-issues">
+            {% for issue in text.issues %}
+            <li><strong>{{ issue.title }}</strong> <span class="ai-badge">{{ issue.severity|upper }} &middot; {{ issue.finding_ids|length }} {{ 'finding' if issue.finding_ids|length==1 else 'findings' }}</span>
+                <br>{{ issue.explanation }}
+                <br><small>{% for ident in issue.finding_ids[:6] %}<a href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, finding=ident))) }}#finding-detail">#{{ loop.index }}</a>{% if not loop.last %} {% endif %}{% endfor %}{% if issue.finding_ids|length > 6 %} +{{ issue.finding_ids|length - 6 }} more{% endif %}</small></li>
+            {% endfor %}
+        </ol>
+        {% endif %}
+        {% if text.next_step %}<p><strong>Start with:</strong> {{ text.next_step }}</p>{% endif %}
+        <p class="ai-note"><small>Written by {% if summary.document.model %}<code>{{ summary.document.model }}</code>{% else %}the scanner{% endif %} from the {{ summary.document.listed }} highest-priority of {{ summary.document.total }} findings. AI assessment, not proof.</small></p>
+        {% elif summary.state=='failed' %}
+        <p class="notice" role="status">The summary could not be written ({{ summary_labels.get(summary.document.error_code, 'unexpected error') }}). Try again below.</p>
+        {% endif %}
+        {% if claude_models %}
+        <form method="post" action="{{ url_for('studio_summary',filename=filename) }}" class="summary-actions">
+            <input type="hidden" name="request_token" value="{{ request_token() }}">
+            {% if claude_models|length > 1 %}
+            <label>Model <select name="provider">{% for option in claude_models %}<option value="{{ option.id }}">{{ option.label }} &middot; {{ option.model }}</option>{% endfor %}</select></label>
+            {% else %}<input type="hidden" name="provider" value="{{ claude_models[0].id }}">{% endif %}
+            <button{% if summary_busy %} disabled{% endif %}>{{ 'Rewrite the summary' if summary.state=='done' else 'Write a summary with Claude' }}</button>
+            <small>Sends finding titles and locations, not source code, to Anthropic under your Claude plan.</small>
+        </form>
+        {% endif %}
+    </section>
+    {% endif %}
+    {% if report.state=='ready' and report.findings is defined %}
+    {% if claude_models %}
+    <form method="post" action="{{ url_for('studio_triage',filename=filename) }}" class="triage-actions">
+        <input type="hidden" name="request_token" value="{{ request_token() }}">
+        {% if claude_models|length > 1 %}
+        <label>Model <select name="provider">{% for option in claude_models %}<option value="{{ option.id }}">{{ option.label }} · {{ option.model }}</option>{% endfor %}</select></label>
+        {% else %}<input type="hidden" name="provider" value="{{ claude_models[0].id }}">{% endif %}
+        <button name="scope" value="top"{% if triage_state and triage_state.state in ['queued','running'] %} disabled{% endif %}>Check the top 20 with Claude</button>
+        <button name="scope" value="remaining"{% if triage_state and triage_state.state in ['queued','running'] %} disabled{% endif %}>Check the remaining findings</button>
+        <small>Claude reads code from this revision through read-only tools. What it reads is sent to Anthropic under your Claude plan.</small>
+    </form>
+    {% else %}<p><small>Claude is not connected. Run <code>Connect-Claude.cmd</code> on the host, then choose Claude for this revision.</small></p>{% endif %}
+    {% endif %}
+    {% if findings_view.check_first %}
+    <section class="check-first" aria-label="Check first">
+        <h3>Check first</h3>
+        {% for item in findings_view.check_first %}{{ row(item, true) }}{% endfor %}
+    </section>
+    {% endif %}
+    {% for label, key, counts in [('Class','class',report.counts.by_class),('Severity','severity',report.counts.by_severity),('Confidence','confidence',report.counts.by_confidence),('Exposure','exposure',report.counts.by_exposure),('AI review','ai',{'real':findings_view.ai_counts.real,'human':findings_view.ai_counts.human,'untriaged':findings_view.ai_counts.untriaged,'skip':findings_view.ai_counts.skip}),('Sandbox','confirm',findings_view.confirm_counts)] %}
+    <div class="facet"><span class="facet-label">{{ label }}</span>
+    <ul class="control-counts" aria-label="{{ label }}">
+        {% for name,count in counts|dictsort %}
+        <li><a href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, **{key:name}))) }}"{% if finding_filters.get(key)==name %} aria-current="true"{% endif %}><code>{{ name }}</code> <span class="count">{{ count }}</span></a></li>
+        {% endfor %}
+    </ul></div>
+    {% endfor %}
+    {% if finding_filters %}<div class="filter-status">{% for key,value in finding_filters.items() %}<span>{{ key }}: <code>{{ value }}</code></span>{% endfor %}
+        <a href="{{ url_for(link, view='findings', **navigation) }}">Clear filters</a></div>{% endif %}
+    <div id="finding-list">
+    {% set seen = namespace(group='') %}
+    {% for item in findings_view['items'] %}
+    {% set rec = triage.findings.get(item.id) if triage else none %}
+    {% set group = rec.verdict.verdict if rec and rec.verdict else 'none' %}
+    {% if group != seen.group %}
+    {% set seen.group = group %}
+    <h3 class="finding-group">{{ {'likely_true_positive':'Likely real','needs_human':'Needs your judgement','none':'Not yet reviewed by AI','likely_false_positive':'Probably safe to skip (AI)'}[group] }}</h3>
+    {% endif %}
+    {{ row(item) }}
+    {% else %}<p>No findings match.</p>{% endfor %}
+    </div>
+    <nav class="pager">
+        {% if findings_view.page>1 %}<a href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, findings=findings_view.page-1))) }}">Previous findings</a>{% endif %}
+        {% if findings_view.has_next %}<a href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, findings=findings_view.page+1))) }}">Next findings</a>{% endif %}
+    </nav>
+    {% if findings_view.skipped %}
+    <details class="skip-section" id="skip-section">
+        <summary>Probably safe to skip (AI) <span class="count">{{ findings_view.skipped_total }}</span></summary>
+        {% for item in findings_view.skipped %}{{ row(item) }}{% endfor %}
+        {% if findings_view.skipped_total > findings_view.skipped|length %}<a href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, ai='skip'))) }}">Show all {{ findings_view.skipped_total }}</a>{% endif %}
+    </details>
+    {% endif %}
+    {% if report.limitations %}<details><summary>Scan limitations</summary><ul>{% for text in report.limitations %}<li>{{ text }}</li>{% endfor %}</ul></details>{% endif %}
+    {% if report.skipped_files %}<p>{{ report.skipped_files }} files could not be verified.</p>{% endif %}
+    {% endif %}
+</section>

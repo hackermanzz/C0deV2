@@ -1,0 +1,198 @@
+<style>
+
+/* Color for clicked state */
+.btn-clicked {
+    background-color: #28a745; /* Green color */
+}
+</style>
+
+<div class="table-responsive table-container">
+    <table class="table table-striped table-bordered">
+        <thead>
+            <tr>
+                <th>#</th>
+                <th>Filename</th>
+                <th>Explore</th>
+                <th>Additional Actions</th>
+                <th>Delete</th>
+            </tr>
+        </thead>
+        <tbody id="completed_uploads">
+            {% for file in uploaded_files %}
+            {% set row_number = loop.index %}
+            <tr>
+                <td><b>{{ row_number }}</b></td>
+                <td>{{ file }}</td>
+                <td>
+                    <a href="{{ url_for('explore_revision', filename=file) }}" class="btn btn-primary">Explore</a>
+                </td>
+                <td>
+                    <!-- Trigger/Open The Modal -->
+                    <button type="button" class="btn btn-gray" data-project="{{ file }}"
+                        onclick="open_btn(this.dataset.project)">Resubmit</button>
+                    <!-- The Modal -->
+                </td>
+                <td>
+                    <form method="post" action="{{ url_for('delete_file', filename=file) }}">
+                        <input type="hidden" name="request_token" value="{{ request_token() }}">
+                        <button class="btn btn-danger">Delete</button>
+                    </form>
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+        <tbody id="fileTableBody">
+            <!-- Uploaded files and pending tasks will be dynamically added here -->
+        </tbody>
+    </table>
+</div>
+
+<div id="myModal" class="modal"></div>
+<template id="resubmit-review-model-template">
+    {% with picker_id = 'resubmit-review-model' %}{% include 'review_model_select.html' %}{% endwith %}
+</template>
+<script>
+    // Function to handle button click and change color
+    function changeButtonColor(element) {
+        element.classList.add('btn-clicked'); // Add the 'btn-clicked' class to the clicked button
+    }
+
+    // Attach click event listeners to the buttons
+    document.querySelectorAll('.btn').forEach(button => {
+        button.addEventListener('click', function() {
+            changeButtonColor(this); // Call the function to change the color when clicked
+        });
+    });
+
+    // Function to add rows for pending tasks
+    // If key is provided, add a new row to table
+    function addPendingTasksToTable(key) {
+        const pending_tasks = JSON.parse(window.localStorage.getItem("pendingTasks"));
+        const tableBody = document.getElementById('fileTableBody');
+        if (pending_tasks && !key) {
+            let index = 1;
+            for (const [key, task] of Object.entries(pending_tasks)) {
+                const newRow = document.createElement('tr');
+                newRow.innerHTML = `
+                    <td><b>--</b></td>
+                    <td>${escapeAlertText(task)}</td>
+                    <td>Processing</td>
+                    <td></td>
+                    <td></td>
+                `;
+                newRow.id = `row-${key}`;
+                tableBody.appendChild(newRow);
+                index++;
+            }
+        }
+        else if (pending_tasks && Object.keys(pending_tasks).indexOf(key)!= -1) {
+            const newRow = document.createElement('tr');
+            newRow.innerHTML = `
+                <td><b>--</b></td>
+                <td>${escapeAlertText(pending_tasks[key])}</td>
+                <td>Processing...</td>
+                <td></td>
+                <td></td>
+            `;
+            newRow.id = `row-${key}`;
+            tableBody.appendChild(newRow);
+        }
+    }
+    function updateCompletedTaskInTable(key, newfolder) {
+        const tableBody = document.getElementById('fileTableBody');
+        let completed_task = tableBody.querySelector(`#row-${key}`);
+        if (newfolder) {
+            const completedTable = document.getElementById("completed_uploads");
+            const row = completedTable.insertRow();
+            row.insertCell().textContent = newfolder.index;
+            row.insertCell().textContent = newfolder.new;
+            const href = encodeURIComponent(newfolder.new);
+            const view = document.createElement("a");
+            view.className = "btn btn-primary";
+            view.href = `/explore/${href}`;
+            view.textContent = "Explore";
+            row.insertCell().append(view);
+            const resubmit = document.createElement("button");
+            resubmit.type = "button";
+            resubmit.className = "btn btn-gray";
+            resubmit.textContent = "Resubmit";
+            resubmit.addEventListener("click", () => open_btn(newfolder.new));
+            row.insertCell().append(resubmit);
+            const form = document.createElement("form");
+            form.method = "post";
+            form.action = `/delete_file/${href}`;
+            const token = document.createElement("input");
+            token.type = "hidden";
+            token.name = "request_token";
+            token.value = requestToken();
+            const remove = document.createElement("button");
+            remove.className = "btn btn-danger";
+            remove.textContent = "Delete";
+            form.append(token, remove);
+            row.insertCell().append(form);
+        }
+        completed_task?.remove();
+    }
+    // Call the function to add pending tasks when the page loads
+    addPendingTasksToTable();
+
+    const open_btn = (filename) => {
+        var modal = document.getElementById("myModal");
+        modal.style.display = 'block';
+        modal.innerHTML = `
+    <div style='height:100px;width:200px;'></div>
+    <!-- Modal content -->
+    <div class="modal-content">
+        <span class="close">&times;</span>
+        <h1>Resubmit revision</h1>
+        <form class="submit_file" method="post" enctype="multipart/form-data">
+            <input type="file" name="file" id="rfile" accept=".zip, .php">
+            <button type="button" id="resubmit-upload">Upload</button>
+        </form>
+    </div>
+    
+    `;
+        document.getElementById("resubmit-upload").addEventListener(
+            "click", () => async_post(`resubmit/${encodeURIComponent(filename)}`, "rfile"));
+        const reviewPicker = document.getElementById("resubmit-review-model-template").content.cloneNode(true);
+        document.getElementById("resubmit-upload").before(reviewPicker);
+
+        window.onclick = function (event) {
+            if (event.target == modal) {
+                modal.style.display = "none";
+            }
+        }
+        var span = document.getElementsByClassName("close")[0];
+        span.onclick = function () {
+            modal.style.display = 'none';
+        }
+    }
+    var modal = document.getElementById("myModal");
+
+    
+    // Check if styles is loaded 
+    if (document.styleSheets.length == 0) {
+        var cssLink = document.createElement("link");
+            cssLink.rel = "stylesheet"; 
+            cssLink.type = "text/css"; 
+            cssLink.href = "/static/styles.css"; 
+        document.getElementsByTagName("head")[0].appendChild(cssLink);
+    }
+    else {
+        for (var i = 0; i < document.styleSheets.length; i++) {
+            if (document.styleSheets[i].href && document.styleSheets[i].href.match("/template.css")) {
+                if (document.styleSheets[i].cssRules.length == 0) {
+                    //not loaded
+                    break;
+                }
+            }
+        }
+    }
+    // Refresh page on back or forward button
+    window.onpageshow = function(event) {
+		if (event.persisted || 
+            (typeof window.performance != "undefined" && window.performance.navigation.type === 2)) {
+			window.location.href = window.location.href;
+		}
+	};
+</script>

@@ -1,0 +1,13 @@
+ARG WP_LINE=6.8
+ARG PHP=8.3
+FROM wordpress:cli-php${PHP} AS cli
+
+FROM wordpress:${WP_LINE}-php${PHP}-apache
+COPY --from=cli /usr/local/bin/wp /usr/local/bin/wp
+# Build time still has network access: verify the bundled core against the published checksums.
+RUN set -eu; \
+    chmod 0755 /usr/local/bin/wp; \
+    printf 'memory_limit=512M\n' > /usr/local/etc/php/conf.d/zz-cvm.ini; \
+    wp --allow-root --path=/usr/src/wordpress core verify-checksums; \
+    sed -n "s/^\$wp_version = '\([^']*\)';.*/\1/p" /usr/src/wordpress/wp-includes/version.php > /usr/local/share/cvm-core-version; \
+    test -s /usr/local/share/cvm-core-version

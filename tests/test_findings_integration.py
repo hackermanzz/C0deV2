@@ -1,0 +1,564 @@
+"""Findings through the real worker pipeline and the owner-only Studio views."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from lxml import html
+
+import Backend
+from app import app
+from explorer_artifacts import FINDINGS_NAME, prepare_explorer
+
+PLUGIN = """<?php
+add_action('wp_ajax_nopriv_cv_search', 'cv_search');
+add_action('wp_ajax_cv_safe', 'cv_safe');
+require_once __DIR__ . '/includes/safe.php';
+function cv_search() {
+    global $wpdb;
+    $term = $_GET['term'];
+    $rows = $wpdb->get_results("SELECT * FROM {$wpdb->posts} WHERE post_title = '$term'");
+    wp_send_json($rows);
+}
+"""
+SAFE = """<?php
+function cv_safe() {
+    check_ajax_referer('cv_safe');
+    if (!current_user_can('manage_options')) { wp_die('no'); }
+    global $wpdb;
+    $id = (int) $_POST['id'];
+    $wpdb->get_results($wpdb->prepare("SELECT * FROM t WHERE id = %d", $id));
+}
+"""
+
+
+def line_of(text, needle):
+    return next(number for number, line in enumerate(text.splitlines(), 1) if needle in line)
+
+
+class FindingsIntegrationTests(TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        config = patch.dict(app.config, {"UPLOAD_FOLDER": str(self.root), "TESTING": True})
+        config.start()
+        self.addCleanup(config.stop)
+        self.client = app.test_client()
+        with self.client.session_transaction() as session:
+            session["owner"] = "findings-owner"
+        self.owner = "findings-owner"
+
+    def publish(self, name="wp", mode="studio"):
+        folder = self.root / name
+        folder.mkdir()
+        archive = folder / "plugin.zip"
+        with ZipFile(archive, "w") as bundle:
+            bundle.writestr("plugin.php", PLUGIN)
+            bundle.writestr("includes/safe.php", SAFE)
+        Backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode=mode)
+        return folder
+
+    def page(self, url, client=None):
+        response = (client or self.client).get(url)
+        self.assertEqual(response.status_code, 200, url)
+        return html.fromstring(response.data)
+
+    def report(self, folder):
+        return json.loads((folder / FINDINGS_NAME).read_bytes())
+
+    def sqli(self, folder):
+        return next(item for item in self.report(folder)["findings"] if item["class"] == "sqli")
+
+    def test_both_render_modes_publish_findings_before_the_owner_marker(self):
+        for mode in ("studio", "classic"):
+            with self.subTest(mode=mode):
+                with patch("Backend.publish_owner", side_effect=lambda folder, owner: self.assertTrue(
+                        (folder / FINDINGS_NAME).is_file())) as publish:
+                    folder = self.publish(mode, mode)
+                publish.assert_called_once()
+                report = self.report(folder)
+                self.assertEqual((report["schema"], report["state"]), (1, "ready"))
+                self.assertEqual(report["engines"], {"taint": 2, "entry_points": 1})
+                self.assertIn("sqli", report["counts"]["by_class"])
+                finding = self.sqli(folder)
+                self.assertEqual(finding["sink"]["path"], "source/plugin.php")
+                self.assertEqual(finding["sink"]["span"]["start_line"], line_of(PLUGIN, "get_results"))
+                self.assertEqual(finding["source"]["span"]["start_line"], line_of(PLUGIN, "$_GET"))
+                self.assertEqual(finding["reachability"]["exposure"], "unauthenticated")
+                self.assertEqual(set(report["sources"]), {"source/plugin.php", "source/includes/safe.php"})
+                self.assertFalse([item for item in report["findings"]
+                                  if item["sink"]["path"] == "source/includes/safe.php"])
+
+    def test_view_filters_pagination_and_validation(self):
+        folder = self.publish()
+        base = "/studio/wp"
+        page = self.page(base + "?view=findings")
+        self.assertIn("SQL injection", page.text_content())
+        self.assertTrue(page.xpath("//nav[@class='tabs']//a[contains(.,'Findings')]//span[@class='count']"))
+        self.assertIn("sqli", page.xpath("string(//ul[@aria-label='Class'])"))
+        total = len(self.report(folder)["findings"])
+        self.assertEqual(len(page.xpath("//*[@id='finding-list']/article")), min(total, 24))
+        sqli = self.page(base + "?view=findings&class=sqli&severity=high&exposure=unauthenticated")
+        self.assertEqual(len(sqli.xpath("//*[@id='finding-list']/article")), 1)
+        none = self.page(base + "?view=findings&severity=low&class=sqli")
+        self.assertIn("No findings match", none.text_content())
+        self.assertEqual(len(self.page(base + "?view=findings&confidence=high").xpath("//*[@id='finding-list']/article")),
+                         sum(item["confidence"] == "high" for item in self.report(folder)["findings"]))
+        for query in ("class=bogus", "severity=critical", "confidence=x", "exposure=public",
+                      "finding=missing", "finding=../x", "finding=" + self.sqli(folder)["id"] + "&at=s99",
+                      "finding=" + self.sqli(folder)["id"] + "&at=elsewhere"):
+            with self.subTest(query=query):
+                self.assertEqual(self.client.get(base + "?view=findings&" + query).status_code, 404)
+        self.assertEqual(self.page(base + "?view=findings&page=1&findings=2").xpath("//*[@id='finding-list']/article"), [])
+
+    def test_detail_and_source_links_open_the_exact_span(self):
+        folder = self.publish()
+        finding = self.sqli(folder)
+        base = "/studio/wp"
+        detail = self.page(f"{base}?view=findings&finding={finding['id']}")
+        self.assertIn(finding["title"], detail.xpath("string(//*[@id='finding-detail']/h3)"))
+        links = detail.xpath("//*[@id='finding-detail']//a[contains(@href,'view=source')]/@href")
+        self.assertEqual(len(links), 2 + len(finding["steps"]))
+        data = {name: (folder / name).read_bytes() for name in self.report(folder)["sources"]}
+        for url in links:
+            self.assertEqual(self.client.get(url).status_code, 200)
+        for at, point in [("sink", finding["sink"]), ("source", finding["source"]),
+                          *((f"s{index}", step) for index, step in enumerate(finding["steps"]))]:
+            page = self.page(f"{base}?view=source&finding={finding['id']}&at={at}")
+            span = point["span"]
+            expected = data[point["path"]][span["start_byte"]:span["end_byte"]].decode()
+            self.assertEqual(page.xpath("string(//mark)"), expected.splitlines()[0] if "\n" in expected else expected)
+            self.assertIn(point["path"], page.xpath("string(//div[@class='file-bar'])"))
+        self.assertIn("get_results", self.page(f"{base}?view=source&finding={finding['id']}&at=sink").xpath("string(//mark)"))
+        (folder / "source/plugin.php").write_bytes(PLUGIN.encode() + b"\n")
+        self.assertEqual(self.client.get(f"{base}?view=source&finding={finding['id']}").status_code, 409)
+
+    def test_selected_finding_opens_beside_the_list(self):
+        folder = self.publish()
+        finding = self.sqli(folder)
+        page = self.page(f"/studio/wp?view=findings&finding={finding['id']}")
+        # The detail sits in the inspector so the list above keeps its place when a finding is chosen.
+        self.assertEqual(len(page.xpath("//aside[@class='inspector']/article[@id='finding-detail']")), 1)
+        self.assertEqual(page.xpath("//section[contains(@class,'findings')]//*[@id='finding-detail']"), [])
+        self.assertEqual(page.xpath("string(//*[@id='finding-detail']/@data-finding)"), finding["id"])
+        current = page.xpath("//*[@id='finding-list']/article[@aria-current]")
+        self.assertEqual([row.get("data-finding") for row in current], [finding["id"]])
+        # Priority has its own element beside the body, never inside the title link.
+        row = current[0]
+        self.assertEqual(row.xpath("string(strong[@class='priority'])"), str(finding["priority"]))
+        self.assertEqual(row.xpath("string(div[@class='finding-body']/a[@class='finding-title'])"), finding["title"])
+        self.assertIn("of", page.xpath("string(//*[@class='finding-position'])"))
+        self.assertEqual(page.xpath("//*[@id='finding-detail']//a[@data-key='Escape']/@href")[0].count("finding="), 0)
+        labels = page.xpath("//div[@class='facet']/span[@class='facet-label']/text()")
+        self.assertEqual(labels[:2], ["Class", "Severity"])
+
+    def test_exports_are_owner_only(self):
+        folder = self.publish()
+        base = "/studio/wp"
+        saved = self.report(folder)
+        response = self.client.get(base + "/findings.json")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.headers["Content-Disposition"].startswith("attachment"))
+        self.assertEqual(response.mimetype, "application/json")
+        self.assertEqual(response.get_json(force=True)["findings"], saved["findings"])
+        response = self.client.get(base + "/findings.sarif")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "application/sarif+json")
+        self.assertTrue(response.headers["Content-Disposition"].startswith("attachment"))
+        sarif = json.loads(response.data)
+        self.assertEqual(sarif["version"], "2.1.0")
+        self.assertEqual(len(sarif["runs"][0]["results"]), len(saved["findings"]))
+        other = app.test_client()
+        with other.session_transaction() as session:
+            session["owner"] = "someone-else"
+        finding = self.sqli(folder)
+        for url in (base + "/findings.json", base + "/findings.sarif", base + "?view=findings",
+                    f"{base}?view=source&finding={finding['id']}"):
+            self.assertEqual(other.get(url).status_code, 403, url)
+        self.assertEqual(app.test_client().get(base + "/findings.sarif").status_code, 403)
+
+    def test_revision_without_findings_points_to_review_refresh(self):
+        folder = self.publish()
+        (folder / FINDINGS_NAME).unlink()
+        page = self.page("/studio/wp?view=findings")
+        self.assertIn("Run review for this revision", page.text_content())
+        self.assertFalse(page.xpath("//nav[@class='tabs']//a[contains(.,'Findings')]//span"))
+        self.assertEqual(self.client.get("/studio/wp/findings.json").status_code, 404)
+        self.assertEqual(self.client.get("/studio/wp/findings.sarif").status_code, 404)
+        self.assertEqual(self.client.get("/studio/wp?view=findings&finding=abc").status_code, 404)
+        prepare_explorer(folder, self.owner, True)
+        self.assertEqual(self.report(folder)["state"], "ready")
+        self.assertIn("SQL injection", self.page("/studio/wp?view=findings").text_content())
+        before = self.report(folder)["findings"]
+        prepare_explorer(folder, self.owner, True)
+        self.assertEqual(self.report(folder)["findings"], before)
+        with patch("explorer_artifacts.run_scan", side_effect=RuntimeError("boom")), self.assertLogs(
+                "explorer_artifacts", "WARNING"):
+            prepare_explorer(folder, self.owner, True)
+        self.assertEqual(self.report(folder)["state"], "failed")
+        self.assertIsNone(prepare_explorer(folder, "someone-else", True))
+
+    def test_scan_failure_never_fails_the_revision(self):
+        secret = "SELECT secret FROM $_GET['private']"
+        with patch("explorer_artifacts.run_scan", side_effect=RuntimeError(secret)):
+            with self.assertLogs("explorer_artifacts", "WARNING") as logs:
+                folder = self.publish()
+        self.assertTrue((folder / ".owner").is_file())
+        self.assertNotIn(secret, "\n".join(logs.output))
+        self.assertNotIn("private", "\n".join(logs.output))
+        report = self.report(folder)
+        self.assertEqual((report["state"], report["findings"]), ("failed", []))
+        self.assertTrue(report["limitations"])
+        page = self.page("/studio/wp?view=findings")
+        self.assertIn("scan failed", page.text_content())
+        self.assertEqual(self.client.get("/studio/wp/findings.sarif").status_code, 200)
+        self.assertEqual(self.client.get("/studio/wp").status_code, 200)
+
+    def test_digest_mismatch_is_skipped_and_counted(self):
+        folder = self.root / "mismatch"
+        folder.mkdir()
+        source = folder / "plugin.php"
+        source.write_text(PLUGIN)
+        real = Backend.write_explorer_artifacts
+
+        def tamper(destination, model, *args, **kwargs):
+            (Path(destination) / "plugin.php").write_text(PLUGIN + "// changed\n")
+            return real(destination, model, *args, **kwargs)
+
+        with patch("Backend.write_explorer_artifacts", side_effect=tamper):
+            Backend.resubmit_file(str(source), owner=self.owner, review_provider="off", render_mode="studio")
+        report = self.report(folder)
+        self.assertEqual((report["state"], report["skipped_files"], report["findings"]), ("ready", 1, []))
+        self.assertTrue(any("digest" in text for text in report["limitations"]))
+
+    def test_claude_selection_enqueues_triage_after_publication(self):
+        import app as flask_app
+        data = PLUGIN.encode()
+        for provider, expected in (("claude_code", 1), ("local", 0), ("off", 0)):
+            with self.subTest(provider=provider):
+                revision_id, source = flask_app.revision_store().submit(
+                    provider + ".php", self.owner, len(data), lambda path: path.write_bytes(data),
+                    lambda job_id, source: (job_id, source))
+                with patch("Backend.enqueue_triage") as enqueue:
+                    enqueue.side_effect = lambda folder, *args: self.assertTrue((folder / ".owner").is_file())
+                    Backend.resubmit_file(str(source), owner=self.owner, revision_id=revision_id,
+                                          review_provider=provider, review_model="claude-test", render_mode="studio")
+                self.assertEqual(enqueue.call_count, expected)
+                if expected:
+                    self.assertEqual(enqueue.call_args.args[1:], (self.owner, "claude_code", "claude-test"))
+                    self.assertTrue((source.parent / FINDINGS_NAME).is_file())
+
+
+from unittest.mock import MagicMock  # noqa: E402
+
+from finding_triage import TRIAGE_NAME  # noqa: E402
+from tests.test_finding_triage import PLUGIN as MANY  # noqa: E402
+
+CONNECTED = [{"id": "claude_code", "label": "Claude (Claude Code)", "model": "claude-test"}]
+TOKEN = "t" * 64
+
+
+def record(kind, confidence="high", line=6, path="source/plugin.php", summary=None):
+    return {"state": "done", "model": "claude-test", "duration_ms": 10, "tool_calls": 3, "updated": 0, "verdict": {
+        "finding_id": "x", "verdict": kind, "confidence": confidence,
+        "summary": summary or f"summary for {kind}", "reasons": ["a reason"],
+        "evidence": [{"path": path, "start_line": line, "end_line": line, "note": "cited"}],
+        "check_first": f"check first for {kind}",
+        "fp_cause": "sanitized" if kind == "likely_false_positive" else None}}
+
+
+class TriageViewTests(TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        config = patch.dict(app.config, {"UPLOAD_FOLDER": str(self.root), "TESTING": True})
+        config.start()
+        self.addCleanup(config.stop)
+        self.owner = "triage-view-owner"
+        self.client = self.session(self.owner)
+        folder = self.root / "wp"
+        folder.mkdir()
+        archive = folder / "plugin.zip"
+        with ZipFile(archive, "w") as bundle:
+            bundle.writestr("plugin.php", MANY)
+        Backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
+        self.folder = folder
+        report = json.loads((folder / FINDINGS_NAME).read_bytes())
+        self.ids = [item["id"] for item in report["findings"]]
+        self.assertGreaterEqual(len(self.ids), 5)
+        self.write_triage({self.ids[1]: record("needs_human"),
+                           self.ids[3]: record("likely_true_positive", "medium"),
+                           self.ids[2]: record("likely_false_positive"),
+                           self.ids[4]: record("likely_true_positive", "high", line=7)})
+
+    def session(self, owner):
+        client = app.test_client()
+        with client.session_transaction() as session:
+            session["owner"] = owner
+            session["request_token"] = TOKEN
+        return client
+
+    def write_triage(self, findings, state="done"):
+        document = {"schema": 1, "report_digest": "x", "findings": findings,
+                    "job": {"state": state, "provider": "claude_code", "model": "claude-test", "job": "j",
+                            "started": 0, "finished": 0, "requested": 4, "done": 2, "failed": 0}}
+        (self.folder / TRIAGE_NAME).write_text(json.dumps(document))
+
+    def page(self, url):
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200, url)
+        return html.fromstring(response.data)
+
+    def test_check_first_order_groups_and_skip_section(self):
+        page = self.page("/studio/wp?view=findings")
+        panel = page.xpath("//section[@class='check-first']/article")
+        order = [article.xpath(".//a[contains(@href,'finding=')]/@href")[0] for article in panel]
+        self.assertEqual(len(panel), 5)
+        self.assertIn(f"finding={self.ids[4]}", order[0])
+        self.assertIn(f"finding={self.ids[3]}", order[1])
+        self.assertIn(f"finding={self.ids[1]}", order[2])
+        self.assertFalse([href for href in order if self.ids[2] in href])
+        self.assertIn("check first for likely_true_positive", panel[0].text_content())
+        self.assertIn("Not yet reviewed by AI", html.tostring(panel[-1], encoding="unicode"))
+        headings = [h.text_content() for h in page.xpath("//h3[@class='finding-group']")]
+        self.assertEqual(headings[:3], ["Likely real", "Needs your judgement", "Not yet reviewed by AI"])
+        self.assertEqual(len([h for h in headings if "skip" in h]), 0)
+        skip = page.xpath("//details[@id='skip-section']")[0]
+        self.assertIn("Probably safe to skip (AI)", skip.text_content())
+        self.assertIn("Value is sanitized", skip.text_content())
+        self.assertIn("summary for likely_false_positive", skip.text_content())
+        self.assertNotIn("open", skip.attrib)
+        main = page.xpath("//*[@id='finding-list']/article//a[contains(@href,'finding=')][1]/@href")
+        self.assertFalse([href for href in main if self.ids[2] in href])
+        self.assertIn("AI assessment, not proof", page.text_content())
+
+    def test_ai_filter(self):
+        base = "/studio/wp?view=findings&ai="
+        self.assertEqual(len(self.page(base + "real").xpath("//*[@id='finding-list']/article")), 2)
+        self.assertEqual(len(self.page(base + "human").xpath("//*[@id='finding-list']/article")), 1)
+        skip = self.page(base + "skip")
+        self.assertEqual(len(skip.xpath("//*[@id='finding-list']/article")), 1)
+        self.assertFalse(skip.xpath("//details[@id='skip-section']"))
+        untriaged = self.page(base + "untriaged").xpath("//*[@id='finding-list']/article")
+        self.assertEqual(len(untriaged), len(self.ids) - 4)
+        self.assertEqual(self.client.get(base + "bogus").status_code, 404)
+
+    def test_detail_and_evidence_links_open_exact_lines(self):
+        with patch("app.claude_connected", return_value=CONNECTED):
+            detail = self.page(f"/studio/wp?view=findings&finding={self.ids[4]}")
+        text = detail.xpath("string(//*[@id='finding-detail'])")
+        for fragment in ("summary for likely_true_positive", "claude-test", "a reason", "cited",
+                         "check first for likely_true_positive", "Re-check with Claude"):
+            self.assertIn(fragment, text)
+        link = detail.xpath("//ul[@class='finding-evidence']//a/@href")[0]
+        self.assertIn("at=e0", link)
+        source = self.page(link)
+        self.assertEqual(source.xpath("string(//mark)"), MANY.splitlines()[6])
+        self.assertEqual(self.client.get(f"/studio/wp?view=source&finding={self.ids[4]}&at=e1").status_code, 404)
+        self.assertEqual(self.client.get(f"/studio/wp?view=source&finding={self.ids[0]}&at=e0").status_code, 404)
+        self.assertEqual(self.client.get(f"/studio/wp?view=source&finding={self.ids[4]}&at=e100").status_code, 404)
+        self.assertEqual(self.client.get(f"/studio/wp?view=source&finding={self.ids[4]}&at=eX").status_code, 404)
+        # Cited lines beyond the file are refused.
+        self.write_triage({self.ids[4]: record("needs_human", line=500)})
+        self.assertEqual(self.client.get(f"/studio/wp?view=source&finding={self.ids[4]}&at=e0").status_code, 409)
+        self.write_triage({self.ids[4]: record("needs_human", path="../outside.php")})
+        self.assertEqual(self.client.get(f"/studio/wp?view=source&finding={self.ids[4]}&at=e0").status_code, 404)
+        self.write_triage({self.ids[4]: record("needs_human")})
+        (self.folder / "source/plugin.php").write_bytes(MANY.encode() + b"\n")
+        self.assertEqual(self.client.get(link).status_code, 409)
+
+    def test_triage_post_and_status_are_owner_only_and_token_checked(self):
+        url = "/studio/wp/triage"
+        with patch("app.claude_connected", return_value=[]):
+            self.assertEqual(self.client.post(url, data={"request_token": TOKEN}).status_code, 409)
+        queue = MagicMock(return_value=True)
+        with patch("app.claude_connected", return_value=CONNECTED), patch("app.enqueue_triage", queue):
+            self.assertEqual(self.client.post(url, data={"scope": "top"}).status_code, 403)
+            self.assertEqual(self.client.post(url, data={"scope": "top", "request_token": "x" * 64}).status_code, 403)
+            other = self.session("someone-else")
+            self.assertEqual(other.post(url, data={"scope": "top", "request_token": TOKEN}).status_code, 403)
+            self.assertEqual(app.test_client().post(url, data={"scope": "top"}).status_code, 403)
+            queue.assert_not_called()
+            response = self.client.post(url, data={"scope": "top", "request_token": TOKEN})
+            self.assertEqual(response.status_code, 303)
+            self.assertIn("view=findings", response.headers["Location"])
+            self.assertEqual((queue.call_args.kwargs["finding_ids"], queue.call_args.kwargs["limit"]), (None, 20))
+            self.assertEqual(queue.call_args.args[2:4], ("claude_code", "claude-test"))
+            self.client.post(url, data={"scope": "remaining", "request_token": TOKEN})
+            self.assertEqual(queue.call_args.kwargs["limit"], 100)
+            self.client.post(url, data={"scope": "finding", "finding": self.ids[0], "request_token": TOKEN})
+            self.assertEqual((queue.call_args.kwargs["finding_ids"], queue.call_args.kwargs["limit"]), ([self.ids[0]], 1))
+            calls = queue.call_count
+            for data in ({"scope": "finding", "finding": "Fnothing"}, {"scope": "finding", "finding": "../x"}):
+                self.assertEqual(self.client.post(url, data={**data, "request_token": TOKEN}).status_code, 404)
+            self.assertEqual(self.client.post(url, data={"scope": "all", "request_token": TOKEN}).status_code, 400)
+            self.assertEqual(queue.call_count, calls)
+            queue.return_value = False
+            self.assertEqual(self.client.post(url, data={"scope": "top", "request_token": TOKEN}).status_code, 409)
+        with patch("app.triage_active", return_value=False):
+            status = self.client.get(url + "/status")
+            self.assertEqual(status.json["state"], "done")
+            self.assertEqual((status.json["requested"], status.json["done"]), (4, 2))
+            self.assertEqual(self.session("someone-else").get(url + "/status").status_code, 403)
+            self.assertEqual(app.test_client().get(url + "/status").status_code, 403)
+
+    def test_progress_panel_while_a_job_runs(self):
+        self.write_triage({self.ids[1]: record("needs_human")}, state="running")
+        with patch("app.triage_active", return_value=True), patch("app.claude_connected", return_value=CONNECTED):
+            self.assertEqual(self.client.get("/studio/wp/triage/status").json["state"], "running")
+            page = self.page("/studio/wp?view=findings")
+            panel = page.xpath("//*[@data-triage-status]")[0]
+            self.assertIn("Claude is checking 3 of 4", panel.text_content())
+            self.assertTrue(panel.get("data-triage-status").endswith("/studio/wp/triage/status"))
+            self.assertTrue(page.xpath("//button[@name='scope' and @disabled]"))
+        with patch("app.triage_active", return_value=False):
+            self.assertEqual(self.client.get("/studio/wp/triage/status").json["state"], "interrupted")
+            self.assertFalse(self.page("/studio/wp?view=findings").xpath("//*[@data-triage-status]"))
+
+    def test_actions_follow_provider_connection(self):
+        with patch("app.claude_connected", return_value=[]), patch("app.triage_active", return_value=False):
+            page = self.page("/studio/wp?view=findings")
+            self.assertFalse(page.xpath("//form[@class='triage-actions']"))
+            self.assertIn("Claude is not connected", page.text_content())
+        with patch("app.claude_connected", return_value=CONNECTED), patch("app.triage_active", return_value=False):
+            page = self.page("/studio/wp?view=findings")
+            self.assertTrue(page.xpath("//form[@class='triage-actions']//button[@value='top']"))
+            self.assertIn("sent to Anthropic", page.xpath("string(//form[@class='triage-actions'])"))
+
+    def write_summary(self, state="done", **fields):
+        from finding_summary import SUMMARY_NAME
+        report_bytes = (self.folder / FINDINGS_NAME).read_bytes()
+        document = {"schema": 1, "report_digest": __import__("hashlib").sha256(report_bytes).hexdigest(),
+                    "state": state, "provider": "claude_code", "model": "claude-test", "created": 0, "finished": 0,
+                    "counts": {"high": 1, "medium": 1, "low": 1}, "total": len(self.ids), "listed": len(self.ids), **fields}
+        (self.folder / SUMMARY_NAME).write_text(json.dumps(document))
+
+    def test_summary_panel_shows_scanner_counts_and_model_text(self):
+        report = json.loads((self.folder / FINDINGS_NAME).read_bytes())
+        by = report["counts"]["by_severity"]
+        with patch("app.claude_connected", return_value=[]), patch("app.summary_active", return_value=False):
+            page = self.page("/studio/wp?view=findings")
+            counts = page.xpath("string(//p[@class='summary-counts'])")
+            self.assertIn(str(len(self.ids)), counts)
+            for level in ("high", "medium", "low"):
+                self.assertRegex(counts, r"%d\s+%s" % (by.get(level, 0), level))
+            self.assertFalse(page.xpath("//form[@class='summary-actions']"))
+            self.write_summary(summary={"overview": "Two injection paths dominate.", "next_step": "Parameterize queries.",
+                                        "issues": [{"title": "SQL injection", "severity": "high",
+                                                    "finding_ids": self.ids[:2], "explanation": "Input reaches queries."}]})
+            page = self.page("/studio/wp?view=findings")
+            text = page.xpath("string(//section[@class='findings-summary'])")
+            for fragment in ("Two injection paths dominate.", "SQL injection", "HIGH", "2 findings",
+                             "Parameterize queries.", "claude-test", "AI assessment, not proof"):
+                self.assertIn(fragment, text)
+            links = page.xpath("//ol[@class='summary-issues']//a/@href")
+            self.assertEqual(len(links), 2)
+            self.assertIn("finding=" + self.ids[0], links[0])
+            self.assertEqual(self.client.get(links[0]).status_code, 200)
+        with patch("app.claude_connected", return_value=CONNECTED), patch("app.summary_active", return_value=False):
+            page = self.page("/studio/wp?view=findings")
+            self.assertIn("Rewrite the summary", page.xpath("string(//form[@class='summary-actions'])"))
+            self.assertIn("not source code", page.xpath("string(//form[@class='summary-actions'])"))
+
+    def test_summary_states_failed_running_and_stale(self):
+        with patch("app.claude_connected", return_value=CONNECTED):
+            self.write_summary("failed", error_code="timeout")
+            with patch("app.summary_active", return_value=False):
+                text = self.page("/studio/wp?view=findings").xpath("string(//section[@class='findings-summary'])")
+                self.assertIn("could not be written (it took too long)", text)
+                self.assertIn("Write a summary with Claude", text)
+            with patch("app.summary_active", return_value=True):
+                page = self.page("/studio/wp?view=findings")
+                self.assertTrue(page.xpath("//*[@data-summary-status]"))
+                self.assertTrue(page.xpath("//form[@class='summary-actions']//button[@disabled]"))
+            self.write_summary("running")
+            with patch("app.summary_active", return_value=False):
+                self.assertIn("could not be written",
+                              self.page("/studio/wp?view=findings").xpath("string(//section[@class='findings-summary'])"))
+            self.write_summary(summary={"overview": "Old text", "next_step": "", "issues": []})
+            (self.folder / FINDINGS_NAME).write_bytes((self.folder / FINDINGS_NAME).read_bytes() + b" ")
+            with patch("app.summary_active", return_value=False):
+                text = self.page("/studio/wp?view=findings").xpath("string(//section[@class='findings-summary'])")
+                self.assertNotIn("Old text", text)
+
+    def test_summary_post_and_status_are_owner_only_and_token_checked(self):
+        url = "/studio/wp/summary"
+        with patch("app.claude_connected", return_value=[]):
+            self.assertEqual(self.client.post(url, data={"request_token": TOKEN}).status_code, 409)
+        queue = MagicMock(return_value=True)
+        with patch("app.claude_connected", return_value=CONNECTED), patch("app.enqueue_summary", queue):
+            self.assertEqual(self.client.post(url).status_code, 403)
+            self.assertEqual(self.client.post(url, data={"request_token": "x" * 64}).status_code, 403)
+            self.assertEqual(self.session("someone-else").post(url, data={"request_token": TOKEN}).status_code, 403)
+            queue.assert_not_called()
+            response = self.client.post(url, data={"request_token": TOKEN})
+            self.assertEqual(response.status_code, 303)
+            self.assertIn("view=findings", response.headers["Location"])
+            self.assertEqual(queue.call_args.args[2:4], ("claude_code", "claude-test"))
+            self.assertEqual(self.client.post(url, data={"request_token": TOKEN, "provider": "claude_code_opus"}).status_code, 409)
+            queue.return_value = False
+            self.assertEqual(self.client.post(url, data={"request_token": TOKEN}).status_code, 409)
+        opus = CONNECTED + [{"id": "claude_code_opus", "label": "Claude Opus (Claude Code)", "model": "claude-opus-test"}]
+        queue = MagicMock(return_value=True)
+        with patch("app.claude_connected", return_value=opus), patch("app.enqueue_summary", queue):
+            self.client.post(url, data={"request_token": TOKEN, "provider": "claude_code_opus"})
+            self.assertEqual(queue.call_args.args[2:4], ("claude_code_opus", "claude-opus-test"))
+            page = self.page("/studio/wp?view=findings")
+            self.assertEqual(len(page.xpath("//form[@class='summary-actions']//select/option")), 2)
+            self.assertEqual(len(page.xpath("//form[@class='triage-actions']//select/option")), 2)
+        with patch("app.summary_active", return_value=False):
+            self.assertEqual(self.client.get(url + "/status").json["state"], "none")
+            self.assertEqual(self.session("someone-else").get(url + "/status").status_code, 403)
+            self.assertEqual(app.test_client().get(url + "/status").status_code, 403)
+
+    def test_triage_post_accepts_the_opus_choice(self):
+        url = "/studio/wp/triage"
+        opus = CONNECTED + [{"id": "claude_code_opus", "label": "Claude Opus (Claude Code)", "model": "claude-opus-test"}]
+        queue = MagicMock(return_value=True)
+        with patch("app.claude_connected", return_value=opus), patch("app.enqueue_triage", queue):
+            self.client.post(url, data={"scope": "top", "provider": "claude_code_opus", "request_token": TOKEN})
+            self.assertEqual(queue.call_args.args[2:4], ("claude_code_opus", "claude-opus-test"))
+            self.assertEqual(self.client.post(url, data={"scope": "top", "provider": "bogus", "request_token": TOKEN}).status_code, 409)
+
+    def test_exports_include_triage(self):
+        data = self.client.get("/studio/wp/findings.json").get_json(force=True)
+        by_id = {item["id"]: item for item in data["findings"]}
+        self.assertEqual(by_id[self.ids[3]]["aiTriage"], {
+            "verdict": "likely_true_positive", "confidence": "medium", "summary": "summary for likely_true_positive",
+            "fpCause": None, "model": "claude-test"})
+        self.assertEqual(by_id[self.ids[2]]["aiTriage"]["fpCause"], "sanitized")
+        self.assertNotIn("aiTriage", by_id[self.ids[0]])
+        sarif = json.loads(self.client.get("/studio/wp/findings.sarif").data)
+        results = sarif["runs"][0]["results"]
+        triaged = [item for item in results if "aiTriage" in item["properties"]]
+        self.assertEqual(len(triaged), 4)
+        self.assertEqual(len(results), len(self.ids))
+        self.assertNotIn("suppressions", json.dumps(sarif))
+        self.assertEqual(json.loads((self.folder / TRIAGE_NAME).read_text())["findings"][self.ids[4]]["verdict"]["evidence"][0]["note"], "cited")
+        self.assertNotIn("cited", json.dumps(sarif))
+
+    def test_picker_shows_claude_option_and_disclosure(self):
+        disconnected = [{"id": "off", "label": "Static", "model": "Static"},
+                        {"id": "claude_code", "label": "Claude (Claude Code)", "model": None}]
+        with patch("app.provider_options", return_value=disconnected):
+            page = html.fromstring(self.client.get("/").data)
+            option = page.xpath("//option[@value='claude_code']")[0]
+            self.assertIn("disabled", option.attrib)
+            self.assertIn("Setup required", option.text_content())
+            self.assertIn("sent to Anthropic", page.xpath("string(//small[@data-claude-disclosure])"))
+            self.assertEqual(page.xpath("//details[@data-claude-status]/@data-claude-status")[0],
+                             "/review-models/claude_code")
+        connected = [{"id": "claude_code", "label": "Claude (Claude Code)", "model": "claude-test"}]
+        with patch("app.provider_options", return_value=connected), patch.dict("os.environ", {"CODEVISOR_CLOUD_SOCKET": "x"}):
+            page = html.fromstring(self.client.get("/").data)
+            option = page.xpath("//option[@value='claude_code']")[0]
+            self.assertNotIn("disabled", option.attrib)
+            self.assertIn("claude-test", option.text_content())
+            self.assertFalse(page.xpath("//option[@value='claude_code' and @selected]"))
+            self.assertEqual(self.client.get("/review-models/claude_code").json, {"model": "claude-test", "retry": True})
+

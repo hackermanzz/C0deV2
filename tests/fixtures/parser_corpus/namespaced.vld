@@ -1,0 +1,53 @@
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       namespaced.php
+function name:  (null)
+number of ops:  4
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+   12     0  E >   INIT_NS_FCALL_BY_NAME                                    'Studio%5CCatalog%5CSample'
+          1        DO_FCALL                                      0  $0      
+          2        ECHO                                                     $0
+   13     3      > RETURN                                                   1
+
+Function studio%5Ccatalog%5Cshade:
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       namespaced.php
+function name:  Studio\Catalog\Shade
+number of ops:  2
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    5     0  E > > RETURN                                                   'indigo'
+    6     1*     > RETURN                                                   null
+
+End of function studio%5Ccatalog%5Cshade
+
+Function studio%5Ccatalog%5Csample:
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       namespaced.php
+function name:  Studio\Catalog\Sample
+number of ops:  4
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    9     0  E >   INIT_FCALL                                               'studio%5Ccatalog%5Cshade'
+          1        DO_FCALL                                      0  $0      
+          2      > RETURN                                                   $0
+   10     3*     > RETURN                                                   null
+
+End of function studio%5Ccatalog%5Csample
+
+No syntax errors detected in namespaced.php
+branch: #  0; line:    12-   13; sop:     0; eop:     3; out0:  -2
+path #1: 0, 
+branch: #  0; line:     5-    6; sop:     0; eop:     1
+path #1: 0, 
+branch: #  0; line:     9-   10; sop:     0; eop:     3
+path #1: 0, 

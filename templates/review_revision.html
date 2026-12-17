@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Revision review</title>
+    <style>
+        body { font: 1rem/1.5 system-ui, sans-serif; margin: 0; }
+        main { margin: 2rem auto; max-width: 65rem; padding: 0 1rem; }
+        nav, form { display: flex; flex-wrap: wrap; gap: .75rem; align-items: baseline; }
+        article + article { border-top: 1px solid #ddd; margin-top: 1rem; }
+        table { border-collapse: collapse; width: 100%; }
+        th, td { border-bottom: 1px solid #ddd; padding: .4rem .5rem; text-align: left; vertical-align: top; }
+        section { margin-top: 2rem; }
+        #analyst-note-form { align-items: start; flex-direction: column; }
+        #analyst-note-form label { display: grid; gap: .25rem; width: min(100%, 40rem); }
+        .note-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+        code { overflow-wrap: anywhere; }
+    </style>
+    <script src="{{ url_for('static',filename='palette.js') }}"></script>
+    <link rel="stylesheet" href="{{ url_for('static',filename='palette.css') }}">
+</head>
+<body class="detail-page">
+    <a class="workspace-link" href="{{ url_for('studio_revision',filename=filename, scope=scope.id if scope else scope_id|default(none)) }}">&larr; Back to Studio</a>
+{% macro source_link(scope_id, kind, index, label) -%}
+<a href="{{ url_for('view_graph_source', filename=filename, scope_id=scope_id, kind=kind, source_index=index) }}">{{ label }}</a>
+{%- endmacro %}
+{% macro references(entries) -%}
+{% if entries %}
+<ul>
+    {% for entry in entries %}
+    <li><code>{{ entry.call.spelling }}</code> · {{ entry.call.status | capitalize }} ·
+        {{ source_link(entry.caller.id, 'call', entry.source_index, entry.caller.path ~ ' line ' ~ entry.call.span.start_line) }}
+        <br><small>{{ entry.call.reason }}</small>
+    </li>
+    {% endfor %}
+</ul>
+{% else %}
+<p>No references recorded.</p>
+{% endif %}
+{%- endmacro %}
+{% macro edge_rows(edges) -%}
+{% if edges %}
+<table>
+    <thead><tr><th scope="col">Variable</th><th scope="col">Definition</th><th scope="col">Use</th><th scope="col">Evidence</th></tr></thead>
+    <tbody>
+    {% for edge in edges %}
+        <tr data-definition="{{ edge.definition }}" data-use="{{ edge.use }}">
+            <td><code>{{ edge.variable }}</code></td>
+            {% for index in [edge.definition, edge.use] %}
+            <td>{% if events[index].span %}{{ source_link(scope.id, 'instruction', index, 'Instruction ' ~ index ~ ', line ' ~ events[index].line) }}{% else %}Instruction {{ index }}{% endif %}</td>
+            {% endfor %}
+            <td>{{ edge.reason }}</td>
+        </tr>
+    {% endfor %}
+    </tbody>
+</table>
+{% else %}
+<p>No verified definition-to-use links in this view.</p>
+{% endif %}
+{%- endmacro %}
+<main>
+    <nav aria-label="Revision">
+        <a href="{{ url_for('view_graph', filename=filename, func_id=scope.id if scope else -1) }}">Back to graph</a>
+        <a href="{{ url_for('compare_revision_review', filename=filename) }}">Compare revisions</a>
+    </nav>
+    <h1>Revision review</h1>
+    <p><code>{{ filename }}</code></p>
+    {% if scope %}
+    <form method="get" action="{{ url_for('view_revision_review', filename=filename) }}">
+        <label for="review-scope">Scope</label>
+        <select id="review-scope" name="scope">
+            {% for item in scopes %}
+            <option value="{{ item.id }}"{% if item.id == scope.id %} selected{% endif %}>{{ item.name }} · {{ item.path }}</option>
+            {% endfor %}
+        </select>
+        <button>Open scope</button>
+    </form>
+
+    <section id="review-definitions">
+        <h2>Definitions</h2>
+        <p><code>{{ scope.name }}</code> · <code>{{ scope.path }}</code></p>
+        {% if scope.name_span %}{{ source_link(scope.id, 'name', none, 'Declaration name') }}{% endif %}
+        {% if scope.span %}{{ source_link(scope.id, 'declaration', none, 'Scope source') }}{% else %}<p>Scope source is unavailable.</p>{% endif %}
+        {% if scope.events | selectattr('definitions') | list %}
+        <ul>
+        {% for event in scope.events if event.definitions %}
+            <li><code>{{ event.definitions | join(', ') }}</code> ·
+                {% if event.span %}{{ source_link(scope.id, 'instruction', event.index, 'VLD line ' ~ event.line) }}{% else %}Instruction {{ event.index }}{% endif %}
+            </li>
+        {% endfor %}
+        </ul>
+        {% endif %}
+    </section>
+
+    <section id="review-references">
+        <h2>References</h2>
+        <h3>Calls in this scope</h3>
+        {{ references(outgoing) }}
+        <h3>Calls to this scope</h3>
+        {{ references(incoming) }}
+        <h3>Local variable uses</h3>
+        <ul>
+        {% for event in scope.events if event.uses %}
+            <li><code>{{ event.uses | join(', ') }}</code> ·
+                {% if event.span %}{{ source_link(scope.id, 'instruction', event.index, 'VLD line ' ~ event.line) }}{% else %}Instruction {{ event.index }}{% endif %}
+            </li>
+        {% else %}
+            <li>No modeled local uses.</li>
+        {% endfor %}
+        </ul>
+    </section>
+
+    <section id="review-flow">
+        <h2>Local definition-to-use links</h2>
+        {{ edge_rows(scope.edges) }}
+        {% if scope.events %}
+        <form method="get" action="{{ url_for('view_revision_review', filename=filename, _anchor='review-slice') }}">
+            <input type="hidden" name="scope" value="{{ scope.id }}">
+            <label for="slice-instruction">Instruction</label>
+            <select id="slice-instruction" name="instruction">
+            {% for event in scope.events %}
+                <option value="{{ event.index }}"{% if selection and event.index == selection.instruction_index %} selected{% endif %}>{{ event.index }} · {{ event.opcode }}{% if event.line %} · line {{ event.line }}{% endif %}</option>
+            {% endfor %}
+            </select>
+            <label for="slice-direction">Direction</label>
+            <select id="slice-direction" name="direction">
+                <option value="backward">Backward</option>
+                <option value="forward"{% if selection and selection.direction == 'forward' %} selected{% endif %}>Forward</option>
+            </select>
+            <button>Show slice</button>
+        </form>
+        {% endif %}
+        <div id="review-slice">
+        {% if selection %}
+            <h3>{{ selection.direction | capitalize }} slice from instruction {{ selection.instruction_index }}</h3>
+            <p>Included instructions {{ selection.indices | join(', ') }}</p>
+            {{ edge_rows(selection.edges) }}
+            {% for diagnostic in selection.diagnostics %}<p>{{ diagnostic.message }}</p>{% endfor %}
+        {% endif %}
+        </div>
+        <h3>Coverage limits</h3>
+        <ul>
+            {% for diagnostic in scope.diagnostics %}<li>{{ diagnostic.message }}</li>{% endfor %}
+            {% for diagnostic in diagnostics %}<li>{{ diagnostic.message }}</li>{% endfor %}
+            {% for limitation in limitations %}<li>{{ limitation }}</li>{% endfor %}
+        </ul>
+    </section>
+
+    <section id="analyst-notes">
+        <h2>Analyst notes</h2>
+        {% for note in notes %}
+        <article data-note-id="{{ note.id }}">
+            {% if note.provenance == 'model' %}
+            <p><strong>Model suggestion</strong> · Review required</p>
+            <p>Suggested origin {{ source_link(note.origin.scope_id, note.origin.kind, note.origin.index, note.origin.path ~ ' line ' ~ note.origin.span.start_line) }}</p>
+            {% endif %}
+            {% if note.anchor.kind=='input' %}
+            <p><a href="{{ url_for('view_note_source',filename=filename,note_id=note.id) }}">{{ note.anchor.path }} line {{ note.anchor.span.start_line }}</a></p>
+            {% else %}
+            <p>{{ source_link(note.anchor.scope_id, note.anchor.kind, note.anchor.index, note.anchor.path ~ ' line ' ~ note.anchor.span.start_line) }}</p>
+            {% endif %}
+            <p class="note-text">{{ note.note }}</p>
+            {% if note.uncertainty %}<p class="note-text"><strong>Uncertainty</strong> {{ note.uncertainty }}</p>{% endif %}
+            {% if note.remediation %}<p class="note-text"><strong>Remediation</strong> {{ note.remediation }}</p>{% endif %}
+        </article>
+        {% else %}
+        <p>No notes for this scope.</p>
+        {% endfor %}
+        {% if scope.span or outgoing or scope.events | selectattr('span') | list %}
+        <form id="analyst-note-form" method="post" action="{{ url_for('add_revision_review_note', filename=filename) }}">
+            <input type="hidden" name="request_token" value="{{ request_token() }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="note_id" value="{{ note_id }}">
+            <input type="hidden" name="scope_id" value="{{ scope.id }}">
+            <label>Source anchor
+                <select name="anchor" required>
+                    {% if scope.name_span %}<option value="name">Declaration name</option>{% endif %}
+                    {% if scope.span %}<option value="declaration">Scope source</option>{% endif %}
+                    {% for entry in outgoing %}<option value="call:{{ entry.source_index }}">Call {{ entry.call.spelling }} · line {{ entry.call.span.start_line }}</option>{% endfor %}
+                    {% for event in scope.events if event.span %}<option value="instruction:{{ event.index }}">Instruction {{ event.index }} · VLD line {{ event.line }}</option>{% endfor %}
+                </select>
+            </label>
+            <label>Note <textarea name="note" rows="3" maxlength="2000" required></textarea></label>
+            <label>Uncertainty <textarea name="uncertainty" rows="2" maxlength="1000"></textarea></label>
+            <label>Remediation <textarea name="remediation" rows="2" maxlength="2000"></textarea></label>
+            <small>Text limits are 2,000 bytes for the note, 1,000 for uncertainty, and 2,000 for remediation.</small>
+            <button>Save note</button>
+        </form>
+        {% else %}
+        <p>This scope has no source anchor for a note.</p>
+        {% endif %}
+    </section>
+    {% else %}
+    <p>Saved review evidence is unavailable for this revision.</p>
+    {% endif %}
+</main>
+</body>
+</html>

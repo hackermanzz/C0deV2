@@ -1,0 +1,87 @@
+{% from 'studio_finding_macros.html' import ai_badge, confirm_badge with context %}
+{% set rec = triage.findings.get(finding.id) if triage else none %}
+{% set crec = confirmation.findings.get(finding.id) if confirmation else none %}
+{% set cview = confirm_view(crec, confirmation.active) if confirmation else none %}
+{% set listed = findings_view['items']|map(attribute='id')|list if findings_view else [] %}
+{% set position = listed.index(finding.id) if finding.id in listed else -1 %}
+<article class="finding-detail" id="finding-detail" aria-label="Selected finding" data-finding="{{ finding.id }}">
+    <nav class="finding-nav" aria-label="Finding navigation">
+        {% if position > 0 %}<a rel="prev" data-key="k" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, finding=listed[position-1]))) }}#finding-detail">&larr; Previous</a>{% else %}<span aria-hidden="true">&larr; Previous</span>{% endif %}
+        <span class="finding-position">{% if position >= 0 %}{{ position + 1 }} of {{ listed|length }} on this page{% else %}Not on this page{% endif %}</span>
+        {% if position >= 0 and position < listed|length - 1 %}<a rel="next" data-key="j" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, finding=listed[position+1]))) }}#finding-detail">Next &rarr;</a>{% else %}<span aria-hidden="true">Next &rarr;</span>{% endif %}
+    </nav>
+    <h3>{{ finding.title }}</h3>
+    <p class="finding-meta"><span class="sev sev-{{ finding.severity }}">{{ finding.severity|upper }}</span> {{ finding.confidence }} confidence · {{ finding.cwe }} · <code>{{ finding.rule }}</code> · priority {{ finding.priority }}</p>
+    <p class="finding-jump">
+        <a class="button-link" data-key="s" href="{{ url_for(link, view='source', finding=finding.id, at='sink', **navigation) }}">Open sink <small>{{ finding.sink.path }}:{{ finding.sink.span.start_line }}</small></a>
+        <a class="button-link" data-key="o" href="{{ url_for(link, view='source', finding=finding.id, at='source', **navigation) }}">Open source <small>{{ finding.source.path }}:{{ finding.source.span.start_line }}</small></a>
+    </p>
+    <p class="finding-endpoints">Source: {{ finding.source.label }}<br>Sink: <code>{{ finding.sink.label }}</code></p>
+    {% include 'studio_evidence.html' %}
+    <h4>Steps</h4>
+    <ol class="finding-steps">
+    {% for step in finding.steps %}
+        <li><a href="{{ url_for(link, view='source', finding=finding.id, at='s'~loop.index0, **navigation) }}">{{ step.path }}:{{ step.span.start_line }}</a> {{ step.reason }}</li>
+    {% else %}<li>No intermediate steps recorded.</li>{% endfor %}
+    </ol>
+    <section class="ai-verdict" aria-label="AI assessment">
+        <h4>AI assessment</h4>
+        <p>{{ ai_badge(rec) }}{% if rec and rec.model %} · <code>{{ rec.model }}</code>{% endif %}</p>
+        {% if rec and rec.verdict %}
+        <p>{{ rec.verdict.summary }}</p>
+        {% if rec.verdict.check_first %}<p><strong>Check first:</strong> {{ rec.verdict.check_first }}</p>{% endif %}
+        {% if rec.verdict.fp_cause %}<p>Likely cause of the false alarm: {{ fp_causes.get(rec.verdict.fp_cause, 'Other reason') }}</p>{% endif %}
+        {% if rec.verdict.reasons %}<ul>{% for text in rec.verdict.reasons %}<li>{{ text }}</li>{% endfor %}</ul>{% endif %}
+        {% if rec.verdict.evidence %}<h4>Evidence cited</h4><ul class="finding-evidence">
+            {% for item in rec.verdict.evidence %}<li><a href="{{ url_for(link, view='source', finding=finding.id, at='e'~loop.index0, **navigation) }}">{{ item.path }}:{{ item.start_line }}{% if item.end_line!=item.start_line %}-{{ item.end_line }}{% endif %}</a> {{ item.note }}</li>{% endfor %}</ul>{% endif %}
+        {% elif rec and rec.state=='failed' %}<p>The AI check did not finish ({{ rec.error_code }}).</p>{% endif %}
+        <p class="ai-note"><small>AI assessment, not proof. Source comments and strings can mislead it.</small></p>
+        {% if claude_models %}
+        <form method="post" action="{{ url_for('studio_triage',filename=filename) }}">
+            <input type="hidden" name="request_token" value="{{ request_token() }}">
+            {% if claude_models|length > 1 %}
+            <select name="provider" aria-label="Claude model">{% for option in claude_models %}<option value="{{ option.id }}">{{ option.label }} · {{ option.model }}</option>{% endfor %}</select>
+            {% else %}<input type="hidden" name="provider" value="{{ claude_models[0].id }}">{% endif %}
+            <input type="hidden" name="scope" value="finding"><input type="hidden" name="finding" value="{{ finding.id }}">
+            <button{% if triage_state and triage_state.state in ['queued','running'] %} disabled{% endif %}>Re-check with Claude</button>
+        </form>
+        {% endif %}
+    </section>
+    {% if confirmation is not none %}
+    <section class="confirm-section" aria-label="Dynamic confirmation">
+        <h4>Dynamic confirmation</h4>
+        {% if cview.key %}
+        <p>{{ confirm_badge(crec) }}{% if crec.model %} · <code>{{ crec.model }}</code>{% endif %}</p>
+        {% if crec.reason in confirm_reasons %}<p>{{ confirm_reasons[crec.reason] }}</p>{% endif %}
+        {% if crec.detail %}<p><small>Detail: {{ crec.detail }}</small></p>{% endif %}
+        {% if cview.environment %}<dl class="confirm-env">{% for label, value in cview.environment %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}
+        {% if crec.observations %}<h5>Observations</h5><ul class="confirm-observations">{% for item in crec.observations %}<li><strong>{{ item.label }}</strong> {{ item.text }}</li>{% endfor %}</ul>{% endif %}
+        {% if cview.spec %}<h5>Test plan</h5>
+        <p class="confirm-spec"><small>Template <code>{{ cview.spec.template }}</code> · role <code>{{ cview.spec.role }}</code> · check <code>{{ cview.spec.oracle }}</code> · {{ cview.spec.fixtures }} {{ 'fixture' if cview.spec.fixtures==1 else 'fixtures' }}</small>
+            {% if cview.spec.rationale %}<br>{{ cview.spec.rationale }}{% endif %}</p>{% endif %}
+        {% if crec.attempts and crec.attempts > 1 or crec.rejections %}<p><small>Claude wrote {{ crec.attempts or 1 }} {{ 'test plan' if (crec.attempts or 1)==1 else 'test plans' }}; each earlier one was corrected with the feedback below.</small></p>
+        {% if crec.rejections %}<ul class="confirm-rejections">{% for text in crec.rejections %}<li><small>Rejected: {{ text }}</small></li>{% endfor %}</ul>{% endif %}{% endif %}
+        {% if crec.evidence_path %}<p class="confirm-evidence"><small>Evidence on this computer, in the project folder:</small><br>
+            <code id="confirm-path">{{ crec.evidence_path }}</code>
+            <button type="button" class="copy-path" data-copy="{{ crec.evidence_path }}">Copy path</button></p>{% endif %}
+        {% elif crec and crec.state=='interrupted' %}<p>The confirmation was interrupted before it finished.</p>
+        {% else %}<p>Not run for this finding.</p>{% endif %}
+        <p class="ai-note"><small>Confirmed means the effect was observed in a disposable sandbox with no network. Not reproduced is not a safety verdict: the test may have missed the right settings or data.</small></p>
+        {% if confirm_action and confirm_action.show %}
+        <form method="post" action="{{ url_for('studio_confirm',filename=filename) }}" class="confirm-actions">
+            <input type="hidden" name="request_token" value="{{ request_token() }}">
+            <input type="hidden" name="finding" value="{{ finding.id }}">
+            <button{% if not confirm_action.enabled %} disabled{% endif %}>{{ 'Run again' if cview.key in ['confirmed','not_reproduced','not_testable','harness_error'] else 'Run confirmation' }}</button>
+            {% if not confirm_action.connected %}<small class="confirm-helper">Start <code>Connect-Confirm.cmd</code> on this computer.</small>
+            {% elif confirm_action.busy %}<small>A confirmation is already queued or running.</small>
+            {% else %}<small>Claude writes the test plan from this finding and the code it reads, which goes to Anthropic under your Claude plan. The test runs offline on this computer.</small>{% endif %}
+        </form>
+        {% elif confirm_action and confirm_action.reason=='untestable' %}<p><small>This finding has no entry point or check that dynamic confirmation supports.</small></p>
+        {% elif confirm_action %}<p><small>Dynamic confirmation runs only for revisions reviewed with Claude.</small></p>{% endif %}
+    </section>
+    {% endif %}
+    {% if finding.sanitizers %}<h4>Sanitizers seen</h4><ul>{% for item in finding.sanitizers %}<li>{% if item is mapping %}{{ item.name|default(item.label|default('')) }}{% else %}{{ item }}{% endif %}</li>{% endfor %}</ul>{% endif %}
+    {% if finding.limitations %}<h4>Limitations</h4><ul>{% for text in finding.limitations %}<li>{{ text }}</li>{% endfor %}</ul>{% endif %}
+    <p class="finding-close"><a data-key="Escape" href="{{ url_for(link, view='findings', **dict(navigation, **finding_filters)) }}">Close</a>
+        <small class="shortcut-hint">Keys: <kbd>j</kbd>/<kbd>k</kbd> next/previous · <kbd>s</kbd> sink · <kbd>o</kbd> source · <kbd>Esc</kbd> close</small></p>
+</article>

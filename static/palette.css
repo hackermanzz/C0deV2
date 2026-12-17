@@ -1,0 +1,38 @@
+html:root {
+    color-scheme:light;
+    --ink:#293b37; --muted:#50615d; --line:#cdd6cd; --teal:#286253;
+    --wash:#dce9dd; --dark:#263e39; --paper:#f9f8f2; --amber:#784e24;
+    --canvas:#e7ebe3; --panel:#eff1e9; --field:#fdfcf7; --selected:#efe8d4;
+    --mark:#e9cd91; --violet:#704887; --sky:#335e80; --rust:#924928;
+    --blue:var(--teal); --blue-pale:var(--wash); --amber-pale:var(--selected);
+}
+html:root[data-theme="slate"] {
+    color-scheme:dark;
+    --ink:#dee6e4; --muted:#afc0bd; --line:#405356; --teal:#9bd4c3;
+    --wash:#2c4744; --dark:#192829; --paper:#233234; --amber:#eacd9e;
+    --canvas:#192526; --panel:#1e2e30; --field:#1c292c; --selected:#403b30;
+    --mark:#665534; --violet:#d1b6e5; --sky:#9ec9e5; --rust:#f0b69b;
+}
+body { background:var(--canvas); color:var(--ink) }
+input, select, textarea { background:var(--field); color:var(--ink) }
+::placeholder { color:var(--muted); opacity:1 }
+::selection { background:#b7d6ca; color:#203333 }
+a { color:var(--teal) }
+:focus-visible { outline:3px solid #bf853f; outline-offset:2px }
+.detail-page { font:15px/1.6 "Segoe UI",system-ui,sans-serif; margin:0; height:auto; overflow:auto }
+.detail-page main,.workspace-link { display:block; margin:18px auto; max-width:72rem; padding:0 18px; overflow-wrap:anywhere }
+.detail-page main { background:var(--paper); border:1px solid var(--line); border-radius:12px; padding:20px; overflow:auto }
+.detail-page pre { background:var(--panel); color:var(--ink) }
+.detail-page a,.explore a:hover { color:var(--teal) }
+.detail-page :is(select,textarea,input,button) { border:1px solid var(--line); border-radius:6px; font:inherit; padding:6px; max-width:100% }
+.detail-page button { background:#31695b; color:white; cursor:pointer }
+.explore :is(.pin-button,.review-panel button,.search-form button) { background:#31695b; color:white }
+.explore :is(.scope-choice,.edge-card,.search-form input) { background:var(--paper); color:var(--ink) }
+.explore .scope-choice.is-current { background:var(--wash) }
+.explore .status { background:var(--wash); color:var(--ink) }
+.handling-status { display:inline-block; font-size:12px; font-weight:650; margin:2px 0 5px; padding:2px 7px; border-radius:5px; background:var(--paper); color:var(--amber); border:1px solid currentColor }
+.handling-status.sanitization { background:var(--wash); color:var(--teal) }
+.handling-status.validation,.handling-status.encoding { color:var(--sky) }
+.handling-status.default_raw,.handling-status.discarded { color:var(--rust) }
+[data-control-review] { display:block; margin-top:3px; font-size:12px; color:var(--muted) }
+[data-control-review] strong { color:var(--amber) }

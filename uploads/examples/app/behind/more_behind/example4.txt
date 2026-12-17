@@ -1,0 +1,30 @@
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /app/uploads/user_uploads/app/behind/more_behind/example4.php
+function name:  (null)
+number of ops:  1
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    8     0  E > > RETURN                                                   1
+
+Function app%5Cbehind%5Cmore_behind%5Ctest7:
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /app/uploads/user_uploads/app/behind/more_behind/example4.php
+function name:  app\behind\more_behind\test7
+number of ops:  2
+compiled vars:  none
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    5     0  E >   ECHO                                                     'World'
+    6     1      > RETURN                                                   null
+
+End of function app%5Cbehind%5Cmore_behind%5Ctest7
+
+branch: #  0; line:     8-    8; sop:     0; eop:     0; out0:  -2
+path #1: 0, 
+branch: #  0; line:     5-    6; sop:     0; eop:     1; out0:  -2
+path #1: 0, 

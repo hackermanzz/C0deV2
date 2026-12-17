@@ -1,0 +1,12 @@
+*
+!*.py
+!requirements.txt
+!docker/
+!docker/*.sh
+!static/
+!static/**
+!templates/
+!templates/**
+!tests/
+!tests/**
+**/__pycache__/

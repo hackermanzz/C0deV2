@@ -1,0 +1,13 @@
+{% import 'control_evidence.html' as evidence %}
+<p class="handling">
+    {{ evidence.status(item.handling) }}
+    {% if item.handling.origin %}{{ origins[item.handling.origin] }}{% endif %}<br>
+    {% if item.handling.name %}{% if item.handling.control %}
+    <a href="{{ url_for('studio_revision',control=item.handling.control,**(navigation if navigation is defined else studio_args)) }}"><code>{{ item.handling.name }}</code> · L{{ item.handling.span.start_line }}</a>
+    {% else %}<code>{{ item.handling.name }}</code> · L{{ item.handling.span.start_line }}{% endif %}
+    ({{ item.handling.relation }})<br>{% endif %}
+    {{ evidence.usage(item.handling) }} {{ handling_labels[item.handling.kind] }}
+    {% if item.handling.control %}
+        {{ evidence.pattern(recorded_controls.get(item.handling.control), model|default(model_status)) }}
+    {% endif %}
+</p>

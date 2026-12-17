@@ -1,0 +1,57 @@
+{
+  "note": "Hand-written spec for both variants. The finding below is a stand-in; replace entry_id with the id the scanner assigns when replaying against a real scan.",
+  "finding": {
+    "id": "F0000000000000000",
+    "class": "xss",
+    "entries": [
+      {
+        "id": "e1",
+        "kind": "shortcode",
+        "hook": "cvm_echo",
+        "route": null,
+        "methods": null,
+        "unauthenticated": false
+      }
+    ]
+  },
+  "spec": {
+    "template": "shortcode_render",
+    "entry_id": "e1",
+    "role": "anonymous",
+    "action": null,
+    "route": null,
+    "method": "GET",
+    "shortcode": "cvm_echo",
+    "nonce": null,
+    "params": [
+      {
+        "name": "text",
+        "value": "{{MARKER_TAG}}",
+        "location": "attribute"
+      }
+    ],
+    "fixtures": [],
+    "oracle": {
+      "kind": "html_marker",
+      "compare_role": null,
+      "observe": null
+    },
+    "rationale": "Reproduce the finding with an inert marker."
+  },
+  "variants": {
+    "vulnerable": {
+      "file": "vulnerable/cvm-shortcode-xss.php",
+      "expected": {
+        "result": "confirmed",
+        "reason": "oracle_observed"
+      }
+    },
+    "sanitized": {
+      "file": "sanitized/cvm-shortcode-xss.php",
+      "expected": {
+        "result": "not_reproduced",
+        "reason": "oracle_silent"
+      }
+    }
+  }
+}

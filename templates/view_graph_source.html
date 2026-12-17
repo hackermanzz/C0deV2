@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Source evidence</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+    <style>
+        body { height: auto; overflow: auto; }
+        main { margin: 2rem auto; padding: 0 1rem; max-width: 70rem; }
+        pre { overflow: auto; padding: 1rem; background: #f1f1f1; }
+    </style>
+    <script src="{{ url_for('static',filename='palette.js') }}"></script>
+    <link rel="stylesheet" href="{{ url_for('static',filename='palette.css') }}">
+</head>
+<body class="detail-page">
+    <a class="workspace-link" href="{{ url_for('studio_revision',filename=filename,input=input_id,category=category,focus=focus,markers=page,q=query,page=scope_page) if input_marker else url_for('studio_revision',filename=filename, scope=scope.id if scope else scope_id|default(none)) }}">&larr; Back to Studio</a>
+    <main>
+        {% if input_marker %}
+        <a href="{{ url_for('explore_input_map', filename=filename,category=category,focus=focus,page=page if page>1 else none,q=query,scope_page=scope_page if scope_page>1 else none) }}">Back to input map</a>
+        {% else %}
+        <a href="{{ url_for('explore_revision', filename=filename, scope=scope_id) }}">Explore this scope</a>
+        · <a href="{{ url_for('view_graph', filename=filename, func_id=scope_id) }}">Back to graph</a>
+        {% endif %}
+        <h1>Source evidence</h1>
+        <p>{{ evidence }} for <code>{{ label }}</code></p>
+        <p><code>{{ path }}</code> · {% if span.start_line == span.end_line %}Line {{ span.start_line }}{% else %}Lines {{ span.start_line }}–{{ span.end_line }}{% endif %} · Bytes [{{ span.start_byte }}, {{ span.end_byte }})</p>
+        <pre id="source-excerpt"><code>{{ excerpt }}</code></pre>
+        {% if window %}
+        <h2>Source context</h2>
+        <pre>{% for row in window.rows %}{{ row.line }}   {% if row.before %}…{% endif %}{% for tag,text in row.prefix %}{{ text }}{% endfor %}{% if row.highlight %}<mark>{{ row.highlight }}</mark>{% endif %}{% for tag,text in row.suffix %}{{ text }}{% endfor %}{% if row.after %}…{% endif %}
+{% endfor %}</pre>
+        {% endif %}
+    </main>
+</body>
+</html>

@@ -1,0 +1,57 @@
+{
+  "note": "Hand-written spec for both variants. The finding below is a stand-in; replace entry_id with the id the scanner assigns when replaying against a real scan.",
+  "finding": {
+    "id": "F0000000000000000",
+    "class": "xss",
+    "entries": [
+      {
+        "id": "e1",
+        "kind": "wp_ajax_nopriv",
+        "hook": "wp_ajax_nopriv_cvm_xss",
+        "route": null,
+        "methods": null,
+        "unauthenticated": true
+      }
+    ]
+  },
+  "spec": {
+    "template": "wp_ajax",
+    "entry_id": "e1",
+    "role": "anonymous",
+    "action": "cvm_xss",
+    "route": null,
+    "method": "POST",
+    "shortcode": null,
+    "nonce": null,
+    "params": [
+      {
+        "name": "q",
+        "value": "{{MARKER_TAG}}",
+        "location": "body"
+      }
+    ],
+    "fixtures": [],
+    "oracle": {
+      "kind": "html_marker",
+      "compare_role": null,
+      "observe": null
+    },
+    "rationale": "Reproduce the finding with an inert marker."
+  },
+  "variants": {
+    "vulnerable": {
+      "file": "vulnerable/cvm-xss.php",
+      "expected": {
+        "result": "confirmed",
+        "reason": "oracle_observed"
+      }
+    },
+    "sanitized": {
+      "file": "sanitized/cvm-xss.php",
+      "expected": {
+        "result": "not_reproduced",
+        "reason": "oracle_silent"
+      }
+    }
+  }
+}

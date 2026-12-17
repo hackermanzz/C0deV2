@@ -1,0 +1,402 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "direct",
+      "source": "direct.php",
+      "listing": "direct.vld",
+      "kind": "valid",
+      "features": [
+        "calls"
+      ],
+      "scopes": [
+        {
+          "name": "<file>",
+          "lines": [
+            {
+              "line": 10,
+              "text": "echo displayHue();"
+            }
+          ],
+          "calls": [
+            {
+              "line": 10,
+              "target": "displayHue"
+            }
+          ]
+        },
+        {
+          "name": "chooseHue",
+          "lines": [
+            {
+              "line": 3,
+              "text": "    return 'ochre';"
+            }
+          ],
+          "calls": []
+        },
+        {
+          "name": "displayHue",
+          "lines": [
+            {
+              "line": 7,
+              "text": "    return chooseHue();"
+            }
+          ],
+          "calls": [
+            {
+              "line": 7,
+              "target": "chooseHue"
+            }
+          ]
+        }
+      ],
+      "legacy_findings": [
+        "scope <file> call 'displayHue' at line 10 observed ['displayhue']",
+        "scope displayHue call 'chooseHue' at line 7 observed ['choosehue']"
+      ]
+    },
+    {
+      "id": "namespaced",
+      "source": "namespaced.php",
+      "listing": "namespaced.vld",
+      "kind": "valid",
+      "features": [
+        "namespaces",
+        "calls"
+      ],
+      "scopes": [
+        {
+          "name": "<file>",
+          "lines": [
+            {
+              "line": 12,
+              "text": "echo Sample();"
+            }
+          ],
+          "calls": [
+            {
+              "line": 12,
+              "target": "Sample"
+            }
+          ]
+        },
+        {
+          "name": "Studio\\Catalog\\Shade",
+          "lines": [
+            {
+              "line": 5,
+              "text": "    return 'indigo';"
+            }
+          ],
+          "calls": []
+        },
+        {
+          "name": "Studio\\Catalog\\Sample",
+          "lines": [
+            {
+              "line": 9,
+              "text": "    return \\Studio\\Catalog\\Shade();"
+            }
+          ],
+          "calls": [
+            {
+              "line": 9,
+              "target": "\\Studio\\Catalog\\Shade"
+            }
+          ]
+        }
+      ],
+      "legacy_findings": [
+        "rejected valid input: Unsupported VLD listing for namespaced.php: parsed 1 of 3 scopes"
+      ]
+    },
+    {
+      "id": "class",
+      "source": "class.php",
+      "listing": "class.vld",
+      "kind": "valid",
+      "features": [
+        "classes",
+        "calls"
+      ],
+      "scopes": [
+        {
+          "name": "<file>",
+          "lines": [
+            {
+              "line": 8,
+              "text": "echo PaintBox::shade();"
+            }
+          ],
+          "calls": [
+            {
+              "line": 8,
+              "target": "PaintBox::shade"
+            }
+          ]
+        },
+        {
+          "name": "PaintBox::shade",
+          "lines": [
+            {
+              "line": 4,
+              "text": "        return 'teal';"
+            }
+          ],
+          "calls": []
+        }
+      ],
+      "legacy_findings": [
+        "scope <file> call 'PaintBox::shade' at line 8 observed ['shade']"
+      ]
+    },
+    {
+      "id": "closure",
+      "source": "closure.php",
+      "listing": "closure.vld",
+      "kind": "valid",
+      "features": [
+        "closures",
+        "calls"
+      ],
+      "scopes": [
+        {
+          "name": "<file>",
+          "lines": [
+            {
+              "line": 2,
+              "text": "$label = 'blue';"
+            },
+            {
+              "line": 3,
+              "text": "$draw = function () use ($label) {"
+            },
+            {
+              "line": 6,
+              "text": "echo $draw();"
+            }
+          ],
+          "calls": [
+            {
+              "line": 6,
+              "target": "$draw"
+            }
+          ]
+        },
+        {
+          "name": "{closure}",
+          "lines": [
+            {
+              "line": 4,
+              "text": "    return $label;"
+            }
+          ],
+          "calls": []
+        }
+      ],
+      "legacy_findings": [
+        "rejected valid input: Unsupported VLD listing for closure.php: parsed 1 of 2 scopes"
+      ]
+    },
+    {
+      "id": "mixed",
+      "source": "mixed.php",
+      "listing": "mixed.vld",
+      "kind": "valid",
+      "features": [
+        "mixed HTML",
+        "calls"
+      ],
+      "scopes": [
+        {
+          "name": "<file>",
+          "lines": [
+            {
+              "line": 1,
+              "text": "<main>"
+            },
+            {
+              "line": 7,
+              "text": "<p><?php echo material(); ?></p>"
+            },
+            {
+              "line": 8,
+              "text": "</main>"
+            }
+          ],
+          "calls": [
+            {
+              "line": 7,
+              "target": "material"
+            }
+          ]
+        },
+        {
+          "name": "material",
+          "lines": [
+            {
+              "line": 4,
+              "text": "    return 'paper';"
+            }
+          ],
+          "calls": []
+        }
+      ]
+    },
+    {
+      "id": "branch",
+      "source": "branch.php",
+      "listing": "branch.vld",
+      "kind": "valid",
+      "features": [
+        "branches",
+        "calls"
+      ],
+      "scopes": [
+        {
+          "name": "<file>",
+          "lines": [
+            {
+              "line": 10,
+              "text": "echo swatch(true);"
+            }
+          ],
+          "calls": [
+            {
+              "line": 10,
+              "target": "swatch"
+            }
+          ]
+        },
+        {
+          "name": "swatch",
+          "lines": [
+            {
+              "line": 3,
+              "text": "    if ($dark) {"
+            },
+            {
+              "line": 4,
+              "text": "        return 'navy';"
+            },
+            {
+              "line": 6,
+              "text": "        return 'sky';"
+            }
+          ],
+          "calls": []
+        }
+      ]
+    },
+    {
+      "id": "malformed-header",
+      "source": "direct.php",
+      "listing": "malformed-header.vld",
+      "kind": "malformed",
+      "features": [
+        "malformed listings",
+        "calls"
+      ],
+      "listing_from": "direct",
+      "scopes": [
+        {
+          "name": "<file>",
+          "lines": [
+            {
+              "line": 10,
+              "text": "echo displayHue();"
+            }
+          ],
+          "calls": [
+            {
+              "line": 10,
+              "target": "displayHue"
+            }
+          ]
+        },
+        {
+          "name": "chooseHue",
+          "lines": [
+            {
+              "line": 3,
+              "text": "    return 'ochre';"
+            }
+          ],
+          "calls": []
+        },
+        {
+          "name": "displayHue",
+          "lines": [
+            {
+              "line": 7,
+              "text": "    return chooseHue();"
+            }
+          ],
+          "calls": [
+            {
+              "line": 7,
+              "target": "chooseHue"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "truncated-rows",
+      "source": "direct.php",
+      "listing": "truncated-rows.vld",
+      "kind": "malformed",
+      "features": [
+        "malformed listings",
+        "calls"
+      ],
+      "listing_from": "direct",
+      "scopes": [
+        {
+          "name": "<file>",
+          "lines": [
+            {
+              "line": 10,
+              "text": "echo displayHue();"
+            }
+          ],
+          "calls": [
+            {
+              "line": 10,
+              "target": "displayHue"
+            }
+          ]
+        },
+        {
+          "name": "chooseHue",
+          "lines": [
+            {
+              "line": 3,
+              "text": "    return 'ochre';"
+            }
+          ],
+          "calls": []
+        },
+        {
+          "name": "displayHue",
+          "lines": [
+            {
+              "line": 7,
+              "text": "    return chooseHue();"
+            }
+          ],
+          "calls": [
+            {
+              "line": 7,
+              "target": "chooseHue"
+            }
+          ]
+        }
+      ],
+      "legacy_findings": [
+        "accepted a malformed listing"
+      ]
+    }
+  ]
+}

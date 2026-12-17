@@ -1,0 +1,20 @@
+Finding entry points
+Branch analysis from position: 0
+1 jumps found. (Code = 62) Position 1 = -2
+filename:       /app/uploads/user_uploads/twoliner/twoliner/2linecmdinj.php
+function name:  (null)
+number of ops:  8
+compiled vars:  !0 = $cmd
+line      #* E I O op                           fetch          ext  return  operands
+-------------------------------------------------------------------------------------
+    3     0  E >   FETCH_R                      global              ~1      '_COOKIE'
+          1        FETCH_DIM_R                                      ~2      ~1, 'cmd'
+          2        ASSIGN                                                   !0, ~2
+    4     3        INIT_FCALL                                               'exec'
+          4        CONCAT                                           ~4      'cat+%2Fvar%2Flog%2Fapache2%2Faccess.log+%7C+grep+', !0
+          5        SEND_VAL                                                 ~4
+          6        DO_ICALL                                                 
+    6     7      > RETURN                                                   1
+
+branch: #  0; line:     3-    6; sop:     0; eop:     7; out0:  -2
+path #1: 0, 
