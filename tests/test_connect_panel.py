@@ -1,4 +1,4 @@
-"""The Studio home guides the owner through connecting ChatGPT and Claude."""
+"""Studio's Connect accounts panel: one-click Connect for ChatGPT and Claude, no host commands."""
 
 from unittest import TestCase
 from unittest.mock import patch
@@ -11,24 +11,95 @@ def options(**models):
     return [{"id": key, "label": key, "model": models.get(key)} for key in ids]
 
 
+MISSING = {"connector": False}
+READY = {"connector": True, "accounts": {"codex": "off", "claude": "signing_in"}}
+
+
 class ConnectPanelTests(TestCase):
-    def page(self, **models):
-        with patch("app.provider_options", return_value=options(**models)):
-            with flask_app.app.test_client() as client:
-                return client.get("/").get_data(as_text=True)
+    def setUp(self):
+        self.patches = [patch("app.provider_options", return_value=options()),
+                        patch("app.connector_report", return_value=MISSING)]
+        self.provider_options, self.report = (p.start() for p in self.patches)
+        for item in self.patches:
+            self.addCleanup(item.stop)
 
-    def test_unconnected_accounts_show_host_commands(self):
-        html = self.page()
-        for text in ("codex login", "Codex-Autoconnect.ps1", "claude auth login",
-                     "Connect-Claude.cmd", "Connect-Claude-Opus.cmd", "Not connected"):
-            self.assertIn(text, html)
+    def page(self):
+        with flask_app.app.test_client() as client:
+            html = client.get("/").get_data(as_text=True)
+        return html[html.index('id="connect-accounts"'):html.index("connect_panel.js")]
 
-    def test_connected_account_is_marked(self):
-        html = self.page(codex="gpt-test")
-        self.assertIn("Connected · gpt-test", html)
+    def token(self, client):
+        client.get("/")
+        with client.session_transaction() as session:
+            return session["request_token"]
+
+    def test_missing_connector_offers_one_time_double_click_setup(self):
+        section = self.page()
+        self.assertIn("Install-Connector.cmd", section)
+        self.assertIn('data-connector="missing"', section)
+        self.assertEqual(section.count("data-connect-action disabled"), 2)
+        for command in ("codex login", "claude auth login", "Connect-Claude.cmd", "Codex-Autoconnect.ps1", "data-copy"):
+            self.assertNotIn(command, section)
+
+    def test_ready_connector_hides_setup_and_shows_each_account_state(self):
+        self.report.return_value = READY
+        section = self.page()
+        self.assertIn('data-connect-setup hidden', section)
+        self.assertIn('data-account="codex" data-state="off"', section)
+        self.assertIn('data-account="claude" data-state="signing_in"', section)
+        self.assertNotIn("data-connect-action disabled", section)
+        self.assertIn(">Connect</button>", section)
+
+    def test_connected_models_are_listed_with_disconnect(self):
+        self.report.return_value = READY
+        self.provider_options.return_value = options(claude_code="claude-sonnet-5-5", claude_code_opus="claude-opus-5-5")
+        section = self.page()
+        self.assertIn("Connected · claude-sonnet-5-5, claude-opus-5-5", section)
+        self.assertIn(">Disconnect</button>", section)
 
     def test_panel_has_no_credential_fields(self):
-        html = self.page()
-        section = html[html.index('id="connect-accounts"'):html.index("connect_panel.js")]
+        section = self.page()
         self.assertNotIn("<input", section)
         self.assertNotIn("<form", section)
+
+    def test_status_reports_states_and_models(self):
+        self.report.return_value = READY
+        self.provider_options.return_value = options(codex="gpt-test")
+        with flask_app.app.test_client() as client:
+            data = client.get("/connect/status").get_json()
+        self.assertEqual(data, {"connector": True, "accounts": {
+            "codex": {"state": "off", "models": ["gpt-test"], "providers": {"codex": "gpt-test"}},
+            "claude": {"state": "signing_in", "models": [],
+                       "providers": {"claude_code": None, "claude_code_opus": None}}}})
+
+    def test_connect_needs_the_page_request_token(self):
+        with patch("app.connector_command") as command, flask_app.app.test_client() as client:
+            client.get("/")
+            self.assertEqual(client.post("/connect/claude/connect").status_code, 403)
+            self.assertEqual(client.post("/connect/claude/connect",
+                                         headers={"X-Codevisor-Request-Token": "x" * 64}).status_code, 403)
+            command.assert_not_called()
+
+    def test_connect_forwards_only_fixed_accounts_and_operations(self):
+        with patch("app.connector_command", return_value=True) as command, flask_app.app.test_client() as client:
+            headers = {"X-Codevisor-Request-Token": self.token(client)}
+            response = client.post("/connect/claude/connect", headers=headers)
+            self.assertEqual(response.status_code, 202)
+            self.assertIn("accounts", response.get_json())
+            self.assertEqual(client.post("/connect/codex/disconnect", headers=headers).status_code, 202)
+            for path in ("/connect/gemini/connect", "/connect/claude/login", "/connect/claude/connect/now"):
+                self.assertEqual(client.post(path, headers=headers).status_code, 404, path)
+            self.assertEqual([c.args for c in command.call_args_list], [("connect", "claude"), ("disconnect", "codex")])
+
+    def test_connect_without_connector_returns_503(self):
+        with patch("app.connector_command", return_value=False), flask_app.app.test_client() as client:
+            response = client.post("/connect/codex/connect", headers={"X-Codevisor-Request-Token": self.token(client)})
+            self.assertEqual(response.status_code, 503)
+
+    def test_model_picker_points_to_connect_panel_instead_of_commands(self):
+        with flask_app.app.test_client() as client:
+            html = client.get("/").get_data(as_text=True)
+        picker = html[html.index('class="upload-review-choice"'):html.index('id="connect-accounts"')]
+        self.assertIn("#connect-accounts", picker)
+        for command in ("codex login status", "claude auth login", "Connect-Claude", "connect_claude.py"):
+            self.assertNotIn(command, picker)

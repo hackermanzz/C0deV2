@@ -75,7 +75,8 @@ from finding_triage import (REMAINING_LIMIT, TOP_LIMIT, TRIAGE_PROVIDERS, enqueu
                             triage_active)
 from variable_references import ORIGINS, reference_graph, variable_anchor
 from input_inventory import HANDLING_LABELS
-from automatic_review import MAX_INPUTS, provider_options
+from automatic_review import MAX_INPUTS, connector_command, connector_report, provider_options
+from connector_protocol import ACCOUNT_PROVIDERS, ACCOUNTS as CONNECT_ACCOUNTS, OPERATIONS as CONNECT_OPERATIONS
 from review_protocol import CATEGORIES as INPUT_CATEGORIES, CLAUDE_CODE_PROVIDERS, PROVIDERS
 from review_model import compare_reviews, slice_scope
 from revision_store import (
@@ -285,6 +286,35 @@ def claude_opus_availability():
 def provider_availability(provider):
     model = next((option["model"] for option in review_providers() if option["id"] == provider), None)
     return {"model": model, "retry": bool(os.getenv("CODEVISOR_CLOUD_SOCKET"))}
+
+
+@app.template_global()
+def connect_overview():
+    """Per account: the workstation connector's state and the models the broker currently offers."""
+    report = connector_report()
+    states = report.get("accounts", {})
+    models = {option["id"]: option["model"] for option in review_providers()}
+    return {"connector": report["connector"],
+            "accounts": {account: {"state": states.get(account, "off"),
+                                   "models": [models[p] for p in ACCOUNT_PROVIDERS[account] if models.get(p)],
+                                   "providers": {p: models.get(p) for p in ACCOUNT_PROVIDERS[account]}}
+                         for account in CONNECT_ACCOUNTS}}
+
+
+@app.get("/connect/status")
+def connect_status():
+    return connect_overview()
+
+
+@app.post("/connect/<account>/<op>")
+def connect_account(account, op):
+    # The request token check in verify_request_token covers this route.
+    if account not in CONNECT_ACCOUNTS or op not in CONNECT_OPERATIONS:
+        abort(404)
+    if not connector_command(op, account):
+        return {"message": "The connector is not running on this computer."}, 503
+    g.pop("review_providers", None)
+    return connect_overview(), 202
 
 
 @app.route("/upload", methods=["POST"])

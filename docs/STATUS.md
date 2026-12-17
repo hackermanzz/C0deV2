@@ -1,5 +1,11 @@
 # Engineering status
 
+## 2026-12-17 · Connect ChatGPT or Claude with one click
+
+**Connect accounts** on the Studio home page now has a **Connect** button for ChatGPT (Codex) and for Claude (Claude Code, Sonnet and Opus together). Nobody types a command. If the CLI is signed in, the model comes up in about a second. If not, the provider's own sign-in opens. **Disconnect** stops serving and keeps the CLI signed in. The panel and the upload form's model choices update by themselves. Each workstation needs one setup step: double-click `Install-Connector.cmd`. It installs a per-user task that replaces the Codex-only auto-connect and serves both providers. At sign-in it reconnects earlier choices without opening a sign-in. The browser can send only an account name and connect or disconnect. A sign-in window opens only after a click, and a missing CLI shows a link to its installation guide.
+
+Verified live against an isolated broker and web container with both CLIs signed in: first-run adoption, then Disconnect and Connect on Claude, with the upload form following. The sign-in window, the missing-CLI path and the installed task were not exercised live. 642 image tests passed with zero skips. [Evidence and limits](TESTING.md#one-click-account-connection) · [Design](ARCHITECTURE.md#one-click-account-connection)
+
 ## 2026-12-17 · Fewer false path traversals, setting-aware content findings
 
 File functions no longer report path traversal when the argument starts with a fixed remote host, such as a reCAPTCHA verification URL. The protected-content rule now checks whether the read is only reached after an administrator changes a setting from its default, and reports those reads as low. Across the 18 local archives only two results changed: Contact Form X dropped from 14 findings to 2, and Search In Place moved from medium to low. Ajax Search Lite stayed medium on 4.13.1 and low on 4.13.2. 616 image tests passed with zero skips. [Details](TESTING.md#live-run-on-public-plugins-2026-12-17)
@@ -74,7 +80,7 @@ In [Studio](http://127.0.0.1:6969/), select a variable in Source and choose **Tr
 
 ## 2026-12-13 · Automatic Codex connection
 
-Start Code Visualizer through Docker Desktop or Compose. The installed Windows task connects this checkout to the signed-in Codex CLI. [Studio](http://127.0.0.1:6969/) enables Codex without refreshing or changing the selected review mode. Broker restart, replacement, removal and reinstallation passed. All 127 image tests passed with zero skips. The Windows logon trigger was inspected without signing out. [Setup and removal](../README.md#connect-codex-with-chatgpt) · [Verification](TESTING.md#automatic-codex-connection)
+Start Code Visualizer through Docker Desktop or Compose. The installed Windows task connects this checkout to the signed-in Codex CLI. [Studio](http://127.0.0.1:6969/) enables Codex without refreshing or changing the selected review mode. Broker restart, replacement, removal and reinstallation passed. All 127 image tests passed with zero skips. The Windows logon trigger was inspected without signing out. [Setup and removal](../README.md#connect-chatgpt-or-claude) · [Verification](TESTING.md#automatic-codex-connection)
 
 ## 2026-12-13 · Codex through ChatGPT
 

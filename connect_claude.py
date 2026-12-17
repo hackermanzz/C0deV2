@@ -221,12 +221,14 @@ def summarize(cli, model, data, *, timeout=SUMMARY_TIMEOUT):
             "duration_ms": meta["duration_ms"] or int((time.monotonic() - started) * 1000)}
 
 
-def serve(cli, model, container, docker=("docker",), provider="claude_code"):
+def serve(cli, model, container, docker=("docker",), provider="claude_code", started=None):
     command = [*docker, "exec", "-i", container, "python", "-m", "claude_link", model,
                *([] if provider == "claude_code" else [provider])]
     limit = TRIAGE_MAX_REQUEST + ENVELOPE
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           creationflags=PROCESS_FLAGS) as proc:
+        if started:
+            started(proc)  # lets the workstation connector end this stream on Disconnect
         next_login_check = 0
         try:
             while line := proc.stdout.readline(limit + 1):

@@ -15,6 +15,8 @@ from confirm_link import HELPER as CONFIRM_HELPER, send_request as send_confirm_
 from confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_TIMEOUT, SPEC_TIMEOUT, validate_result,
                               validate_run_request)
 from codex_link import send_request
+from connector_link import send_request as send_connector_request
+from connector_protocol import ACCOUNTS, OPERATIONS, validate_status
 from review_protocol import (CLAUDE_CODE_PROVIDERS, CLAUDE_CODE_TIMEOUT, CODEX_TIMEOUT, MAX_BYTES, MODEL_TIMEOUT, SYSTEM, parse_reviews,
                              response_schema, validate_facts)
 from summary_protocol import (SUMMARY_MAX_REQUEST, SUMMARY_TIMEOUT, parse_summary_result,
@@ -111,6 +113,21 @@ def ask_spec(provider, model, request):
     return parse_spec_result(request, result)
 
 
+def connector_status():
+    try:
+        return validate_status(send_connector_request("status", timeout=1))
+    except (OSError, ValueError, RecursionError):
+        return {"connector": False}
+
+
+def connector_command(op, account):
+    """Queue one Connect or Disconnect for the host connector. True when the host link accepted it."""
+    try:
+        return send_connector_request({"op": op, "account": account}, timeout=1) == {"accepted": True}
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
 def confirm_connected():
     try:
         return send_confirm_request("status", timeout=1) == CONFIRM_HELPER
@@ -142,6 +159,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.reply(200, {key: model for key, (_, model) in configured_providers().items()})
         elif self.path == "/confirm/status":
             self.reply(200, {"connected": confirm_connected()})
+        elif self.path == "/connector":
+            self.reply(200, connector_status())
         else:
             self.reply(404, {})
 
@@ -276,7 +295,19 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.server.confirm.release()
         self.reply(200, result)
 
+    def do_connector(self):
+        _, _, op, account = (self.path.split("/") + ["", "", "", ""])[:4]
+        if self.path != f"/connector/{op}/{account}" or op not in OPERATIONS or account not in ACCOUNTS:
+            self.reply(404, {})
+        elif connector_command(op, account):
+            self.reply(202, {"accepted": True})
+        else:
+            self.reply(503, {"accepted": False})
+
     def do_POST(self):
+        if self.path.startswith("/connector/"):
+            self.do_connector()
+            return
         if self.path == "/confirm/run":
             self.do_confirm()
             return

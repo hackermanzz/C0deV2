@@ -53,22 +53,17 @@ docker compose --env-file "$env:LOCALAPPDATA/CodeVisualizer/compose.env" -f comp
 
 The upload and resubmit forms let you choose the review model or **Static analysis only**. When a model is selected, the worker requests guidance for up to eight saved flow leads and eight input markers per upload. **Input map** shows which markers the model flagged and the results of its selected local checks. The checks either verify the source bytes or also reparse the marked syntax. The markers identify places to inspect. Runtime reachability and control of particular values require further evidence. The input map and static flow results publish when model guidance is unavailable. Manual packet exchange remains available under **Manual review exchange and saved suggestions**.
 
-### Connect Codex with ChatGPT
+### Connect ChatGPT or Claude
 
-On this Windows workstation, start the project in Docker Desktop or with Compose. Studio automatically offers **Codex (ChatGPT)** as soon as the connector is ready. Choose it for an upload or resubmission. A pending connection updates the open form without clearing the file or changing your selection.
+On the Studio home page, **Connect accounts** has a **Connect** button for **ChatGPT** (Codex) and one for **Claude** (Claude Code, which serves both Sonnet and Opus). Press one. If that CLI is already signed in, the model comes up within a few seconds. Otherwise the provider's own sign-in opens in a new window and your browser. Finish it there, and the panel and the upload form's model choices update by themselves. **Disconnect** stops serving the model here and keeps you signed in to the CLI. No API key is stored, and nobody types a command.
 
-For a new Windows installation, use Docker Desktop with Linux containers, Python 3.11+ with `pythonw.exe` on PATH, and the [Codex CLI with ChatGPT sign-in](https://developers.openai.com/codex/auth/). Sign in once with `codex login` if needed. Run the installer from the project folder in PowerShell. The standard Compose file includes the private broker. Include `compose.ai.yaml` and the model file setting above to keep the local model too.
+One-time setup on each Windows computer: install Docker Desktop with Linux containers, Python 3.11+ with `pythonw.exe` on PATH, and the CLI for each account you want (the [Codex CLI](https://developers.openai.com/codex/cli) or [Claude Code](https://code.claude.com/docs/en/setup)). Then double-click **Install-Connector.cmd** in the project folder. Until the connector is running, the panel shows this step and the buttons are disabled. The standard Compose file includes the private broker. Include `compose.ai.yaml` and the model file setting above to keep the local model too.
 
-```powershell
-.\Codex-Autoconnect.ps1
-docker compose --env-file "$env:LOCALAPPDATA/CodeVisualizer/compose.env" -f compose.yaml -f compose.ai.yaml up -d --build --wait
-```
+The installer registers a limited, current-user task that starts at Windows sign-in and starts it at once. It runs an installed copy of `connector_host.py` from `%LOCALAPPDATA%\CodeVisualizer\Connector`, and it replaces the earlier Codex-only task if one exists. Double-click the installer again after moving the checkout or updating the connector. The connector waits for Docker and never starts Docker. At sign-in it reconnects the accounts you connected before, and it never opens a sign-in by itself. On its very first run it also adopts any CLI that is already signed in. A missing CLI shows **Not installed** with a link to the installation guide.
 
-The installer starts a limited, current-user task and registers it at Windows sign-in. It installs a copy of the connector under `%LOCALAPPDATA%\CodeVisualizer\CodexConnector`. Run the installer again after moving the checkout or updating the connector. If Studio keeps waiting, check `codex login status` and the **Code Visualizer - Codex** task in Task Scheduler. The helper waits for Docker and never starts Docker itself.
+To remove it, run `.\Install-Connector.cmd -Remove`. This stops and unregisters the task, leaving the installed files and your sign-ins intact. The manual helpers still work without it: **Connect-Codex.cmd**, **Connect-Claude.cmd** and **Connect-Claude-Opus.cmd** (or `py -3 connect_codex.py --model MODEL_ID` and `py -3 connect_claude.py [--opus] [--model MODEL_ID]`). Defaults are `gpt-6.3-astra`, `claude-sonnet-5-5` and `claude-opus-5-5`.
 
-To disable automatic connection, run `.\Codex-Autoconnect.ps1 -Remove`. This stops and unregisters the task, leaving the installed files and your login intact. For manual operation, use **Connect-Codex.cmd** or `py -3 connect_codex.py --model MODEL_ID`. The default is `gpt-6.3-astra`.
-
-The helper runs [Codex in noninteractive mode](https://developers.openai.com/codex/noninteractive/) on the host. No OpenAI key is needed. The app supplies categories, rules, handling labels, call patterns, operation summaries, call-transfer indicators and batch-local IDs. Source text, paths and account credentials stay out of the review exchange. Anyone who can use this loopback workbench can select the connected account and consume its Codex allowance. Connect only on a trusted workstation. Local or static review remains selected until you explicitly choose Codex.
+The Codex helper runs [Codex in noninteractive mode](https://developers.openai.com/codex/noninteractive/) on the host. No OpenAI key is needed. The app supplies categories, rules, handling labels, call patterns, operation summaries, call-transfer indicators and batch-local IDs. Source text, paths and account credentials stay out of the review exchange. Anyone who can use this loopback workbench can select the connected account and consume its Codex allowance. Connect only on a trusted workstation. Local or static review remains selected until you explicitly choose Codex.
 
 The legacy Claude adapter is separate. Existing Claude deployments can append `-f compose.claude.yaml` after the base file to restore that broker's network access and existing Claude settings. The default profile leaves it disabled.
 
@@ -81,9 +76,7 @@ docker compose down
 
 ### Connect Claude
 
-Studio can offer **Claude (Claude Code)** to check findings. It uses the Claude Code CLI signed in on this workstation. No API key is used. Run `claude auth login` if needed, then start **Connect-Claude.cmd** and leave it running. Check the link with `py -3 connect_claude.py --status`. Studio enables the option when the broker reports a model, without reloading the form.
-
-For Opus, also start **Connect-Claude-Opus.cmd** (or `py -3 connect_claude.py --opus`) and leave it running. Studio then offers **Claude Opus (Claude Code)** as a separate choice. Each helper serves one model. Pass `--model MODEL_ID` to change it. Defaults are `claude-sonnet-5-5` and `claude-opus-5-5`.
+Studio can offer **Claude (Claude Code)** and **Claude Opus (Claude Code)** to check findings. Press **Connect** next to Claude under **Connect accounts** (see [Connect ChatGPT or Claude](#connect-chatgpt-or-claude)). It uses the Claude Code CLI signed in on this workstation, and no API key is used. Each model is a separate choice on the upload form.
 
 **Dynamic confirmation.** With Claude selected, Studio also tests the most likely real findings in a disposable WordPress sandbox with no network, after triage. Start **Connect-Confirm.cmd** beside the Claude helper and leave it running. It is the only part that drives Docker. The first run for a WordPress/PHP pair builds the image, which needs network on this computer. Put ZIPs for plugins named in `Requires Plugins` in `inputs/dependencies/` as `<slug>.zip` or `<slug>.<version>.zip`. Evidence for each run is saved in `confirmations/<revision>/<finding>/<time>/`. Check the helper with `py -3 connect_confirm.py --status`.
 

@@ -74,10 +74,12 @@ def classify(cli, model, facts):
         return result
 
 
-def serve(cli, model, container, docker=("docker",)):
+def serve(cli, model, container, docker=("docker",), started=None):
     command = [*docker, "exec", "-i", container, "python", "-m", "codex_link", model]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           creationflags=PROCESS_FLAGS) as proc:
+        if started:
+            started(proc)  # lets the workstation connector end this stream on Disconnect
         next_login_check = 0
         try:
             while line := proc.stdout.readline(MAX_BYTES + 1):

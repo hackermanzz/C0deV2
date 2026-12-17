@@ -18,7 +18,7 @@ FROM ${PYTHON_IMAGE} AS review-broker
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 RUN useradd --uid 10001 --no-create-home visor && install -d -m 0700 -o visor -g visor /run/codevisor-cloud
-COPY review_protocol.py review_broker.py codex_link.py claude_link.py triage_protocol.py summary_protocol.py confirm_protocol.py confirm_link.py ./
+COPY review_protocol.py review_broker.py codex_link.py claude_link.py triage_protocol.py summary_protocol.py confirm_protocol.py confirm_link.py connector_protocol.py connector_link.py ./
 USER visor
 CMD ["python", "-m", "review_broker"]
 

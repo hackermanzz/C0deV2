@@ -1,35 +1,34 @@
-{% set options = review_providers() %}
+{% set overview = connect_overview() %}
 {% set accounts = [
-    {'id': 'codex', 'name': 'Codex (ChatGPT)', 'url': url_for('codex_availability'),
-     'steps': [('Install the CLI once', 'npm install -g @openai/codex'),
-               ('Sign in with ChatGPT', 'codex login'),
-               ('Connect automatically at Windows sign-in', '.\\Codex-Autoconnect.ps1')]},
-    {'id': 'claude_code', 'name': 'Claude (Claude Code)', 'url': url_for('claude_availability'),
-     'steps': [('Install the CLI once', 'npm install -g @anthropic-ai/claude-code'),
-               ('Sign in with your claude.ai account', 'claude auth login'),
-               ('Start the helper and leave it running', '.\\Connect-Claude.cmd')]},
-    {'id': 'claude_code_opus', 'name': 'Claude Opus (Claude Code)', 'url': url_for('claude_opus_availability'),
-     'steps': [('After Claude is signed in, start the Opus helper and leave it running', '.\\Connect-Claude-Opus.cmd')]},
+    {'id': 'codex', 'name': 'ChatGPT', 'detail': 'Codex · uses your ChatGPT plan', 'cli': 'The Codex CLI',
+     'install': 'https://developers.openai.com/codex/cli'},
+    {'id': 'claude', 'name': 'Claude', 'detail': 'Claude Code · Sonnet and Opus · uses your Claude plan', 'cli': 'Claude Code',
+     'install': 'https://code.claude.com/docs/en/setup'},
 ] %}
-<section class="paper connect" id="connect-accounts" aria-labelledby="connect-title">
+<section class="paper connect" id="connect-accounts" aria-labelledby="connect-title"
+         data-status-url="{{ url_for('connect_status') }}"
+         data-action-url="{{ url_for('connect_account', account='ACCOUNT', op='OP') }}"
+         data-token="{{ request_token() }}"
+         data-connector="{{ 'ready' if overview.connector else 'missing' }}">
     <h2 id="connect-title">Connect accounts</h2>
-    <p class="intro">Reviews can use your ChatGPT or Claude subscription. Sign-in happens on this computer in a terminal, never in the browser, and no API key is stored. Run the commands in PowerShell from the project folder. This page updates by itself when a connection comes up.</p>
+    <p class="intro">Pick a model to review with your ChatGPT or Claude subscription. <strong>Connect</strong> opens the provider's own sign-in on this computer. You only sign in once, and no API key is stored.</p>
+    <div class="connect-setup" data-connect-setup{% if overview.connector %} hidden{% endif %}>
+        <strong>One-time setup on this computer</strong>
+        <span>Open the Code Visualizer project folder and double-click <code>Install-Connector.cmd</code>. This panel updates by itself when it's ready.</span>
+    </div>
     {% for account in accounts %}
-    {% set model = (options|selectattr('id', 'equalto', account.id)|first).model %}
-    <details class="connect-row" data-connect-status="{{ account.url }}" data-connect-id="{{ account.id }}"{% if not model %} open{% endif %}>
-        <summary>
+    {% set info = overview.accounts[account.id] %}
+    <div class="connect-row" data-account="{{ account.id }}" data-state="{{ info.state }}" data-models="{{ info.models|join(', ') }}"
+         data-cli="{{ account.cli }}" data-install="{{ account.install }}">
+        <div class="connect-label">
             <span class="connect-name">{{ account.name }}</span>
-            <span class="connect-state" role="status" data-state="{{ 'connected' if model else 'waiting' }}">{{ 'Connected · ' ~ model if model else 'Not connected' }}</span>
-        </summary>
-        <ol class="connect-steps">
-            {% for label, command in account.steps %}
-            <li><span>{{ label }}</span>
-                <span class="connect-cmd"><code>{{ command }}</code><button type="button" data-copy="{{ command }}">Copy</button></span>
-            </li>
-            {% endfor %}
-        </ol>
-    </details>
+            <small>{{ account.detail }}</small>
+        </div>
+        <span class="connect-state" role="status" data-state="{{ 'connected' if info.models else 'waiting' }}">{{ 'Connected · ' ~ info.models|join(', ') if info.models else 'Not connected' }}</span>
+        <button type="button" class="connect-action" data-connect-action{% if not overview.connector %} disabled{% endif %}>{{ 'Disconnect' if info.models else 'Connect' }}</button>
+        <small class="connect-help" data-connect-help hidden></small>
+    </div>
     {% endfor %}
-    <small>Anyone who can use this workbench can spend a connected plan's allowance, and the code a model reads is sent to its provider. Connect only on a trusted workstation. Local or static review stays the default until you choose a connected model.</small>
+    <small>Anyone who can use this workbench can spend a connected plan's allowance, and the code a model reads is sent to its provider. Connect only on a trusted workstation. Local or static review stays the default until you choose a connected model for an upload. Disconnect stops serving the model here and leaves you signed in to the CLI.</small>
 </section>
 <script type="module" src="{{ url_for('static', filename='connect_panel.js') }}"></script>

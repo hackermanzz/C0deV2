@@ -32,14 +32,21 @@ small { display:block; color:var(--muted); line-height:1.55; font-size:13px }
 .home { width:min(1060px,92%); margin:clamp(26px,6vh,70px) auto }
 .intro { font-size:17px; color:var(--muted); margin:12px 0 28px }
 .connect { margin-top:22px; padding:clamp(20px,3vw,34px); display:flex; flex-direction:column; gap:14px }
-.connect-row { border-top:1px solid var(--line); padding-top:12px }
-.connect-row summary { display:flex; justify-content:space-between; gap:12px; align-items:center; font-weight:650 }
+.connect .intro { margin:0 }
+.connect-setup { display:flex; flex-direction:column; gap:4px; padding:12px 14px; border:1px solid var(--line); border-left:3px solid #31695b; border-radius:7px; background:var(--panel) }
+.connect-setup[hidden] { display:none }
+.connect-setup code { overflow-wrap:anywhere }
+.connect-row { border-top:1px solid var(--line); padding-top:12px; display:grid; grid-template-columns:1fr auto auto; gap:6px 12px; align-items:center }
+.connect-label { display:flex; flex-direction:column; gap:2px }
+.connect-name { font-weight:650 }
+.connect-label small { color:var(--muted) }
 .connect-state { font-size:12px; font-weight:600; padding:3px 9px; border-radius:5px; border:1px solid var(--line); color:var(--muted) }
 .connect-state[data-state="connected"] { color:#05554e; border-color:#31695b; background:#e3f2ec }
-.connect-steps { margin:12px 0 0; padding-left:22px; display:flex; flex-direction:column; gap:10px }
-.connect-cmd { display:flex; gap:8px; align-items:center; margin-top:4px; flex-wrap:wrap }
-.connect-cmd code { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:5px 9px; overflow-wrap:anywhere }
-.connect-cmd button { border:1px solid var(--line); border-radius:6px; padding:4px 11px; font-size:13px }
+.connect-action { border:1px solid #31695b; border-radius:6px; padding:6px 14px; font-size:14px; font-weight:600; min-width:104px; justify-content:center }
+.connect-action:disabled { opacity:.55; cursor:default }
+.connect-help { grid-column:1 / -1; color:var(--muted) }
+.connect-help[hidden] { display:none }
+@media (max-width:620px) { .connect-row { grid-template-columns:1fr auto } .connect-state { grid-column:1 / -1; justify-self:start; order:3 } }
 .start-grid { display:grid; grid-template-columns:1.1fr 1fr; gap:22px }
 .paper,.sample,.desk,.projects { background:var(--paper); border:1px solid var(--line); border-radius:14px; box-shadow:0 4px 10px #14293a04 }
 .upload,.sample { padding:clamp(20px,3vw,34px); min-width:0; display:flex; flex-direction:column }

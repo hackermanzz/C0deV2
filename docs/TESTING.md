@@ -13,6 +13,59 @@ docker run --rm --network none -e PYTHONPATH=/app codevisor:local python tests/b
 
 The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The pipeline tests use unittest skips when PHP/VLD is unavailable. Check the skip count before reporting a pass. Archive and VLD wrapper tests use only Python's standard library and can run individually on the host.
 
+## One-click account connection
+
+On 2026-12-17, on Windows 11 with Docker Desktop 29.10.1 (Linux containers) and host Python 3.15. Acceptance: Studio connects and disconnects ChatGPT (Codex) and Claude (Claude Code, Sonnet and Opus) from a button. The browser exchanges only an account name and an operation. A sign-in window opens only after a click. A restart restores earlier choices without opening a sign-in. The panel and the upload form's model choices follow the connection without a reload.
+
+Automated, in the image with the checkout mounted read-only:
+
+```sh
+docker run --rm --network none -v "D:/Projects/C0deV2:/app:ro" -w /app codevisor:local python -B -W error::ResourceWarning -m unittest discover -s tests
+```
+
+Result: 642 tests passed, zero skipped. The supporting tests:
+- `test_connector_host.py` (13). Uses fake CLIs, sign-in windows and broker streams. Covers:
+  - A sign-in window opens with the CLI's scrubbed environment, then both Claude models serve.
+  - A signed-in CLI connects without a window.
+  - A missing CLI starts nothing.
+  - An unfinished sign-in reports `signed_out`.
+  - Cancel closes the window, and repeated clicks open one window.
+  - Restore never opens a sign-in. The first run adopts only CLIs already signed in.
+  - Signing out while serving stops both streams.
+  - The control stream applies only fixed commands.
+  - Broker discovery is scoped to this checkout and never starts Docker.
+- `test_connector_link.py` (7). Uses real Unix sockets with a scripted host on a pipe. Covers:
+  - The vocabulary is closed.
+  - A Connect is delivered before the next poll.
+  - Invalid requests are ignored.
+  - An invalid host report disconnects the link.
+  - The broker's `/connector` routes return 404 for unknown accounts or operations and 503 without a host.
+- `test_connect_panel.py` (9). Covers:
+  - The one-time setup notice and disabled buttons without a connector.
+  - Per-account states and connected models.
+  - No credential fields and no host commands in the panel or the model picker.
+  - The request token is required on `POST /connect/<account>/<op>`.
+  - Only fixed accounts and operations are forwarded.
+  - 503 is returned without a connector.
+
+Live, isolated from the separate `D:\Projects\code-visualizer` Compose stack that was running:
+- Built `--target review-broker` and `--target standalone` under test tags.
+- Ran the broker with this checkout's Compose labels and no network, and the web on `127.0.0.1:17830`.
+- Ran `py -3 -B connector_host.py D:\Projects\C0deV2 <docker.exe> <scratch state dir>`.
+
+Both CLIs were already signed in. Results:
+- The open page switched from the setup notice to **Connected · gpt-6.3-astra** and **Connected · claude-sonnet-5-5, claude-opus-5-5** without a reload. That was the first-run adoption.
+- **Disconnect** on Claude showed **Disconnecting…** for about 10 s, then **Not connected**. The broker keeps advertising a model until the container-side link's next 10-second status exchange. The upload form then disabled both Claude choices.
+- **Connect** showed **Checking sign-in…** and returned both models within about 1 s. The form enabled them again.
+- No `docker exec` helper remained after the connector stopped. The test containers, volume and images were removed.
+
+Not exercised live:
+- The sign-in window path, because it needs a signed-out CLI on this workstation.
+- The `needs_cli` path.
+- `Install-Connector.cmd` and its scheduled task, because the installer was not run on this workstation.
+- A Windows sign-out and sign-in.
+- A real review through a connected model in this cycle. The serving code is the existing helpers', unchanged apart from a hook that hands their stream to the connector.
+
 ## Dynamic confirmation
 
 On 2026-12-16 and 2026-12-17, on Windows 11 with Docker Desktop 29.10.1 (Linux containers) and host Python 3.14. The acceptance conditions were:

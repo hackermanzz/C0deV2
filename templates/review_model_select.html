@@ -13,8 +13,7 @@
     {% if options|selectattr('id', 'equalto', 'codex')|rejectattr('model')|list %}
     <details data-codex-status="{{ url_for('codex_availability') }}">
         <summary>Waiting for Codex · connection help</summary>
-        <small>On Windows, the automatic connector uses your ChatGPT sign-in when this project's review service starts.
-            If it stays disconnected, check <code>codex login status</code> and the automatic connection setup in the README.</small>
+        <small>Choose <strong>Connect</strong> next to ChatGPT under <a href="{{ url_for('index') }}#connect-accounts">Connect accounts</a>. This choice enables itself when the connection is ready.</small>
     </details>
     {% else %}
     <small>Codex connected through ChatGPT. Select it above to use it for this revision.</small>
@@ -23,7 +22,7 @@
     {% if opus_options and not opus_options[0].model %}
     <details data-claude-opus-status="{{ url_for('claude_opus_availability') }}">
         <summary>Waiting for Claude Opus · connection help</summary>
-        <small>Run <code>Connect-Claude-Opus.cmd</code> on the host. Check with <code>py -3 connect_claude.py --opus --status</code>.</small>
+        <small>Choose <strong>Connect</strong> next to Claude under <a href="{{ url_for('index') }}#connect-accounts">Connect accounts</a>. It connects Sonnet and Opus together.</small>
     </details>
     {% elif opus_options %}
     <small>Claude Opus connected through Claude Code. Select it above to use it for this revision.</small>
@@ -34,7 +33,7 @@
     {% if not claude_options[0].model %}
     <details data-claude-status="{{ url_for('claude_availability') }}">
         <summary>Waiting for Claude · connection help</summary>
-        <small>Run <code>claude auth login</code> on the host if needed, then <code>Connect-Claude.cmd</code>. Check with <code>py -3 connect_claude.py --status</code>.</small>
+        <small>Choose <strong>Connect</strong> next to Claude under <a href="{{ url_for('index') }}#connect-accounts">Connect accounts</a>. This choice enables itself when the connection is ready.</small>
     </details>
     {% else %}
     <small>Claude connected through Claude Code. Select it above to use it for this revision.</small>
