@@ -1,17 +1,25 @@
-"""Disposable offline WordPress sandbox for one confirmation run (stdlib only, host side, Docker CLI only).
+"""Disposable offline WordPress sandbox for one confirmation run (stdlib only, Docker CLI only).
 
 Layout: an `--internal` network (no route out), MariaDB, WordPress (derived image) and a runner container that
 sends test requests and hosts the SSRF listener. No published ports, no bind mounts, nothing persistent: every
 writable path is tmpfs and every resource carries the label `codevisor.confirm=<run_id>`.
+
+Kept sandboxes (a test the owner started from Studio) also carry `codevisor.confirm.keep=1`. After the test, a
+relay container joins the internal network and publishes one port on 127.0.0.1 that forwards to WordPress only.
+WordPress itself stays on the internal network. Kept sandboxes survive the sweep until `close_kept`.
 """
 
+import ipaddress
 import json
 import os
+import re
 import secrets
 import subprocess
 import time
 
 LABEL = "codevisor.confirm"
+KEEP_LABEL = "codevisor.confirm.keep"
+RELAY_PORT = 8081
 WP_PATH = "/var/www/html"
 RUNNER_CMD = ["python", "-I", "/runner/confirm_runner.py"]
 RUNNER_ALIAS = "cvm-listener"
@@ -52,16 +60,46 @@ def _text(data, limit=400):
     return data.decode("utf-8", "replace").strip()[-limit:] if isinstance(data, bytes) else str(data)[-limit:]
 
 
+_RESOURCES = (
+    ("container", ["ps", "-a", "--filter"], ["rm", "-f", "-v"]),
+    ("network", ["network", "ls", "--filter"], ["network", "rm"]),
+    ("volume", ["volume", "ls", "--filter"], ["volume", "rm", "-f"]))
+_RUN_FORMAT = '{{.Label "%s"}}' % LABEL
+
+
+def _labelled(runner, list_args, label):
+    """(id, run id) of each resource carrying `label`."""
+    key = "{{.Name}}" if list_args[0] == "volume" else "{{.ID}}"
+    code, out, _ = runner([*list_args, "label=" + label, "--format", key + " " + _RUN_FORMAT], None, 60)
+    if code != 0:
+        return []
+    pairs = []
+    for line in out.decode().splitlines():
+        parts = line.split()
+        if parts:
+            pairs.append((parts[0], parts[1] if len(parts) > 1 else ""))
+    return pairs
+
+
+def list_kept(runner=run_docker):
+    """Run ids of sandboxes kept open for their owner."""
+    try:
+        return sorted({run for _, run in _labelled(runner, ["ps", "-a", "--filter"], KEEP_LABEL)
+                       if re.fullmatch(r"[0-9a-f]{32}", run)})
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return []
+
+
 def sweep(runner=run_docker):
-    """Remove every resource labelled by any earlier run (crash leftovers). Returns the number removed."""
+    """Remove every resource of earlier runs (crash leftovers), except sandboxes kept open for their owner.
+    Returns the number removed."""
+    kept = set(list_kept(runner))
     removed = 0
-    for kind, list_args, remove in (
-            ("container", ["ps", "-aq", "--filter", "label=" + LABEL], ["rm", "-f", "-v"]),
-            ("network", ["network", "ls", "-q", "--filter", "label=" + LABEL], ["network", "rm"]),
-            ("volume", ["volume", "ls", "-q", "--filter", "label=" + LABEL], ["volume", "rm", "-f"])):
+    for kind, list_args, remove in _RESOURCES:
         try:
-            code, out, _ = runner(list_args, None, 60)
-            for item in out.decode().split():
+            for item, run in _labelled(runner, list_args, LABEL):
+                if run in kept:
+                    continue
                 if runner([*remove, item], None, 120)[0] == 0:
                     removed += 1
         except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
@@ -69,12 +107,38 @@ def sweep(runner=run_docker):
     return removed
 
 
+def close_kept(run_id, runner=run_docker):
+    """Remove every resource of one run, kept or not. Idempotent. Returns the number removed."""
+    if not re.fullmatch(r"[0-9a-f]{32}", run_id or ""):
+        raise ValueError("Invalid run id")
+    removed = 0
+    for kind, list_args, remove in _RESOURCES:
+        try:
+            for item, _ in _labelled(runner, list_args, "%s=%s" % (LABEL, run_id)):
+                if runner([*remove, item], None, 120)[0] == 0:
+                    removed += 1
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+            continue
+    return removed
+
+
+# Run inside the relay container: exits 0 once WordPress answers HTTP through the relay (redirects not followed).
+# The sandbox service runs in its own container, so the published 127.0.0.1 port is not reachable from it.
+RELAY_PROBE = ("import http.client,sys;c=http.client.HTTPConnection('127.0.0.1',%d,timeout=5);"
+               "c.request('GET','/',headers={'Host':sys.argv[1]});c.getresponse()" % RELAY_PORT)
+
+
 class Sandbox:
     """Context manager. `plugin_zip` is the repackaged plugin; `dependencies` are dicts with slug and zip bytes."""
 
     def __init__(self, run_id, *, wp_image, db_image, runner_image, plugin_zip, plugin_slug, php_only=False,
-                 dependencies=(), mu_plugin_dir=None, runner=run_docker, max_seconds=600, sleep=time.sleep):
+                 dependencies=(), mu_plugin_dir=None, runner=run_docker, max_seconds=600, sleep=time.sleep,
+                 keep=False):
         self.run_id = run_id
+        self.keep = keep
+        self.kept = False
+        self.logins = []
+        self.url = None
         self._tag = run_id[:8]
         self.wp_image, self.db_image, self.runner_image = wp_image, db_image, runner_image
         self.plugin_zip, self.plugin_slug, self.php_only = plugin_zip, plugin_slug, php_only
@@ -91,7 +155,8 @@ class Sandbox:
         self._mark = 0
         self._secrets = {"root": secrets.token_hex(16), "db": secrets.token_hex(16)}
         self.network = "cvm-%s-net" % self._tag
-        self.names = {key: "cvm-%s-%s" % (self._tag, key) for key in ("db", "wp", "runner")}
+        self.names = {key: "cvm-%s-%s" % (self._tag, key) for key in ("db", "wp", "runner", "relay")}
+        self.host = "cvm-%s.localhost" % self._tag
 
     # Plumbing ---------------------------------------------------------------------------------------------
 
@@ -125,7 +190,8 @@ class Sandbox:
         return out
 
     def _labels(self):
-        return ["--label", "%s=%s" % (LABEL, self.run_id)]
+        labels = ["--label", "%s=%s" % (LABEL, self.run_id)]
+        return labels + ["--label", KEEP_LABEL + "=1"] if self.keep else labels
 
     def _hardening(self, caps, memory, cpus, pids):
         args = ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", str(pids),
@@ -213,6 +279,17 @@ class Sandbox:
     def listener_hits(self):
         return self._runner_json("hits")
 
+    def screenshot(self, item):
+        """One page rendered by the runner's headless Chromium: {label, status, path, png (base64), error}."""
+        code, out, err = self._exec("runner", [*RUNNER_CMD, "screenshot"],
+                                    input=json.dumps(item, separators=(",", ":")).encode(), timeout=90)
+        if code != 0:
+            raise SandboxError("runner screenshot failed: %s" % _text(err))
+        try:
+            return json.loads(out)
+        except ValueError as error:
+            raise SandboxError("runner returned invalid output", reason="invalid_response") from error
+
     # Lifecycle --------------------------------------------------------------------------------------------
 
     def __enter__(self):
@@ -224,22 +301,48 @@ class Sandbox:
         return self
 
     def __exit__(self, *exc):
-        self.teardown()
+        if not self.kept:
+            self.teardown()
         return False
 
+    def open_for_owner(self, probe=None):
+        """Keep this sandbox after the test and publish WordPress on 127.0.0.1 through the relay.
+
+        Returns {"state": "open", "url", "logins"}. Raises SandboxError when the relay cannot be reached, and the
+        caller then lets the sandbox be torn down as usual.
+        """
+        if not self.keep:
+            raise SandboxError("This sandbox was not created to be kept")
+        # The test may have used most of the run's time budget; opening the relay gets its own short one.
+        self._deadline = max(self._deadline, time.monotonic() + 120)
+        address = self._must(["inspect", "--format",
+                              '{{(index .NetworkSettings.Networks "%s").IPAddress}}' % self.network,
+                              self.names["wp"]]).decode().strip()
+        try:
+            ipaddress.ip_address(address)
+        except ValueError as error:
+            raise SandboxError("WordPress has no address on the sandbox network") from error
+        args = ["run", "-d", "--name", self.names["relay"], *self._labels(), "--network", "bridge",
+                "-p", "127.0.0.1::%d" % RELAY_PORT, *self._hardening((), "64m", "0.25", 64),
+                "--tmpfs", "/tmp:rw,nosuid,size=4m", self.runner_image, *RUNNER_CMD, "relay", address]
+        self._must(args, timeout=120)
+        self._must(["network", "connect", self.network, self.names["relay"]])
+        published = self._must(["port", self.names["relay"], "%d/tcp" % RELAY_PORT]).decode().split()
+        match = next((re.fullmatch(r"127\.0\.0\.1:([0-9]{2,5})", item) for item in published
+                      if re.fullmatch(r"127\.0\.0\.1:([0-9]{2,5})", item)), None)
+        if match is None:
+            raise SandboxError("The relay port was not published on 127.0.0.1")
+        port = int(match.group(1))
+        self.url = "http://%s:%d/" % (self.host, port)
+        probe_argv = ["python", "-I", "-c", RELAY_PROBE, "%s:%d" % (self.host, port)]
+        check = probe or (lambda: self._exec("relay", probe_argv, timeout=15)[0] == 0)
+        self._wait_for(check, "The kept sandbox did not answer through the relay", seconds=30)
+        self.kept = True
+        self.log("kept open at %s" % self.url)
+        return {"state": "open", "url": self.url, "logins": list(self.logins)}
+
     def teardown(self):
-        for kind, list_args, remove in (
-                ("container", ["ps", "-aq", "--filter", "label=%s=%s" % (LABEL, self.run_id)], ["rm", "-f", "-v"]),
-                ("network", ["network", "ls", "-q", "--filter", "label=%s=%s" % (LABEL, self.run_id)],
-                 ["network", "rm"]),
-                ("volume", ["volume", "ls", "-q", "--filter", "label=%s=%s" % (LABEL, self.run_id)],
-                 ["volume", "rm", "-f"])):
-            try:
-                code, out, _ = self._docker(list_args, None, 60)
-                for item in out.decode().split():
-                    self._docker([*remove, item], None, 120)
-            except Exception:
-                continue
+        close_kept(self.run_id, self._docker)
 
     def _setup(self):
         self._must(["network", "create", "--internal", *self._labels(), self.network])
@@ -251,16 +354,24 @@ class Sandbox:
             "-e", "MARIADB_ROOT_PASSWORD=" + self._secrets["root"], "-e", "MARIADB_DATABASE=wordpress",
             "-e", "MARIADB_USER=wp", "-e", "MARIADB_PASSWORD=" + self._secrets["db"],
             "-e", "MARIADB_AUTO_UPGRADE=0"], DB_CAPS, "512m", "1", 256, db_command)
-        extra = ("define('WP_HOME','http://wp');define('WP_SITEURL','http://wp');define('DISABLE_WP_CRON',true);"
-                 "define('WP_AUTO_UPDATE_CORE',false);define('FS_METHOD','direct');")
+        home = "define('WP_HOME','http://wp');define('WP_SITEURL','http://wp');"
+        if self.keep:
+            # Through the relay the owner's browser asks for cvm-<run>.localhost:<port>; links must follow it.
+            # The harness's own requests carry Host: wp and see the same site as an unkept run.
+            home = (r"$cvm_host=(isset($_SERVER['HTTP_HOST'])&&preg_match('/^cvm-%s\.localhost:[0-9]{2,5}$/',"
+                    r"$_SERVER['HTTP_HOST']))?$_SERVER['HTTP_HOST']:'wp';"
+                    r"define('WP_HOME','http://'.$cvm_host);define('WP_SITEURL','http://'.$cvm_host);" % self._tag)
+        extra = home + ("define('DISABLE_WP_CRON',true);define('WP_AUTO_UPDATE_CORE',false);"
+                        "define('FS_METHOD','direct');")
         self._start("wp", self.wp_image, "wp", [
             "--tmpfs", WP_PATH + ":rw,nosuid,size=768m", "--tmpfs", "/tmp:rw,nosuid,size=256m",
             "--tmpfs", "/run/apache2:rw,nosuid,size=8m", "--tmpfs", "/var/lock/apache2:rw,nosuid,size=4m",
             "-e", "WORDPRESS_DB_HOST=db", "-e", "WORDPRESS_DB_USER=wp", "-e", "WORDPRESS_DB_NAME=wordpress",
             "-e", "WORDPRESS_DB_PASSWORD=" + self._secrets["db"], "-e", "WORDPRESS_CONFIG_EXTRA=" + extra],
             WP_CAPS, "1g", "2", 512)
-        self._start("runner", self.runner_image, RUNNER_ALIAS, ["--tmpfs", "/tmp:rw,nosuid,size=32m"], (), "128m",
-                    "0.5", 64, [*RUNNER_CMD, "serve"])
+        # Room for headless Chromium, which renders the test's screenshots.
+        self._start("runner", self.runner_image, RUNNER_ALIAS, ["--tmpfs", "/tmp:rw,nosuid,size=256m",
+                    "--shm-size", "64m"], (), "768m", "1", 256, [*RUNNER_CMD, "serve"])
         self.log("containers started")
         self._wait_db()
         self._wait_for(lambda: self._exec("wp", ["test", "-f", WP_PATH + "/wp-config.php"])[0] == 0,
@@ -310,10 +421,16 @@ class Sandbox:
                 "--admin_password=" + password, "--admin_email=cvm_administrator@example.test", "--skip-email",
                 timeout=180)
         self.users["administrator"] = int(self.wp("user", "get", "cvm_administrator", "--field=ID").strip())
+        logins = [{"role": "administrator", "user": "cvm_administrator", "password": password}]
         for role in ROLES[:-1]:
+            secret = secrets.token_hex(12)
             out = self.wp("user", "create", "cvm_" + role, "cvm_%s@example.test" % role, "--role=" + role,
-                          "--user_pass=" + secrets.token_hex(12), "--porcelain")
+                          "--user_pass=" + secret, "--porcelain")
             self.users[role] = int(out.strip())
+            logins.append({"role": role, "user": "cvm_" + role, "password": secret})
+        if self.keep:
+            # Throwaway passwords of a disposable site, shown to its owner so they can log in as each role.
+            self.logins = logins
         try:
             self.wp("rewrite", "structure", "/%postname%/", "--hard")
         except SandboxError as error:

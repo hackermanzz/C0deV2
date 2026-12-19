@@ -1,13 +1,18 @@
 """Runner for the confirmation sandbox: HTTP client, hit listener and egress probe (stdlib only).
 
-Commands: serve | request | hits | egress. Runs inside the runner container on the sandbox's
-internal network. `request` reads a JSON list on stdin and writes a JSON list on stdout.
+Commands: serve | request | hits | egress | relay | screenshot. Runs inside the runner container on the sandbox's
+internal network. `request` reads a JSON list on stdin and writes a JSON list on stdout. `screenshot` reads one
+JSON item on stdin and renders a page in headless Chromium.
 Response headers are a dict of lower-case name -> value; repeated headers are joined with "\n".
 """
 
+import base64
 import http.client
 import json
+import os
+import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -18,11 +23,30 @@ TARGET_HOST = "wp"
 TARGET_PORT = 80
 HITS_FILE = "/tmp/cvm-hits.jsonl"
 LISTEN = ("0.0.0.0", 8080)
+RELAY_LISTEN = ("0.0.0.0", 8081)
 BODY_CAP = 1024 * 1024
 HIT_BODY_CAP = 4096
 TIMEOUT = 30
 EGRESS_TARGETS = (("1.1.1.1:443", ("1.1.1.1", 443)), ("8.8.8.8:53", ("8.8.8.8", 53)),
                   ("host.docker.internal:80", ("host.docker.internal", 80)))
+
+CHROMIUM = "/usr/bin/chromium"
+SHOT_DIR = "/tmp/cvm-shots"
+SHOT_WINDOW = "1280,1600"
+SHOT_TIMEOUT = 45
+SHOT_CAP = 3 * 1024 * 1024
+SHOT_REDIRECTS = 3
+MARKER_TOKEN = re.compile(r"cvm[0-9a-f]{6,32}")
+# Wraps each visible text node that holds a marker in <mark> and scrolls the first one into view, so the
+# viewport-sized screenshot shows it. Runs only in the rendered copy, never in the sandbox's WordPress.
+HIGHLIGHT_JS = (
+    "addEventListener('DOMContentLoaded',function(){var t=%s,s={SCRIPT:1,STYLE:1,TEXTAREA:1,TITLE:1,NOSCRIPT:1},"
+    "w=document.createTreeWalker(document.body||document.documentElement,NodeFilter.SHOW_TEXT),n,h=[];"
+    "while(n=w.nextNode()){if(!s[n.parentNode.nodeName]&&t.some(function(x){return n.nodeValue.indexOf(x)>=0}))"
+    "h.push(n)}h.forEach(function(n){var m=document.createElement('mark');"
+    "m.style.cssText='background:#ffeb3b;outline:3px solid #d32f2f';n.parentNode.replaceChild(m,n);"
+    "m.appendChild(n)});var f=document.querySelector('mark,'+t.map(function(x){return 'cvm-'+x.slice(3)})"
+    ".join(','));if(f){f.scrollIntoView({block:'center'})}});")
 
 _hit_lock = threading.Lock()
 
@@ -124,6 +148,95 @@ def request_command(stdin, stdout):
     stdout.write("\n")
 
 
+def annotate(html, markers):
+    """The page as the harness received it, with a <base> so its styles and images load from the sandbox and
+    each marker highlighted. Only this rendered copy changes; the recorded response stays as it was."""
+    tokens = [token for token in markers if MARKER_TOKEN.fullmatch(token)]
+    head = '<base href="http://%s/">' % TARGET_HOST
+    if tokens:
+        tags = ",".join("cvm-" + token[3:] for token in tokens)
+        head += ("<style>%s{display:inline-block;min-width:16px;min-height:16px;background:#ffeb3b;"
+                 "outline:3px solid #d32f2f}</style>" % tags)
+        head += "<script>" + HIGHLIGHT_JS % json.dumps(tokens) + "</script>"
+    # After the doctype, so the page keeps its standards mode.
+    doctype = re.match(r"\s*<!doctype[^>]*>", html, re.I)
+    return html[:doctype.end()] + head + html[doctype.end():] if doctype else head + html
+
+
+def render(html, markers, name):
+    """PNG bytes of `html` rendered at SHOT_WINDOW. Chromium's own sandbox needs privileges this container
+    does not have (no capabilities, no user namespaces), so it runs with --no-sandbox inside the container's
+    limits: no network route out, read-only root, unprivileged user."""
+    os.makedirs(SHOT_DIR, exist_ok=True)
+    page, image = os.path.join(SHOT_DIR, name + ".html"), os.path.join(SHOT_DIR, name + ".png")
+    with open(page, "w", encoding="utf-8") as handle:
+        handle.write(annotate(html, markers))
+    argv = [CHROMIUM, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--hide-scrollbars",
+            "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync",
+            "--disable-background-networking", "--disable-component-update", "--mute-audio",
+            "--user-data-dir=" + os.path.join(SHOT_DIR, "profile"), "--crash-dumps-dir=" + SHOT_DIR,
+            "--window-size=" + SHOT_WINDOW, "--virtual-time-budget=5000", "--screenshot=" + image, "file://" + page]
+    try:
+        subprocess.run(argv, capture_output=True, timeout=SHOT_TIMEOUT, check=False,
+                       env={"HOME": SHOT_DIR, "PATH": "/usr/bin:/bin", "XDG_CONFIG_HOME": SHOT_DIR,
+                            "XDG_CACHE_HOME": SHOT_DIR})
+        with open(image, "rb") as handle:
+            data = handle.read(SHOT_CAP + 1)
+    finally:
+        for path in (page, image):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    if len(data) > SHOT_CAP or not data.startswith(b"\x89PNG"):
+        raise ValueError("Chromium produced no usable image")
+    return data
+
+
+def _is_page(response):
+    return "text/html" in str((response.get("headers") or {}).get("content-type", "")).lower()
+
+
+def fetch_page(request):
+    """GET a page as the request's role, following redirects that stay on the sandbox site."""
+    response, path = None, request.get("path") or "/"
+    item = dict(request, method="GET", body=None, json=None)
+    for _ in range(SHOT_REDIRECTS + 1):
+        response = send_one(item)
+        location = (response.get("headers") or {}).get("location", "")
+        if response.get("status") not in (301, 302, 303, 307, 308) or not location:
+            break
+        parts = urllib.parse.urlsplit(location)
+        if parts.netloc not in ("", TARGET_HOST):
+            break
+        path = parts.path or "/"
+        item = dict(item, path=path + ("?" + parts.query if parts.query else ""), query={})
+    return response, path
+
+
+def screenshot(item):
+    """One screenshot: a page fetched as the item's role (`request`) or a response the test already received
+    (`html`). Returns {label, status, path, png (base64) or null, error}."""
+    result = {"label": str(item.get("label", "")), "status": None, "path": None, "png": None, "error": None}
+    try:
+        html = item.get("html")
+        if item.get("request") is not None:
+            response, result["path"] = fetch_page(item["request"])
+            result["status"] = response.get("status")
+            if response.get("error"):
+                raise ValueError(response["error"])
+            if not _is_page(response):
+                raise ValueError("The page is not HTML (%s)" % (response.get("headers") or {}).get("content-type"))
+            html = response.get("body") or ""
+        if not isinstance(html, str):
+            raise ValueError("Nothing to render")
+        name = re.sub(r"[^a-z0-9]+", "-", result["label"].lower()).strip("-")[:40] or "page"
+        result["png"] = base64.b64encode(render(html, item.get("markers") or [], name)).decode("ascii")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        result["error"] = "%s: %s" % (type(error).__name__, str(error)[:200])
+    return result
+
+
 def hits(path=None):
     found = []
     try:
@@ -158,18 +271,60 @@ def egress():
     return report
 
 
+def _pipe(source, target):
+    try:
+        while data := source.recv(65536):
+            target.sendall(data)
+    except OSError:
+        pass
+    finally:
+        for sock in (source, target):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def _forward(client, host, port):
+    try:
+        upstream = socket.create_connection((host, port), timeout=10)
+        upstream.settimeout(None)
+    except OSError:
+        client.close()
+        return
+    threading.Thread(target=_pipe, args=(upstream, client), daemon=True).start()
+    _pipe(client, upstream)
+    client.close()
+    upstream.close()
+
+
+def relay(address=RELAY_LISTEN, host=TARGET_HOST, port=TARGET_PORT, ready=None):
+    """Forward every connection to the sandbox WordPress and nowhere else. Runs in the kept sandbox's relay
+    container, the only container with a published (loopback-only) port."""
+    with socket.create_server(address, reuse_port=False) as server:
+        if ready is not None:
+            ready.set()
+        while True:
+            client, _ = server.accept()
+            threading.Thread(target=_forward, args=(client, host, port), daemon=True).start()
+
+
 def main(argv):
     command = argv[1] if len(argv) > 1 else ""
     if command == "serve":
         serve()
+    elif command == "relay":
+        relay(host=argv[2] if len(argv) > 2 else TARGET_HOST)
     elif command == "request":
         request_command(sys.stdin, sys.stdout)
     elif command == "hits":
         print(json.dumps(hits()))
     elif command == "egress":
         print(json.dumps(egress()))
+    elif command == "screenshot":
+        print(json.dumps(screenshot(json.load(sys.stdin))))
     else:
-        sys.stderr.write("usage: confirm_runner.py serve|request|hits|egress\n")
+        sys.stderr.write("usage: confirm_runner.py serve|request|hits|egress|relay|screenshot\n")
         return 2
     return 0
 

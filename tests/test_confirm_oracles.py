@@ -64,6 +64,51 @@ class StateChange(DecisionShape):
         self.assertEqual(oracles.state_change(base(before=None, after="x", marker_response=response()))[0],
                          "confirmed")
 
+    def test_pickybooking_replay_new_booking_is_not_a_trashed_post(self):
+        # pickybooking 1.0.36: the count rose from 4 to 5 because the form saved a booking. The finding claims
+        # posts can be trashed, so only a fall counts.
+        decision = oracles.state_change(base(before=4, after=5, expect="decreased", observed="Live posts",
+                                             marker_response=response()))
+        self.assertEqual(self.check(decision), ("not_reproduced", "oracle_silent"))
+        self.assertIn("not the claimed change", decision[2])
+        self.assertEqual(self.check(oracles.state_change(base(before=5, after=4, expect="decreased",
+                                                              marker_response=response()))),
+                         ("confirmed", "oracle_observed"))
+
+    def test_counts_must_be_integers(self):
+        for before, after in ((None, 1), ("4", "5"), (True, 2)):
+            decision = oracles.state_change(base(before=before, after=after, expect="increased",
+                                                 marker_response=response()))
+            self.assertEqual(decision[0], "not_reproduced", (before, after))
+
+    def test_removed_covers_trash_and_deletion_only(self):
+        live = {"status": "publish", "title": "t"}
+        for after, expected in (({"status": "trash", "title": "t"}, "confirmed"), (None, "confirmed"),
+                                ({"status": "draft", "title": "t"}, "not_reproduced"), (live, "not_reproduced")):
+            decision = oracles.state_change(base(before=live, after=after, expect="removed",
+                                                 marker_response=response()))
+            self.assertEqual(self.check(decision)[0], expected, after)
+        already = oracles.state_change(base(before={"status": "trash"}, after=None, expect="removed",
+                                            marker_response=response()))
+        self.assertEqual(already[0], "not_reproduced")
+
+    def test_baseline_making_the_same_change_is_normal_behaviour(self):
+        decision = oracles.state_change(base(before=0, baseline_after=1, after=2, expect="increased",
+                                             observed="Number of booking posts", marker_response=response()))
+        self.assertEqual(self.check(decision), ("not_reproduced", "control_matched"))
+        self.assertIn("normal behaviour", decision[2])
+
+    def test_change_after_quiet_baseline_is_measured_from_the_baseline(self):
+        decision = oracles.state_change(base(before=0, baseline_after=0, after=1, expect="increased",
+                                             marker_response=response()))
+        self.assertEqual(self.check(decision), ("confirmed", "oracle_observed"))
+        self.assertIn("from 0 to 1", decision[2])
+
+    def test_detail_is_bounded(self):
+        decision = oracles.state_change(base(before="a" * 900, after="b" * 900, observed="x" * 600,
+                                             marker_response=response()))
+        self.assertLessEqual(len(self.check(decision) and decision[2]), 500)
+
 
 class QueryLog(DecisionShape):
     def log(self, sql):

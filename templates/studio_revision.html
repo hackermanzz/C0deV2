@@ -41,17 +41,11 @@
     </nav>
 </section>
 {% endmacro %}
-<main class="work" data-mode="{{ mode }}">
-    <header class="revision">
-        <div><p class="kicker">Revision · {{ counts.files }} file{{ 's' if counts.files != 1 }} · {{ counts.scopes }} scopes</p>
-        <h1 title="{{ filename }}">{{ filename|studio_name }}</h1></div>
-        <nav><a href="{{ map_url }}">{{ 'Back to input map' if navigation.category or navigation.focus or navigation.markers else 'Input map' }}</a>
-            <a href="{{ url_for('explore_revision', filename=filename, scope=scope.id if scope else none) }}">Explore</a>
-            <a class="primary" href="{{ url_for('studio_home') }}">New review {{ icon('upload') }}</a></nav>
-    </header>
+<main class="work{% if mode=='findings' %} tree-collapsed{% endif %}" data-mode="{{ mode }}">
+    {% include 'studio_bar.html' %}
     {% if request.args.get('legacy') %}<p class="notice">This revision uses Studio only. For legacy diagrams, upload again with “Also build classic diagrams” enabled.</p>{% endif %}
     <div class="desk">
-        <aside class="tree">
+        <aside class="tree" id="studio-tree" aria-label="Inputs and scopes">
             <details class="locations" open><summary>Inputs <span class="count">{{ filtered_count if navigation.focus or navigation.category else inputs.total }}</span></summary>
             {% if navigation.focus or navigation.category %}
             <div class="filter-status">{{ 'AI flagged' if navigation.focus }} {{ categories[navigation.category] if navigation.category }}
@@ -86,11 +80,6 @@
             </nav></details>
         </aside>
         <section class="main-view">
-            <nav class="tabs" aria-label="Rendering">
-                {% for id, label in [('source','Source'),('blocks','Blocks'),('calls','Calls'),('flow','Flow'),('matrix','Matrix'),('security','Security'),('findings','Findings')] %}
-                <a href="{{ url_for(link,view=id,**context) }}"{% if mode==id %} aria-current="page"{% endif %}>{{ icon(id) }}{{ label }}{% if id=='findings' and finding_total is not none %} <span class="count">{{ finding_total }}</span>{% endif %}</a>
-                {% endfor %}
-            </nav>
             {% if mode=='trace' %}
             {% include 'studio_trace.html' %}
             {% elif mode=='security' %}
@@ -158,13 +147,10 @@
             {% else %}<p class="empty">{{ 'Block data is unavailable for this scope or index. Upload again to build a new index.' if mode=='blocks' else 'No source span is available for this scope.' }}</p>{% endif %}
             {% else %}<p class="empty">Select a scope to begin.</p>{% endif %}
         </section>
-        <aside class="inspector">
+        {% if mode=='findings' and finding %}<dialog class="detail-sheet" aria-label="Finding details">{% endif %}
+        <aside class="inspector"{% if mode=='findings' and not finding %} hidden{% endif %}>
             {% if mode=='findings' and finding %}
             {% include 'studio_finding_detail.html' %}
-            {% elif mode=='findings' %}
-            <p class="kicker">Selection</p>
-            <p>Select a finding to see its path here. The list keeps its place while you move between findings.</p>
-            <p><small class="shortcut-hint">Keys: <kbd>j</kbd>/<kbd>k</kbd> move through the list · <kbd>Enter</kbd> on a row opens it</small></p>
             {% else %}
             <p class="kicker">Selection</p>
             {% endif %}
@@ -217,6 +203,7 @@
             </section>
             {% endif %}
         </aside>
+        {% if mode=='findings' and finding %}</dialog>{% endif %}
     </div>
 </main>
 {% endblock %}

@@ -13,6 +13,244 @@ docker run --rm --network none -e PYTHONPATH=/app codevisor:local python tests/b
 
 The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The pipeline tests use unittest skips when PHP/VLD is unavailable. Check the skip count before reporting a pass. Archive and VLD wrapper tests use only Python's standard library and can run individually on the host.
 
+## Studio workspace and notebook
+
+2026-12-19. Acceptance required a closed list on new review, a temporary detail panel, a single project bar, a working upload dialog, return to a saved view and owner-only notes kept separately per revision. The baseline image passed the existing saved input note test. The prior reader opened Source after upload and reserved space for an empty inspector.
+
+Docker 29.10.1, Python 3.11.18 and PHP 8.2.36 ran the image checks. The full suite used the existing read-only fixture mount. Chrome 159.0.8154.59 ran on Windows against a disposable web and worker container with separate browser contexts. The browser tests used generated samples and the built-in Greeting example.
+
+```powershell
+docker build -q -t codevisor:studio-ui .
+docker run --rm --network none --mount "type=bind,source=$PWD\docker\confirm\mu-plugins,target=/app/docker/confirm/mu-plugins,readonly" codevisor:studio-ui python -B -W error::ResourceWarning -m unittest discover -s tests
+docker run --rm --network none -e PYTHONPATH=/app codevisor:studio-ui python -B tests/smoke_queue.py
+docker run -d --rm --name studio-ui-verify -p 127.0.0.1:16969:5000 codevisor:studio-ui
+python tests/browser_studio.py http://127.0.0.1:16969
+python tests/browser_reader.py http://127.0.0.1:16969
+python tests/browser_variable.py http://127.0.0.1:16969
+node tests/browser_evidence.cjs http://127.0.0.1:16969/
+docker stop studio-ui-verify
+docker build -q -f Dockerfile.prod --target web -t codevisor:studio-ui-web .
+```
+
+- The suite passed 717 tests in 132.840 seconds with zero skips. Two assertions originally expected the count in the tab and the map link in a second header. The updated checks verify the actual count in the page heading and the filtered destination under More.
+- `test_workspace_navigation_and_project_notebook` passed for two revisions, repeated saves, stale writes, literal markup, length limits, request tokens, private paths and a second owner. `test_home_and_saved_input_notes` verified the notebook link to the same code anchor.
+- `browser_studio.py` passed for the new list, slide-over, Escape, both themes, upload and settings dialogs, project switcher, saved notebook, fresh-tab resume, 320 and 390 pixel layouts, note links and classic resubmission. The first reader run lost wrap on return from the input map. Preserving reader preferences separately from exact source positions fixed it. `browser_reader.py`, `browser_variable.py` and `browser_evidence.cjs` passed for history, drafts, keyboard navigation, source selection, manual review records and owner isolation.
+- The queue smoke passed for pending and completed jobs, outage, rejected upload, resubmission, ownership and simulated provider runs. Live sign-in, paid model calls, optional local inference and dynamic sandbox runs were outside this UI check. The notebook is limited to 4,000 characters per revision. The UI retains existing owner decisions and AI labels instead of assigning a new reviewed state when a row opens.
+- The production image returned the Studio home with its dialog markup. The workstation used the existing private environment file and AI override. The web configuration hash matched the running service before `docker compose --env-file "$env:LOCALAPPDATA/CodeVisualizer/compose.env" -f compose.yaml -f compose.ai.yaml -p code-visualizer up -d --no-deps --build --wait web`. The previous web image is tagged `codevisor:before-studio-ui-4b43691f`. The new service was healthy. Home, workspace CSS and workspace JavaScript all returned HTTP 200 on port 6969. The deployed Flask module, revision template and reader script matched the checkout by SHA-256.
+
+## Sandbox service in Docker
+
+2026-12-19. The dynamic confirmation helper moved from a Windows launcher into the Compose `sandbox` service.
+
+```sh
+docker build -t codevisor:sandbox-service .
+docker run --rm --network none --mount "type=bind,source=$PWD\docker\confirm\mu-plugins,target=/app/docker/confirm/mu-plugins,readonly" codevisor:sandbox-service python -B -W error::ResourceWarning -m unittest discover -s tests
+docker compose build sandbox review-broker
+```
+
+- **Full suite.** 719 tests passed in 145.679 s with zero skips. Removing `test_connector_host.py` and `test_connector_link.py` lowered the count from 744.
+- **Focused tests.** `test_confirm_link`, `test_connect_confirm`, `test_confirm_keep`, `test_confirm_studio`, `test_connect_panel`, `test_account_service`, `test_review_broker`, `test_confirm_environment`, `test_confirm_sandbox` and `test_host_imports` passed 88 tests. They cover socket validation, busy handling and close, reading uploads from the volume, a real socket round trip through `Helper`, the relay check running inside the relay container, the disabled button and its 409 message with no `.cmd`, and the accounts-only Connect panel.
+- **Docker socket access.** Docker Engine 29.10 (Docker Desktop) mounts the socket as `root:root 0660`. Uid 10001 was refused without `--group-add 0` and reached `/_ping` with it, with all capabilities dropped and a read-only root.
+- **Live run.** The built `sandbox` image ran as Compose configures it: uid 10001, root group, read-only, no network, the Docker socket, the uploads folder read-only, a socket volume and an evidence bind. A second container acted as the broker, with the socket volume read-only. `status` answered. A kept `cvm-sqli` run returned **Confirmed** (`oracle_observed`) in about 22 s with cached images. Evidence, including `summary.json` and `transcript.json`, appeared in the host folder. `http://cvm-cdcdcdcd.localhost:22061/` answered HTTP 200 from Windows. `close` removed 5 resources and left none labelled with the run.
+
+Not covered:
+
+- The running stack, which still has the old code. It needs the owner's `CODEVISOR_SECRET_KEY` to rebuild.
+- A Studio click through a rebuilt stack.
+- First-time WordPress image builds from inside the service. Cached images were reused, but `build_runner_image` now sends only `confirm_runner.py` as its context.
+
+## Standalone site removal
+
+2026-12-19. Verified the site was stopped before removing the preview and its relay. Rebuilt only web in the running deployment. Chrome found both account controls and no standalone panel. The former start, stop, status and script URLs returned 404. Compose listed no preview services or port 6970. The original test workflow was unchanged.
+
+```powershell
+docker build -t codevisor:web-accounts .
+docker run --rm --network none -e PYTHONPATH=/app/tests codevisor:web-accounts python -m unittest test_connect_panel test_account_service
+docker run --rm --network none --mount "type=bind,source=$PWD\docker\confirm\mu-plugins,target=/app/docker/confirm/mu-plugins,readonly" codevisor:web-accounts python -m unittest discover -s tests
+```
+
+All 14 focused tests passed. The full suite passed 744 tests in 162.138 seconds with zero skips and the existing fixture mounted read-only. No live provider sign-in or confirmation job was performed.
+
+## Independent WordPress sandbox (retired)
+
+The following records the former preview before removal. Its services and dedicated tests are no longer part of this checkout.
+
+2026-12-19, Windows Docker Desktop, Engine 29.10.1, Python 3.11.18 in the image, PHP 8.2.37, WordPress 7.2 with SQLite Database Integration 3.2.1, Chrome 159. Before the change Studio had no independent site controls. The isolated project used a throwaway Compose secret and Playwright on the host.
+
+```powershell
+$env:COMPOSE_PROJECT_NAME = 'cv-site-check'
+$env:CODEVISOR_PORT = '16983'
+$env:CODEVISOR_SITE_PORT = '16984'
+docker compose up -d --build --wait web
+python tests/browser_site_sandbox.py http://127.0.0.1:16983
+docker compose down --volumes
+node --check static/site_panel.js
+docker build -t codevisor:studio-sandbox .
+docker run --rm --network none -e PYTHONPATH=/app/tests codevisor:studio-sandbox python -m unittest -v test_site_sandbox
+docker run --rm --network none --mount "type=bind,source=$PWD\docker\confirm\mu-plugins,target=/app/docker/confirm/mu-plugins,readonly" codevisor:studio-sandbox python -m unittest discover -s tests
+```
+
+- Chrome passed against the isolated project and the local deployment on port 6969. The site opened, admin login worked, a reload preserved the address, a second browser saw only a busy state, and Stop closed the site. The next start used a different address and returned 404 for the old hostname. The panel fit at 1366 and 390 pixels.
+- Docker inspection showed only loopback inside WordPress, a read-only filesystem and two socket mounts. Stop left no temporary database or HTTP socket. A separate run with the lifetime shortened to one second verified the expiry cleanup path. The full hour was not timed.
+- All four new image tests passed. They exercise duplicate requests, ownership, cancellation during startup, token and input rejection, a failed start and a missing controller. The original test files were unchanged. All 748 tests passed in 164.765 s with zero skips using the read-only fixture mount described below.
+
+## Browser sign-in in Docker
+
+**Launcher cleanup, 2026-12-18.** Before removal, `docker compose -f compose.yaml config --hash '*'` matched the same command with `-f compose.providers.yaml` added for all five services. After removing the empty overlay, three provider launchers and the Codex setup forwarder, the fresh project and Chrome checks below passed again with the Windows connector absent. Both the local model overlay and the optional Claude API overlay passed `docker compose config --quiet`. The full suite below with the fixture mounted passed 744 tests in 163.930 s with zero skips. The rebuilt image also passed all 31 tests in `docker run --rm --network none -e PYTHONPATH=/app/tests codevisor:web-accounts python -m unittest test_connector_host test_connect_panel test_account_service`. Older commands mentioning retired files are historical records.
+
+2026-12-18 on Windows with Docker Engine 29.10.1, Compose 5.8.1, Python 3.11.18 in the image, Chrome 159.0.8154.59, Codex CLI 0.179.0 and Claude Code 2.1.352.
+
+The previous web page failed the updated missing-service regression in `test_connect_panel.py` because it told users to open a batch file. Commands run from the checkout with a throwaway Compose secret for the isolated project and Playwright on the host:
+
+```powershell
+$env:COMPOSE_PROJECT_NAME = 'cv-web-login'
+$env:CODEVISOR_PORT = '16983'
+docker compose up -d --build --wait
+python tests/browser_accounts.py http://127.0.0.1:16983
+docker compose down --volumes
+node --check static/connect_panel.js
+docker build -t codevisor:web-accounts .
+docker run --rm --network none codevisor:web-accounts python -m unittest discover -s tests -v
+docker run --rm --network none --mount "type=bind,source=$PWD\docker\confirm\mu-plugins,target=/app/docker/confirm/mu-plugins,readonly" codevisor:web-accounts python -m unittest discover -s tests
+docker run --rm --network none -e PYTHONPATH=/app/tests codevisor:web-accounts python -m unittest test_account_service test_connect_panel test_connector_host test_connector_link test_codex_login test_connect_claude test_review_broker test_claude_link
+```
+
+- **Fresh Compose passed.** Repeated from empty volumes. The isolated broker reported no Windows connector. Chrome reached both real provider prompts, verified the other browser received only a busy state, reloaded the initiating browser, canceled and verified removal of both links. No login code was printed. The Codex CLI emitted a four plus five character code, covered by the parser test.
+- **Simulated sign-in and review passed.** `test_account_service.py` drives Flask, the control socket, private model sockets and broker with simulated CLIs. It checks both Claude models, Codex, cancellation, restart from saved state, disconnect, rejected code replay, a second browser, invalid codes, timeout, unavailable service and failed verification. `test_connect_panel.py` covers the page, request tokens and legacy actions. The targeted run passed 86 tests in 32.209 s after the last change to suppress broken-pipe errors on rejected requests.
+- **Image suite.** The standard image ran 744 tests in 169.141 s with one existing failure in `test_mu_plugin_dir`, which looks for a file omitted from that image. With only the missing fixture directory mounted read-only, all 744 passed in 163.929 s. Zero skips in both runs. JavaScript syntax and diff whitespace checks passed.
+- **Running workstation passed.** Updated only `accounts`, `review-broker` and `web` in the existing Compose project with its local-model overlay. Inspected mounts and network modes. Only accounts had the CLI home. Worker and review broker retained network mode none. Both buttons were enabled, local remained selected and the page fit 1366 and 390 pixel viewports.
+- **Unverified.** No personal sign-in, provider usage or live signed-in restart. Login prompts depend on the pinned CLI output formats. The Docker account service has no role in starting the separate host sandbox.
+
+## Kept sandboxes and transcripts
+
+On 2026-12-17, on Windows 11 with Docker Desktop. Acceptance criteria:
+- A single-finding manual test leaves a sandbox that the owner can open only on 127.0.0.1.
+- WordPress in that sandbox still has no route out.
+- End removes every resource of the run.
+- The panel shows what the test ran, with no session cookies.
+
+| Check | Command or test | Observed |
+|---|---|---|
+| Image suite | `docker run --rm --network none codevisor:local python -B -W error::ResourceWarning -m unittest discover -s tests` | 752 tests, 0 skipped, 1 failure: pre-existing `test_mu_plugin_dir` (`.dockerignore` leaves out `docker/confirm/`) |
+| Host suites | `py -3 -B -m unittest tests.test_confirm_keep tests.test_confirm_harness tests.test_confirm_sandbox tests.test_connect_confirm tests.test_confirm_environment tests.test_confirm_runner tests.test_confirm_state_change tests.test_confirm_oracles tests.test_host_imports` | 134 OK |
+| Live keep | `py -3 -B connect_confirm.py --run-file <cvm-public-form vulnerable, post removed> --archive <zip> --keep` | Confirmed. The result carried `sandbox.state=open`, 5 role logins and a 13 KB transcript (4 harness steps, 1 request). `docker ps` showed only the relay publishing a port, `127.0.0.1:55066->8081/tcp`. |
+| Browser | `http://cvm-95c1533c.localhost:55066/wp-login.php` in the app's browser | Login page loaded. Its links use `cvm-95c1533c.localhost:55066` |
+| Isolation | PHP `fsockopen("1.1.1.1", 443)` and `gethostbyname("example.com")` inside the kept `wp` container | Both blocked |
+| End | `py -3 -B connect_confirm.py --close <run id>` | Removed 5 resources (4 containers, 1 network). `docker ps -a` and `docker network ls` filtered on `codevisor.confirm` were empty afterwards |
+
+`tests/test_confirm_keep.py` covers these cases:
+- Sweep skips kept runs, and close removes one run only.
+- Only the relay publishes a port, and only on loopback. A sandbox whose relay is not on loopback is torn down.
+- The relay forwards traffic both ways.
+- Protocol shapes are validated.
+- Transcripts contain no cookie values, and large bodies are cut.
+- The helper's limit of 3 open sandboxes.
+- The Studio views.
+
+`tests/test_confirm_keep_app.py` covers these cases:
+- The worker keeps the sandbox only for single-finding manual runs.
+- A retried attempt's sandbox is ended.
+- Running a finding again ends its earlier sandbox.
+- A refused plan is kept in the transcript.
+- End needs the owner and the request token.
+- End answers 409 while the helper is busy.
+- Response bodies are escaped on the page.
+
+Not exercised:
+- End through Studio, broker and link with the rebuilt stack and reinstalled connector.
+- A Claude-written plan under this change.
+
+Limitations:
+- The relay container sits on Docker's default bridge, because Docker cannot publish a port from an `--internal` network. The relay runs only the forwarder in `confirm_runner.py`, and it forwards only to the WordPress address.
+- If Docker Desktop restarts, a kept sandbox's containers stop. Studio still lists the sandbox as open until End removes it.
+- The test-account passwords are stored in the revision's private confirmation record until the record is replaced.
+- `connect_confirm.py --list-open` and `--close-all` find sandboxes whose record was lost.
+
+## State-change checks
+
+On 2026-12-17, on Windows 11 with Docker Desktop. Acceptance: a booking that an anonymous form creates for itself no longer confirms a `wp_trash_post` finding. A visitor who can trash someone else's post is still confirmed. A rising count is not confirmed when the plugin's ordinary use makes the same change.
+
+```powershell
+py -3 -B -m unittest tests.test_confirm_oracles tests.test_confirm_state_change tests.test_confirm_harness tests.test_confirm_runner tests.test_host_imports
+docker build -q -t codevisor:local .
+docker run --rm --network none codevisor:local python -B -W error::ResourceWarning -m unittest discover -s tests
+py -3 -B connect_confirm.py --run-file <request.json> --archive <fixture.zip>
+```
+
+Results:
+- On the host, 91 tests passed.
+- In the image, 679 tests ran with 1 failure and zero skips. The failure is the existing `test_mu_plugin_dir`: `.dockerignore` keeps `docker/confirm/` out of the image, and that test fails without this change too. It passes on the host.
+- Corpus recall and precision stayed at 1.00 for all 11 classes.
+
+Supporting tests:
+- `test_confirm_state_change.py` (15). Covers:
+  - The pickybooking spec (`post_count picky_booking`) is rejected for a `wp_trash_post` sink.
+  - A rising count needs a baseline.
+  - Baseline, observe, `{{POST_ID}}` and fixture rules.
+  - The schema and prompt carry the sink.
+  - A stateful fake booking plugin gives `oracle_silent` when only its own booking appears, and `confirmed` when the fixture post is trashed.
+  - Baseline overrides and omissions, and `control_matched` when ordinary use makes the change.
+  - The `cvm-public-form` fixture replay.
+- `test_confirm_oracles.py`. Covers:
+  - Direction checks.
+  - The pickybooking 4 → 5 replay with `expect decreased` gives `oracle_silent`.
+  - Trash and deletion count as removed.
+  - Non-integer counts never confirm.
+  - Bounded details.
+- The three existing state-change fixtures now state `expect: changed`.
+
+Live sandbox replays with `connect_confirm.py --run-file`, on WordPress 7.1 with PHP 8.3, took 23–43 s each:
+
+| Fixture and spec | Result |
+|---|---|
+| `cvm-public-form` vulnerable, `post` removed | **Confirmed**: fixture post went from publish to trash |
+| `cvm-public-form` sanitized, `post` removed | Not reproduced (`oracle_silent`), although the form saved a booking |
+| `cvm-public-form` vulnerable and sanitized, `post_count cvm_booking increased` with an empty baseline | Not reproduced (`control_matched`): the ordinary request already added a booking (0 → 1) |
+| `cvm-authz` vulnerable / sanitized | Confirmed (`"initial"` → marker) / not reproduced (HTTP 403) |
+
+Afterwards, `docker ps -a`, `docker network ls` and `docker volume ls` filtered on `label=codevisor.confirm` printed nothing.
+
+Not exercised:
+- A real Claude spec under the new schema.
+- The running Compose stack and the installed connector. Both still carry the old code until the owner rebuilds the stack and reruns `Install-Connector.cmd`.
+- A fresh run of the pickybooking finding. Its saved **Confirmed** record stays until the test is run again.
+
+## Findings sidebar and test button
+
+On 2026-12-17, on Windows 11 with Docker Desktop. Bind-mounting `D:\` failed in this cycle with `mkdir /run/desktop/mnt/host/d: file exists`, so the suite ran in a freshly built image:
+
+```sh
+docker build -q -t codevisor:local .
+docker run --rm --network none codevisor:local python -B -W error::ResourceWarning -m unittest discover -s tests
+```
+
+Result: 658 tests, 1 failure, zero skips. Recall and precision on the corpus are 1.00 for all 11 classes (74 TP, 0 FP, 0 FN). The failure is `test_confirm_harness.Markers.test_mu_plugin_dir`. It expects `docker/confirm/mu-plugins/codevisor-probe.php`, which `.dockerignore` keeps out of the app image. That test failed before this change, and this change does not touch the harness.
+
+Supporting tests:
+- `test_confirm_studio.py`. Covers:
+  - **Run dynamic test** for testable findings; an untestable finding shows no button and its POST returns 409.
+  - A POST asks the connector to start the `sandbox` service when no helper is linked.
+  - **Test likely-real** uses the automatic selection and returns 409 when nothing qualifies.
+- `test_finding_confirm.py`. Covers:
+  - The job waits once for a helper that links late.
+  - A missing helper becomes `helper_unavailable`.
+- `test_connector_host.py` and `test_connector_link.py`. Cover:
+  - The optional `sandbox` service in reports and commands.
+  - `find_sandbox` returns nothing without the script or Docker.
+  - A helper that exits within 10 s reports an error.
+  - The first run never adopts the sandbox.
+- `test_finding_evidence.py` and `test_findings_integration.py`. Cover the compact rows and source links. The integration test now compares the set of `at=` targets, because the toolbar and the scanner steps can link the same span.
+
+Browser check against an owned demo plugin, seeded in a throwaway `codevisor:local` container on `localhost:6970` with Claude patched as connected and the connector off:
+- At 1440×900 and 1024×800 the tree starts collapsed and the toggle opens and closes it, with `aria-expanded` following.
+- The toolbar and compact rows render correctly.
+- The container was removed afterwards.
+
+Not exercised live:
+- A real Claude spec or steps request.
+- The installed connector starting `Connect-Confirm.cmd`. The running Compose stack was not rebuilt, because that needs the owner's `CODEVISOR_SECRET_KEY`.
+- Re-running `Install-Connector.cmd`.
+
 ## One-click account connection
 
 On 2026-12-17, on Windows 11 with Docker Desktop 29.10.1 (Linux containers) and host Python 3.15. Acceptance: Studio connects and disconnects ChatGPT (Codex) and Claude (Claude Code, Sonnet and Opus) from a button. The browser exchanges only an account name and an operation. A sign-in window opens only after a click. A restart restores earlier choices without opening a sign-in. The panel and the upload form's model choices follow the connection without a reload.
@@ -988,3 +1226,20 @@ Set `CODEVISOR_REVIEW_MODEL_FILE` as in the [local model setup](../README.md#aut
 The supplied WordPress archive was outside this cycle's fixtures. Live OpenAI and Claude inference was skipped because the local Compose environment lacks both credential and model ID pairs. The active picker returned Local model and Static analysis only as available and showed both API options as setup required.
 
 An additional queue run used `docker build -f Dockerfile.prod --target standalone -t codevisor:provider-queue .` and `docker run --rm --network none -e PYTHONPATH=/app codevisor:provider-queue python tests/smoke_queue.py`. The Flask upload selected Codex and a resubmission selected Claude. Both used real Redis and RQ, the Unix-socket broker, and a compile-only PHP fixture with one header marker and zero flow leads. HTTPS transport was simulated. The saved reports showed the selected provider and a verified anchor check for Codex or a verified syntax check for Claude. Each report linked to line 2, and a separate session received HTTP 403 for the source. The simulated Claude outage preserved the marker and showed the provider as unavailable. The broker observed exactly the selected endpoints in sequence, with no fallback request.
+
+## Manual verification steps and screenshots
+
+2026-12-19. The spec now carries `manual` (setup, steps, vulnerable_if, safe_if) for the human operator and up to four `screenshots` pages. The runner image renders pages in headless Chromium.
+
+```powershell
+docker build -q -t codevisor:manual-steps .
+docker run --rm --network none --mount "type=bind,source=$PWD\docker\confirm\mu-plugins,target=/app/docker/confirm/mu-plugins,readonly" codevisor:manual-steps python -B -W error::ResourceWarning -m unittest discover -s tests
+docker build -q -f Dockerfile.prod --target sandbox -t codevisor:sandbox-manual .
+```
+
+- **Full suite.** 731 tests passed with zero skips. One earlier run had a single error in `test_claude_link.BrokerRouteTests.test_never_falls_back_to_an_api_key`. That test passed when run alone, and the full suite then passed.
+- **Chromium under the runner's limits.** The rebuilt runner image is 1.18 GB, up from 195 MB. It rendered a page as uid 10001 with a read-only root, `--cap-drop ALL`, no network and a 768 MB memory limit. The marker text and the inert marker element were highlighted.
+- **Live run.** The `sandbox` image ran `--run-file` for `cvm-xss` (vulnerable) with two administrator pages, `/wp-admin/` before and `/wp-admin/plugins.php` after. The result was **Confirmed**. Three PNGs were saved under `screenshots/`: the logged-in Dashboard, the marker response with the marker highlighted, and the Plugins screen, all with WordPress styles.
+
+Not covered: a real Claude-written `manual` and screenshot list (the live run used a hand-written spec), and a Studio click through a rebuilt stack.
+

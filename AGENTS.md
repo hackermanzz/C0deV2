@@ -12,7 +12,7 @@ Start with [current status](docs/STATUS.md), then open the relevant row of the [
 | `docs/` | Current architecture, evidence, limitations and project decisions |
 | `prompts/` | Reusable implementation and independent verification tasks |
 | `uploads/user_upload/` | Private runtime data. Keep generated artifacts out of Git |
-| `confirmations/` | Local dynamic confirmation evidence written by the host helper. Keep it out of Git |
+| `confirmations/` | Local dynamic confirmation evidence written by the Compose `sandbox` service. Keep it out of Git |
 | `inputs/dependencies/` | Owner-supplied dependency plugin ZIPs for confirmation runs |
 | `uploads/examples/` and `uploads/test_files/` | Historical samples. Record fixture provenance before using a sample as evidence |
 

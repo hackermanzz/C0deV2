@@ -1,7 +1,6 @@
 "use strict";
 
-const uploadForm = document.querySelector("#submit-project");
-if (uploadForm) {
+function initUpload(uploadForm) {
     const file = document.querySelector("#project-file");
     const sample = document.querySelector("#open-sample");
     const progress = document.querySelector("#progress");
@@ -27,7 +26,7 @@ if (uploadForm) {
             const result = response.headers.get("content-type")?.includes("application/json")
                 ? await response.json() : {};
             if (response.status === 201 && result.new) {
-                location.replace("/studio/" + encodeURIComponent(result.new));
+                location.replace("/studio/" + encodeURIComponent(result.new) + "?view=findings");
                 return;
             }
             if (response.status >= 500) throw new Error();
@@ -52,7 +51,12 @@ if (uploadForm) {
                 return;
             }
             const job = await response.text();
-            history.replaceState(null, "", "?job=" + encodeURIComponent(job));
+            const jobQuery = "?job=" + encodeURIComponent(job);
+            if (!document.querySelector(".home")) {
+                location.assign(document.querySelector(".studio-bar").dataset.home + jobQuery);
+                return;
+            }
+            history.replaceState(null, "", jobQuery);
             poll(job);
         } catch {
             indicate("Could not confirm the upload. Check saved revisions before trying again.", false);
@@ -85,6 +89,9 @@ if (uploadForm) {
     }
 }
 
+const uploadForm = document.querySelector("#submit-project");
+if (uploadForm) initUpload(uploadForm);
+
 for (const form of document.querySelectorAll("form.remove")) {
     form.addEventListener("submit", event => {
         const name = form.querySelector("button").dataset.name;
@@ -116,8 +123,31 @@ if (document.querySelector(".work")) {
         history.replaceState({...state, code: document.querySelector(".code")?.scrollTop,
             selection: document.querySelector("#trace-variable")?.dataset.selection,
             main: document.querySelector(".main-view").scrollTop, wide: !!hiddenPanels}, "");
-        try { sessionStorage.setItem(storageKey, JSON.stringify(state)); } catch { /* Storage disabled. */ }
+        try { sessionStorage.setItem(storageKey, JSON.stringify({...history.state, url: location.href})); } catch { /* Storage disabled. */ }
         return state;
+    }
+
+    // Inputs and scopes matter little while reading findings, so that view starts with them folded away.
+    function treeKey() {
+        return "studio-tree:" + (document.querySelector(".work")?.dataset.mode === "findings" ? "findings" : "other");
+    }
+
+    function treeOpen() {
+        let saved = null;
+        try { saved = localStorage.getItem(treeKey()); } catch { /* Storage disabled. */ }
+        return saved ? saved === "open" : document.querySelector(".work")?.dataset.mode !== "findings";
+    }
+
+    function setTree(open, save) {
+        const work = document.querySelector(".work");
+        const button = document.querySelector("#tree-toggle");
+        if (!work || !button) return;
+        work.classList.toggle("tree-collapsed", !open);
+        button.setAttribute("aria-expanded", String(open));
+        button.title = open ? "Hide inputs and scopes" : "Show inputs and scopes";
+        if (save) {
+            try { localStorage.setItem(treeKey(), open ? "open" : "closed"); } catch { /* Storage disabled. */ }
+        }
     }
 
     function setWrap(enabled) {
@@ -158,12 +188,22 @@ if (document.querySelector(".work")) {
 
     function restore(state, target) {
         hiddenPanels = null;
+        setTree(treeOpen(), false);
         const tree = document.querySelector(".tree");
         for (const [group, open] of [[".locations", state.inputs], [".scopes", state.scopes]]) {
             if (open !== undefined) tree.querySelector(group).open = open;
         }
         tree.scrollTop = state.tree || 0;
         const inspector = document.querySelector(".inspector");
+        const sheet = inspector.closest(".detail-sheet");
+        if (sheet) {
+            sheet.showModal();
+            const close = () => sheet.querySelector(".finding-x").click();
+            sheet.addEventListener("cancel", event => { event.preventDefault(); close(); });
+            sheet.addEventListener("click", event => {
+                if (event.target === sheet && event.clientX < sheet.getBoundingClientRect().left) close();
+            });
+        }
         const evidence = inspector.querySelector(".add-evidence form");
         if (evidence) {
             const draft = evidenceDrafts.get(evidence.elements.key.value);
@@ -204,6 +244,7 @@ if (document.querySelector(".work")) {
         } else if (state.selection === "") {
             selectVariable(null);
         }
+        rememberStudioView();
         watchReview();
         watchTriage();
         watchSummary();
@@ -271,12 +312,15 @@ if (document.querySelector(".work")) {
         const detail = document.querySelector("#finding-detail");
         const current = document.querySelector('#finding-list .finding-row[aria-current]') ||
             document.querySelector('.finding-row[aria-current]');
+        if (!detail && state.lastFinding) {
+            const prior = Array.from(document.querySelectorAll("#finding-list .finding-row"))
+                .find(row => row.dataset.finding === state.lastFinding);
+            prior?.querySelector(".finding-title")?.focus({preventScroll: true});
+        }
         if (state.toList) {
             document.querySelector("#finding-list")?.scrollIntoView({block: "start"});
         } else if (!desktop.matches) {
-            // Stacked layout: the detail sits below the list, so move to it and back again on close.
-            if (detail && state.follow && detail.dataset.finding !== state.lastFinding) detail.scrollIntoView({block: "start"});
-            else if (!detail && state.lastFinding) {
+            if (!detail && state.lastFinding) {
                 document.querySelector('#finding-list .finding-row[data-finding="' + state.lastFinding + '"]')?.scrollIntoView({block: "center"});
             }
         } else if (current && state.main === undefined) {
@@ -290,7 +334,8 @@ if (document.querySelector(".work")) {
         const main = document.querySelector(".main-view");
         const offset = main.scrollTop;
         // Background model jobs must not replace the owner's form while they type.
-        for (const selector of ["section.findings", "#finding-detail .ai-verdict", "#finding-detail .confirm-section"]) {
+        for (const selector of ["section.findings", "#finding-detail .finding-meta", "#finding-detail .finding-toolbar",
+                                "#finding-detail .ai-verdict", "#finding-detail .confirm-section"]) {
             const next = fresh.querySelector(selector);
             const current = document.querySelector(selector);
             if (next && current) current.replaceWith(next);
@@ -349,6 +394,10 @@ if (document.querySelector(".work")) {
             setWide(!hiddenPanels);
             return;
         }
+        if (event.target.closest("#tree-toggle")) {
+            setTree(document.querySelector(".work").classList.contains("tree-collapsed"), true);
+            return;
+        }
         if (event.target.closest("#wrap")) {
             setWrap(!wrap);
             return;
@@ -373,6 +422,7 @@ if (document.querySelector(".work")) {
 
     document.addEventListener("keydown", event => {
         if (document.querySelector(".work")?.dataset.mode !== "findings") return;
+        if (document.querySelector(".studio-dialog[open]")) return;
         if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.repeat) return;
         if (event.target.closest?.("input, textarea, select, button, [contenteditable]")) return;
         const detail = document.querySelector("#finding-detail");
@@ -547,6 +597,11 @@ if (document.querySelector(".work")) {
     let initial = history.state;
     if (!initial) {
         try { initial = JSON.parse(sessionStorage.getItem(storageKey)); } catch { /* Storage disabled. */ }
+    }
+    if (initial?.url && initial.url !== location.href) {
+        // A new source anchor needs its own line position but keeps the reader preferences.
+        const {tree, inputs, scopes, wrap} = initial;
+        initial = {tree, inputs, scopes, wrap};
     }
     restore(initial || {});
     remember();

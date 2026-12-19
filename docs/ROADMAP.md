@@ -17,7 +17,7 @@ Keep Flask/RQ, file-backed navigation and the compile-only VLD adapter. The mile
 | 11 | Optional Studio workspace and compact uploads | Compare three ways to read one revision. Check evidence parity and measure both upload paths. [Studio results](TESTING.md#studio-and-compact-rendering) |
 | 12 | Default Studio workspace, inline notes and background review | Verify source-linked Flow and Matrix views, both palettes, saved notes and model completion while the owner reads source. [Results](TESTING.md#default-workspace-and-background-review) |
 | 13 | Direct Codex connection with the workstation's ChatGPT sign-in | Verify live upload, resubmission, disconnection, local checks and rejection of key fallback. [Results](TESTING.md#codex-with-chatgpt-sign-in) |
-| 14 | Automatic Windows connection when this Docker project starts | Desktop broker restart, Compose replacement and file retention verified. [Checks](TESTING.md#automatic-codex-connection). A full Windows sign-out and sign-in remains untested. |
+| 14 | Browser sign-in in Compose | Fresh Docker project and both CLI prompts verified. Pending live completion with each provider and a signed-in restart. [Checks](TESTING.md#browser-sign-in-in-docker) |
 | 15 | Reader continuity, discovered security functions and preliminary model checks | [Reader verification](TESTING.md#reader-navigation-and-security-functions) covers 48 inputs, two filtered pages, a live local review and source-anchored calls. |
 | 16 | Selected-variable reference graph and revision control catalog | [Reader and model results](TESTING.md#variable-reference-graph-and-control-catalog) cover exact token selection, copy and call links, method returns and model uncertainty. |
 | 17 | Show the immediate use of a recorded call result | [Call result evidence](TESTING.md#call-result-evidence) covers discarded results, assignments, returns and exact argument links. |
@@ -45,6 +45,8 @@ Keep Flask/RQ, file-backed navigation and the compile-only VLD adapter. The mile
 
 ## UI and rendering choices
 
+The [Studio workspace](TESTING.md#studio-workspace-and-notebook) opens new reviews on the list and resumes a saved project when possible. Notebook sharing between revisions remains open. A new tab restores the view and supported numeric anchors. Exact search and scroll restoration is limited to the original tab.
+
 **Live input map acceptance.** Open a filtered, scrolled map during local review of a generated PHP fixture. Once the worker finishes, show both marker and function-pattern results in the same document. Keep the current query, page, focused link and the visible marker's screen position. Keep static links usable if polling fails and issue no new review. Verify the disabled-review path as well.
 
 **Pattern review acceptance.** An owned fixture with one model agreement and one abstention should show the saved result beside the corresponding call in Security, the input map, Source and the variable graph. Distinguish the pattern review from the marker review. Keep unreviewed calls and outages explicit. Refresh pending Studio labels without replacing the graph, source selection or note draft. Reuse the report without sending new source or making another model request.
@@ -59,7 +61,7 @@ Keep Flask/RQ, file-backed navigation and the compile-only VLD adapter. The mile
 
 **Reader acceptance, 2026-12-13.** On a generated long PHP listing, select a lower input and scope without a document reload or a jump in the navigator. Keep search, paging, folds and wrap through navigation. Return from a highlighted marker to the same filtered map position. On desktop the document stays fixed while code scrolls. Long lists and notes must remain reachable. A security functions tab should link supported calls to verified lines, distinguish default filters from explicit processing and explain uncertain cases. The selected model should use bounded handling evidence in its existing sample and suggest a check without receiving source or claiming runtime safety.
 
-Start in [Studio](http://127.0.0.1:6969/) and choose **Open sample**. Follow the header through Blocks and Calls. Select the query parameter to follow Flow to the output. Use Matrix to find both call sites in the project root.
+Start in [Studio](http://127.0.0.1:6969/) and choose **New review** then **Open sample**. Open **Source** and use **More** to visit Blocks and Calls. Select the query parameter to follow Flow to the output. Use Matrix to find both call sites in the project root.
 
 | Direction | Best question | Cost or limitation | Recommendation |
 |---|---|---|---|

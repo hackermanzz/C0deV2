@@ -1,5 +1,13 @@
 # Architecture and security model
 
+## Studio navigation and notebooks
+
+Studio uses one Jinja navigation bar across the reader, project list and notebook. New submissions and unsaved project links request the Findings list explicitly. Direct reader URLs retain their original Source default so existing source anchors keep working. The native detail dialog wraps the existing inspector. The reader still replaces the workspace in place, preserves form drafts and asks Flask to check ownership on each navigation. On revision pages the upload, settings and project dialogs load from the owner’s Studio home on first use. No provider request is needed just to render the bar.
+
+A tab remembers its full revision URL and panel position in session storage. The browser also keeps the last revision path, view and selected numeric navigation fields in local storage. Searches, fragments, full scroll state and notes are excluded from that persistent record. Automatic resume only follows same-origin reader or notebook paths present in the current session’s list of revisions. An explicit projects, settings, upload or job URL bypasses resume.
+
+The project notebook is a private UTF-8 file named `.studio-notebook.txt` in each published revision. The owner and request token checks, storage lock, quota and atomic replacement come from the existing revision store. A digest of the text prevents a stale tab from overwriting a later edit. An identical save is idempotent. Code notes remain separate, with links to their original verified source spans.
+
 ## Request and worker lifecycle
 
 1. The Flask handlers in `app.py` accept multipart uploads and reserve space through `revision_store.py`. The store assigns a revision ID before saving input. RQ uses the same ID for the job. The browser holds its owner token in a signed session. Three queues select work by input size. Each job has a 900-second execution budget and a 24-hour result lifetime.
@@ -40,6 +48,44 @@ The services run as UID 10001 with dropped capabilities, read-only root filesyst
 
 ## Decisions and references
 
+### Kept sandboxes and test transcripts
+
+The owner verifies a dynamic test by seeing what ran and by using the same site.
+- **Keep flag.** For a single-finding manual run, the worker adds `keep: true` to the run request, and the helper creates every resource with the extra label `codevisor.confirm.keep=1`.
+- **Relay.** After the test, the helper starts a relay container from the runner image (`confirm_runner.py relay <wp address>`). The relay starts on the default bridge with `-p 127.0.0.1::8081`, then joins the run's `--internal` network.
+  - WordPress is never attached to a routable network.
+  - The sandbox's `wp-config` accepts the browser's `Host` header only when it matches `cvm-<run>.localhost:<port>`. The harness keeps `http://wp`.
+  - Each sandbox gets its own `*.localhost` name, so login cookies of different sandboxes and Studio stay apart.
+- **Lifetime.** Kept resources survive `sweep()`.
+  - **End** goes from Studio to `POST /confirm/close` on the broker, then to the link's `{"kind": "close", "run_id"}`, then to the helper's `close_kept`, which removes by run label. Removing by label lets End work after a helper restart.
+  - The link answers busy while a test holds the stream, so End never waits behind a run.
+  - Ended run ids go to `.findings-sandboxes.json` through `RevisionStore.update_private_artifact`. The web service never rewrites the worker's `.findings-confirm.json`.
+- **Transcript.** Every harness step records the fixed script's name, its JSON input and its output. Session cookies in that output are replaced by `<redacted>`.
+  - Every request records its redacted request and its response. The script sources are listed once each.
+  - The worker saves each attempt to `.findings-transcripts.json` (up to 4 MB, oldest findings dropped first). This includes plans the validator refused.
+  - Studio renders the transcript as escaped text inside `<pre>`.
+
+### State-change checks watch the sink's own effect
+
+On pickybooking 1.0.36, a `wp_trash_post` finding was reported **Confirmed** because an anonymous booking added a `picky_booking` post. Three parts of the check let that through. The post count ignored the requested post type and counted trashed posts, so trashing could not lower it. Any difference at all counted as confirmation. The control request ran after the second measurement and never fed into the decision.
+
+`observe` in a spec now has four fields: `type`, `name`, `key` and `expect`. `expect` is the claimed change: `changed`, `increased`, `decreased` or `removed`. The `state_change` oracle confirms only that change (`confirm_oracles.made_change`), and the detail names the watched state with its before and after values. The observation types are:
+- `post_count` counts one post type (`name`). `key` is either one status or null; null means every live status, which excludes trash, auto-draft and inherit.
+- `post` watches one post fixture: its status, type, author, title and content hash. `key` gives the fixture's 1-based position, or null for the first post fixture. Post fixtures are now owned by the administrator.
+- `option`, `option_key` and `file` are unchanged, except that a missing option now reads as null. A `file` observation can watch only the harness's marker paths.
+
+The new run-time placeholder `{{POST_ID}}` carries the watched post's ID into the request. It is not a marker, and fixture content cannot use it.
+
+`confirm_protocol.SINK_EFFECTS` limits the observation to what the finding's sink can do. For example, `wp_trash_post` and `wp_delete_post` accept only `post` or `post_count` with `removed` or `decreased`. `update_option` accepts only option observations with `changed`. Sinks missing from the table (meta, users, roles, raw `$wpdb`) accept any type and direction.
+
+For `missing_authorization`, `oracle.baseline` describes the plugin's ordinary use of the same request. It is a list of parameter overrides, where null omits a parameter and an empty list repeats the request with control values. The baseline is required when `expect` is `increased`, because a public form legitimately creates posts. The harness measures the state, sends the baseline, measures again, then sends the marker request. If the ordinary use already makes the claimed change, the result is `control_matched`. Otherwise the marker request is measured from the post-baseline state.
+
+The old after-the-fact control request is gone. A replay with different marker values makes the same change, so it could never tell the two apart. Claude's schema, system prompt and request now carry the sink and these rules. The worker and helper reject specs that break them, and the rejection is fed back as a correctable reason. Specs without `expect` are rejected.
+
+### Findings test button
+
+**Run dynamic test** posts to `/studio/<file>/confirm`. The button is usable while the Compose `sandbox` service answers on its socket; otherwise it is disabled with a hint to check that service. The browser sends only a finding id. The worker keeps no Docker access: it waits once, up to 90 s, for the service, then records `helper_unavailable`.
+
 ### Owner review evidence
 
 Studio reads the owner's decisions separately from the scanner report and AI assessment. A QA result describes a named check. Only a person chooses a review decision. Neither input changes scoring, ranking, model requests, JSON or SARIF. The form accepts text and fixed choices. It never opens references, installs software or executes submitted code.
@@ -48,23 +94,27 @@ Studio reads the owner's decisions separately from the scanner report and AI ass
 
 `POST /studio/<filename>/evidence` checks the request token, owner, form key and fields. Under the revision-store lock it rechecks publication and the report, then compares the previous entry ID for this finding. Exact retries are harmless. Conflicting submissions get HTTP 409. Quotas apply before atomic replacement. A revision holds at most 512 entries or 512 KiB. Invalid history prevents further writes. The history is local plaintext, so keep secrets out of the form.
 
-### One-click account connection
+### Standalone site removal
 
-Acceptance requires that an operator connects ChatGPT (Codex) or Claude (Claude Code) by pressing **Connect** in Studio, with no typed command. The only setup is double-clicking `Install-Connector.cmd` once per workstation. Containers cannot start host programs, and the worker never controls Docker, so a host component is unavoidable. The installer is the single bootstrap step.
+The standalone WordPress preview was separate from the existing confirmation workflow and has been retired. Studio should expose no standalone site controls or routes, Compose should publish no preview port, and the account service and existing workflow should remain unchanged.
 
-`Connector-Setup.ps1` registers one limited, interactive, current-user task, replacing the earlier Codex-only task. The task runs an installed copy of `connector_host.py`. That process waits for Docker Desktop's pipe and finds this checkout's review broker the same way the Codex watcher did. It then holds one `docker exec -i` stream to `connector_link.py` inside the broker. Studio calls `POST /connect/<account>/<op>`, which requires the page's request token. The web service forwards it to the broker's `/connector/<op>/<account>` route over the existing private socket. From there it reaches the link's abstract socket, and the link relays it to the host on the stream. Every message is validated against `connector_protocol.py` in both directions. The vocabulary is two accounts (`codex`, `claude`), two operations (`connect`, `disconnect`) and six states. No path, argument, URL or credential can cross. An invalid host report ends the link.
+### Browser sign-in in Docker
 
-On Connect the host locates the CLI and checks its sign-in. If needed, it starts that CLI's own sign-in (`codex login`, `claude auth login --claudeai`) in a new console window, using the helper's scrubbed environment. The window lets the operator paste a code if the CLI asks for one. After the sign-in succeeds, the host runs the existing `connect_codex.serve` or `connect_claude.serve` loops: Codex serves one model, Claude serves Sonnet and Opus. Disconnect ends those streams and any open sign-in window and leaves the CLI signed in. The chosen accounts are saved in `accounts.json` beside the installed copy. At sign-in they reconnect without opening any sign-in. On the very first run the connector adopts CLIs that are already signed in, which keeps the earlier automatic Codex behaviour. Studio reads `/connect/status`, which combines the connector's states with the models the broker advertises. The panel also enables or disables the upload form's model choices, except the one the user has selected, because the server already rejects an unavailable model.
+The account launchers and empty providers overlay have been retired. The default Compose configuration must resolve to the same services without the overlay, and both sign-in prompts must remain available on a clean project. The Python provider adapters still run inside Docker.
 
-The decision to accept: anyone who can open this loopback workbench can make a sign-in window appear on the operator's desktop and can connect an account that is already signed in. This is the same trust boundary as selecting a connected model. A sign-in still needs the operator to finish it in the provider's page. Installing a missing CLI stays manual. The panel links to the official installation guide and does not download or run installers. The manual `Connect-*.cmd` helpers keep working. A model they serve shows as connected even when the connector is absent.
+Acceptance requires a fresh Compose project with no workstation connector to show both Connect buttons. A click must start the selected provider's CLI, show its sign-in instructions only to that browser session and let the user cancel. Only a verified CLI login can enable a model. Restart must preserve successful connections and respect Disconnect. Web and worker must have no access to the CLI home or Docker engine. The worker and review broker stay offline.
+
+The default Compose stack runs the pinned Linux CLIs in a networked `accounts` container without published ports, project files, Docker access or host credentials. Only this service mounts `account-home`. Web uses a private control socket for login. The offline broker sees a separate directory of model sockets and reuses the existing Codex and Claude request validators. Worker receives neither mount. The optional host sandbox still uses the old control stream. A missing account service cannot switch requests to a Windows login.
+
+Studio's request token protects mutations. A hash of the browser's owner ID binds each pending prompt to its initiator. The service accepts a single Claude return code for that attempt over the CLI's stdin. Codex checks the device code through OpenAI. Only allowlisted login links and the Codex device code reach the page. The service discards CLI output, cancels unfinished attempts after ten minutes and checks the CLI's login type before advertising any model. Only CLI login state and per-provider enablement markers persist across restarts. Disconnect removes the marker and leaves the CLI signed in. This is a shared workstation connection. All users of the loopback app can use or reconnect saved plans.
 
 ### Automatic Codex connection on Windows
 
-Superseded by one-click account connection above. `Codex-Autoconnect.ps1` now forwards to `Connector-Setup.ps1`, and `watch_codex.py` was folded into `connector_host.py`. The behaviour below is kept for history.
+Historical design. The Codex-only task and its forwarding script have been retired.
 
 Acceptance requires a Docker Desktop or Compose start to expose Codex in Studio without the operator launching a command file. Test with the helper started before and after the broker. Restart the broker, keep a file selected during reconnect and verify a real review of a generated header. Only the configured local project may use the connector. It must never start Docker, open a login prompt, change the selected provider or send a review just because the app started. Keep a documented way to turn it off.
 
-The standard Compose file runs the network-disabled broker. Older commands may still include the empty providers overlay. The web service and worker share the broker's read-only socket mount. Docker receives no host credentials.
+The standard Compose file runs the network-disabled broker. The web service and worker share the broker's read-only socket mount. Docker receives no host credentials.
 
 `Codex-Autoconnect.ps1` registers one limited interactive task for the current Windows account and starts it immediately. The task runs an installed copy of `watch_codex.py` with the project directory and Docker executable paths. It waits for Docker Desktop's Linux named pipe, checks running review brokers for this project's Compose working-directory label and attaches by full container ID. If absent, it listens for starts since the snapshot began. A lost stream triggers fresh discovery. Signing out suspends attachment until the next successful ChatGPT login check. The task never initiates a login or a review.
 
@@ -233,7 +283,7 @@ Ranking. Check first lists up to five: likely real (AI confidence high to low, t
 
 ### Dynamic confirmation
 
-Boundary. Analysis of submitted files stays compile-only. The uploaded plugin runs only in a per-run sandbox that the host helper `connect_confirm.py` creates through the Docker CLI. The worker keeps `network_mode: none` and never receives Docker access. The broker has no network either. It relays fixed JSON messages to the helper through `confirm_link.py`, over a `docker exec -i` stream the host opens, in the same pattern as the Claude link. `confirm_protocol.py` is the shared contract: spec schema and validation, run request, result and reason codes, and limits. Every hop validates against it, and `test_host_imports.py` keeps the host-side modules free of Unix-only imports.
+Boundary. Analysis of submitted files stays compile-only. The uploaded plugin runs only in a per-run sandbox that the Compose `sandbox` service (`connect_confirm.py`) creates through the Docker CLI. It is the only service that mounts the Docker socket, which gives it control of Docker Desktop. It runs as uid 10001 with only the root group (the socket is `root:root 0660`), all capabilities dropped, a read-only root and `network_mode: none`. It reads uploads from the `revisions` volume read-only, writes evidence to `./confirmations` and takes requests only from the broker, over a Unix socket on the `confirm-socket` volume (`confirm_link.py`). The broker mounts that volume read-only and has no network. The worker keeps `network_mode: none` and never receives Docker access. `confirm_protocol.py` is the shared contract: spec schema and validation, run request, result and reason codes, and limits. The socket validates each run request before the helper sees it and each result before it is returned. No host program, launcher or scheduled task is involved.
 
 Data path. When triage finishes `done`, `finding_triage` queues `finding_confirm.confirm_findings` on `low`. The job picks findings triaged `likely_true_positive` or `needs_human` that pass `is_testable`, highest priority first, up to 5. For each finding it:
 1. Checks the retained upload against `.upload.json`, written at intake with the SHA-256.
@@ -268,7 +318,7 @@ Harness and oracles. Templates build the request:
 The harness also:
 - Computes cookies and nonces for the chosen role's session through `wp eval`, with data passed on stdin, never interpolated.
 - Applies fixtures from a fixed menu.
-- Sends a control request without the marker, the marker request and, for differential tests, the compare role's request.
+- Sends a control request without the marker, the marker request and, for differential tests, the compare role's request. State-change tests send no such control (see below).
 
 Oracles are pure functions in `confirm_oracles.py`:
 - `differential_content`

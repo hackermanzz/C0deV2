@@ -17,11 +17,6 @@ x-application-environment: &application-environment
   STORAGE_OWNER_LIMIT_BYTES: ${STORAGE_OWNER_LIMIT_BYTES:-1073741824}
   STORAGE_TOTAL_LIMIT_BYTES: ${STORAGE_TOTAL_LIMIT_BYTES:-8589934592}
 
-x-application-volumes: &application-volumes
-  - revisions:/app/uploads/user_upload
-  - broker-socket:/run/codevisor:ro
-  - cloud-review-socket:/run/codevisor-cloud:ro
-
 x-worker-build: &worker-build
   context: .
   dockerfile: Dockerfile.prod
@@ -39,8 +34,15 @@ services:
     environment:
       <<: *application-environment
       CODEVISOR_CLOUD_SOCKET: /run/codevisor-cloud/review.sock
+      CODEVISOR_ACCOUNT_SOCKET: /run/account-control/login.sock
       SECRET_KEY: ${CODEVISOR_SECRET_KEY:?Set a stable CODEVISOR_SECRET_KEY.}
-    volumes: *application-volumes
+    volumes:
+      - revisions:/app/uploads/user_upload
+      - broker-socket:/run/codevisor:ro
+      - cloud-review-socket:/run/codevisor-cloud:ro
+      - account-control:/run/account-control:ro
+      # Studio shows the screenshots the sandbox service saved with each test's evidence.
+      - ./confirmations:/app/confirmations:ro
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=256m
     mem_limit: 768m
@@ -64,7 +66,10 @@ services:
     environment:
       <<: *application-environment
       CODEVISOR_CLOUD_SOCKET: /run/codevisor-cloud/review.sock
-    volumes: *application-volumes
+    volumes:
+      - revisions:/app/uploads/user_upload
+      - broker-socket:/run/codevisor:ro
+      - cloud-review-socket:/run/codevisor-cloud:ro
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=128m
     mem_limit: 1024m
@@ -96,7 +101,58 @@ services:
       timeout: 2s
       retries: 15
 
+  accounts:
+    <<: *service
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+      target: accounts
+    platform: linux/amd64
+    volumes:
+      - account-home:/home/visor
+      - account-control:/run/account-control
+      - account-models:/run/account-models
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m
+    mem_limit: 2g
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect('/run/account-control/login.sock')"]
+      interval: 5s
+      timeout: 2s
+      retries: 10
+
+  # Dynamic confirmation. The only service with the Docker socket: it creates each disposable offline WordPress
+  # sandbox. It has no network and accepts only validated test plans from the broker over its private socket.
+  sandbox:
+    <<: *service
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+      target: sandbox
+    network_mode: none
+    # Docker Desktop's socket is root:root 0660; the service runs as uid 10001 with the root group only.
+    group_add: ["0"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - revisions:/app/uploads/user_upload:ro
+      - confirm-socket:/run/codevisor-confirm
+      - ./confirmations:/app/confirmations
+      - ./inputs/dependencies:/app/inputs/dependencies:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m
+    mem_limit: 512m
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect('/run/codevisor-confirm/confirm.sock')"]
+      interval: 5s
+      timeout: 2s
+      retries: 10
+
   review-broker:
+    depends_on:
+      accounts:
+        condition: service_started
     build:
       context: .
       dockerfile: Dockerfile.prod
@@ -109,8 +165,12 @@ services:
     pids_limit: 32
     mem_limit: 128m
     restart: unless-stopped
+    environment:
+      CODEVISOR_ACCOUNT_MODELS: /run/account-models
     volumes:
       - cloud-review-socket:/run/codevisor-cloud
+      - account-models:/run/account-models:ro
+      - confirm-socket:/run/codevisor-confirm:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect('/run/codevisor-cloud/review.sock'); s.sendall(b'GET /providers HTTP/1.0\\r\\n\\r\\n'); assert b' 200 ' in s.recv(64)"]
       interval: 5s
@@ -139,6 +199,10 @@ services:
         condition: service_healthy
 
 volumes:
+  account-home:
+  account-control:
+  account-models:
+  confirm-socket:
   cloud-review-socket:
   revisions:
   broker-state:

@@ -65,9 +65,13 @@ from rendering import GRAPH_LIBRARY, V_LIBRARY, aggregate_limit_marker
 from explorer_artifacts import FINDINGS_NAME, LEADS_NAME, REVIEW_VERSION, prepare_explorer
 from explorer_index import open_explorer_index
 from studio import (CONFIRM_GROUPS, CONFIRM_LABELS, CONFIRM_REASON_TEXT, annotate_variables, block_previews,
-                    confirm_environment, confirm_group, confirm_key, confirm_spec_summary, source_window)
+                    confirm_attempts_view, confirm_environment, confirm_group, confirm_key, confirm_manual_view,
+                    confirm_sandbox_view,
+                    confirm_spec_summary, source_window)
 import confirm_protocol
-from finding_confirm import confirmation_active, enqueue_confirmation, helper_connected, read_confirmation
+from finding_confirm import (close_sandbox, confirmation_active, enqueue_confirmation, helper_connected,
+                             mark_sandbox_closed, read_closed_sandboxes, read_confirmation, read_transcripts,
+                             select_candidates)
 import vuln_rules
 from vuln_scan import CONFIDENCES, EXPOSURES, SEVERITIES, TOOL_VERSION, ai_summary, to_sarif
 from finding_summary import enqueue_summary, read_summary, summary_active
@@ -75,12 +79,13 @@ from finding_triage import (REMAINING_LIMIT, TOP_LIMIT, TRIAGE_PROVIDERS, enqueu
                             triage_active)
 from variable_references import ORIGINS, reference_graph, variable_anchor
 from input_inventory import HANDLING_LABELS
-from automatic_review import MAX_INPUTS, connector_command, connector_report, provider_options
-from connector_protocol import ACCOUNT_PROVIDERS, ACCOUNTS as CONNECT_ACCOUNTS, OPERATIONS as CONNECT_OPERATIONS
+from automatic_review import MAX_INPUTS, account_request, provider_options
+from connector_protocol import (ACCOUNT_PROVIDERS, ACCOUNTS as CONNECT_ACCOUNTS,
+                                OPERATIONS as CONNECT_OPERATIONS, valid_return_code)
 from review_protocol import CATEGORIES as INPUT_CATEGORIES, CLAUDE_CODE_PROVIDERS, PROVIDERS
 from review_model import compare_reviews, slice_scope
 from revision_store import (
-    FINDING_EVIDENCE_NAME, ReviewNoteConflict, ReviewNoteLimitExceeded, RevisionError, RevisionStore, StorageLimitExceeded,
+    FINDING_EVIDENCE_NAME, NOTEBOOK_NAME, ReviewNoteConflict, ReviewNoteLimitExceeded, RevisionError, RevisionStore, StorageLimitExceeded,
 )
 
 
@@ -152,7 +157,9 @@ def request_token():
 def verify_request_token():
     if request.method in {"GET", "HEAD", "OPTIONS"} or request.endpoint is None:
         return None
-    if request.endpoint == "studio_evidence" and (request.content_length is None or request.content_length > 48 * 1024):
+    if request.endpoint in {"studio_evidence", "studio_notebook"} and (request.content_length is None or request.content_length > 48 * 1024):
+        abort(413)
+    if request.endpoint == "connect_account" and (request.content_length or 0) > 2048:
         abort(413)
     expected = session.get("request_token")
     if not expected or not session.get("owner"):
@@ -288,14 +295,20 @@ def provider_availability(provider):
     return {"model": model, "retry": bool(os.getenv("CODEVISOR_CLOUD_SOCKET"))}
 
 
+def account_owner():
+    request_token()
+    return sha256(session["owner"].encode()).hexdigest()
+
+
 @app.template_global()
-def connect_overview():
-    """Per account: the workstation connector's state and the models the broker currently offers."""
-    report = connector_report()
-    states = report.get("accounts", {})
+def connect_overview(snapshot=None):
+    """Compose's accounts service holds the CLI sessions. A stopped service must never select another login."""
+    managed = bool(os.getenv("CODEVISOR_ACCOUNT_SOCKET"))
+    if managed and snapshot is None:
+        snapshot = account_request(account_owner())
     models = {option["id"]: option["model"] for option in review_providers()}
-    return {"connector": report["connector"],
-            "accounts": {account: {"state": states.get(account, "off"),
+    return {"connector": bool(snapshot), **({"managed": True} if managed else {}),
+            "accounts": {account: {**(snapshot or {}).get(account, {"state": "off"}),
                                    "models": [models[p] for p in ACCOUNT_PROVIDERS[account] if models.get(p)],
                                    "providers": {p: models.get(p) for p in ACCOUNT_PROVIDERS[account]}}
                          for account in CONNECT_ACCOUNTS}}
@@ -309,12 +322,23 @@ def connect_status():
 @app.post("/connect/<account>/<op>")
 def connect_account(account, op):
     # The request token check in verify_request_token covers this route.
-    if account not in CONNECT_ACCOUNTS or op not in CONNECT_OPERATIONS:
+    if account not in CONNECT_ACCOUNTS:
         abort(404)
-    if not connector_command(op, account):
-        return {"message": "The connector is not running on this computer."}, 503
+    fields = {}
+    if account == "claude" and op == "code":
+        fields = request.get_json(silent=True)
+        if (not isinstance(fields, dict) or fields.keys() != {"attempt", "code"}
+                or not valid_return_code(fields["code"]) or not isinstance(fields["attempt"], str)
+                or not re.fullmatch("[a-f0-9]{32}", fields["attempt"])):
+            abort(400)
+    elif op not in CONNECT_OPERATIONS:
+        abort(404)
+    snapshot = (account_request(account_owner(), op, account=account, **fields)
+                if os.getenv("CODEVISOR_ACCOUNT_SOCKET") else None)
+    if not snapshot:
+        return {"message": "Sign-in unavailable. Check the current account status and try again."}, 503
     g.pop("review_providers", None)
-    return connect_overview(), 202
+    return connect_overview(snapshot), 202
 
 
 @app.route("/upload", methods=["POST"])
@@ -655,22 +679,34 @@ def studio_confirm(filename):
     report = read_revision_model(folder, FINDINGS_NAME)
     if report is None or report.get("state") != "ready":
         abort(409, description="This revision has no usable findings. Run review for this revision first.")
-    ident = request.form.get("finding", "")
-    if not FINDING_ID.match(ident):
+    confirmation, triage = confirmation_for(filename, folder, report), triage_for(folder, report)
+    chosen = confirm_provider(confirmation, triage)
+    if request.form.get("scope") == "top":
+        # The same selection the automatic run uses: likely real or needs judgement, testable, not yet run.
+        ids = select_candidates(report, triage, confirmation)
+        if not ids:
+            abort(409, description="No finding rated likely real or needs your judgement is waiting for a "
+                                   "dynamic test. Open a finding and choose Run dynamic test to test it.")
+        ident = None
+    else:
+        ident = request.form.get("finding", "")
+        if not FINDING_ID.match(ident):
+            abort(404)
+        ids = [ident]
+    findings = [item for item in report["findings"] if item["id"] in set(ids)]
+    if not findings:
         abort(404)
-    finding = next((item for item in report["findings"] if item["id"] == ident), None)
-    if finding is None:
-        abort(404)
-    if not confirm_protocol.is_testable(finding):
+    if not all(confirm_protocol.is_testable(item) for item in findings):
         abort(409, description="This finding has no entry point or check that dynamic confirmation supports.")
-    check_finding_sources(folder, report, finding)
-    chosen = confirm_provider(confirmation_for(filename, folder, report), triage_for(folder, report))
+    for finding in findings:
+        check_finding_sources(folder, report, finding)
     if chosen is None:
         abort(409, description="Dynamic confirmation runs only for revisions reviewed with Claude.")
     if not helper_connected():
-        abort(409, description="Start Connect-Confirm.cmd on this computer first.")
+        abort(409, description="The sandbox service is not running. Check that the Docker sandbox service is up, "
+                               "then try again.")
     try:
-        queued = enqueue_confirmation(folder, session["owner"], *chosen, queue=low, finding_ids=[ident],
+        queued = enqueue_confirmation(folder, session["owner"], *chosen, queue=low, finding_ids=ids,
                                       trigger="manual")
     except RedisError:
         abort(503, description="Could not confirm that the confirmation was queued.")
@@ -678,6 +714,79 @@ def studio_confirm(filename):
         abort(409, description="A confirmation is already queued or running for this revision.")
     return redirect(url_for("studio_revision", filename=filename, view="findings", finding=ident,
                             **finding_filters()) + "#finding-detail", code=303)
+
+
+@app.post("/studio/<filename>/confirm/<finding>/end")
+def studio_confirm_end(filename, finding):
+    """End a sandbox kept open after this finding's test: the helper removes every container of that run."""
+    folder = owned_revision_folder(filename)
+    if not FINDING_ID.match(finding):
+        abort(404)
+    report = read_revision_model(folder, FINDINGS_NAME)
+    if report is None:
+        abort(404)
+    record = confirmation_for(filename, folder, report)["findings"].get(finding) or {}
+    sandbox = record.get("sandbox") if isinstance(record.get("sandbox"), dict) else {}
+    run_id = sandbox.get("run_id")
+    if sandbox.get("state") != "open" or not isinstance(run_id, str) \
+            or not confirm_protocol.RUN_ID.fullmatch(run_id):
+        abort(409, description="No sandbox is open for this finding.")
+    if run_id not in read_closed_sandboxes(folder):
+        outcome = close_sandbox(os.getenv("CODEVISOR_CLOUD_SOCKET"), run_id)
+        if outcome == "busy":
+            abort(409, description="The sandbox helper is running another test. Press End again when it finishes.")
+        if outcome == "unavailable":
+            abort(409, description="The sandbox service is not running, so the sandbox could not be removed. "
+                                   "Check that the Docker sandbox service is up, then press End again.")
+        if outcome != "closed":
+            abort(503, description="The sandbox helper could not remove the sandbox.")
+        try:
+            mark_sandbox_closed(revision_store(), filename, session["owner"], run_id)
+        except PermissionError:
+            abort(404)
+        except (OSError, ValueError):
+            abort(503, description="The sandbox was removed, but Studio could not record it.")
+    return redirect(url_for("studio_revision", filename=filename, view="findings", finding=finding,
+                            **finding_filters()) + "#finding-detail", code=303)
+
+
+# Screenshots are read from the sandbox service's evidence folder (mounted read-only in the web service).
+CONFIRMATIONS_DIR = Path(__file__).resolve().parent / "confirmations"
+EVIDENCE_RUN = re.compile(r"confirmations/([A-Za-z0-9._-]{1,100})/([A-Za-z0-9]{1,40})/[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
+
+
+def confirm_panel(folder, confirmation, finding):
+    """Kept sandbox, attempts and the operator's manual steps for one finding's dynamic test."""
+    if not confirmation or not finding:
+        return {"confirm_sandbox": None, "confirm_attempts": [], "confirm_manual": None}
+    record = confirmation["findings"].get(finding["id"])
+    sandbox = confirm_sandbox_view(record, read_closed_sandboxes(folder))
+    attempts = confirm_attempts_view(read_transcripts(folder).get(finding["id"]))
+    return {"confirm_sandbox": sandbox, "confirm_attempts": attempts,
+            "confirm_manual": confirm_manual_view((record or {}).get("spec"), attempts, sandbox)}
+
+
+@app.get("/studio/<filename>/confirm/<finding>/screenshot/<int:attempt>/<int:number>")
+def studio_confirm_screenshot(filename, finding, attempt, number):
+    """One screenshot a test attempt took, read from that attempt's evidence folder."""
+    folder = owned_revision_folder(filename)
+    entry = read_transcripts(folder).get(finding) if FINDING_ID.match(finding) else None
+    item = next((value for value in (entry or {}).get("attempts") or []
+                 if isinstance(value, dict) and value.get("attempt") == attempt), None) or {}
+    shots = (item.get("transcript") or {}).get("screenshots") if isinstance(item.get("transcript"), dict) else None
+    shot = shots[number - 1] if isinstance(shots, list) and 1 <= number <= len(shots) else None
+    name = shot.get("file") if isinstance(shot, dict) else None
+    run = EVIDENCE_RUN.fullmatch(item.get("evidence_path") or "") if isinstance(item.get("evidence_path"), str) else None
+    if not isinstance(name, str) or not confirm_protocol.SCREENSHOT_FILE.fullmatch(name) or run is None \
+            or run.groups() != (filename, finding):
+        abort(404)
+    path = CONFIRMATIONS_DIR.joinpath(*item["evidence_path"].split("/")[1:], *name.split("/"))
+    if path.is_symlink() or not path.is_file():
+        abort(404)
+    response = send_file(path, mimetype="image/png", max_age=0)
+    response.headers["Content-Security-Policy"] = "default-src 'none'"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 def summary_status(filename, folder, report_bytes=None):
@@ -862,16 +971,16 @@ def triage_for(folder, report):
 
 
 def confirm_action(confirmation, triage, finding):
-    """What the detail panel offers: no button, a disabled one (helper missing or busy) or a usable one."""
+    """What the detail panel offers: no button, a disabled one (sandbox service down or busy) or a usable one."""
     if not confirm_protocol.is_testable(finding):
         return {"show": False, "reason": "untestable"}
     if confirm_provider(confirmation, triage) is None:
         return {"show": False, "reason": "provider"}
+    busy = confirmation["active"]
     try:
         connected = helper_connected()
     except Exception:
         connected = False
-    busy = confirmation["active"]
     return {"show": True, "enabled": connected and not busy, "connected": connected, "busy": busy}
 
 
@@ -1070,6 +1179,54 @@ def controls_by_id(inventory):
 def filtered_inputs(items, category, focus):
     return [item for item in items if (not category or item["category"] == category)
             and (not focus or flagged_input(item))]
+
+
+def read_notebook(path):
+    if path.is_symlink():
+        raise RevisionError("Notebook unavailable.")
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(16385)
+        if len(data) > 16384:
+            raise RevisionError("Notebook exceeds the size limit.")
+        return data.decode("utf-8")
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeError) as exc:
+        raise RevisionError("Notebook unavailable.") from exc
+
+
+@app.route("/studio/<filename>/notes", methods=["GET", "POST"])
+def studio_notebook(filename):
+    folder = owned_revision_folder(filename)
+    store = revision_store()
+    owner = session["owner"]
+    try:
+        if request.method == "POST":
+            text = request.form["notebook"].replace("\r\n", "\n")
+            if len(text) > 4000:
+                abort(413, description="Project notes can contain up to 4,000 characters.")
+
+            def update(path):
+                current = read_notebook(path)
+                if current == text:
+                    return None
+                if request.form.get("version") != sha256(current.encode()).hexdigest():
+                    raise ReviewNoteConflict("Notebook changed in another tab. Copy your edits and reload.")
+                return text.encode()
+
+            store.update_private_artifact(filename, owner, NOTEBOOK_NAME, update)
+            return redirect(url_for("studio_notebook", filename=filename, saved=1), code=303)
+        notebook = read_notebook(folder / NOTEBOOK_NAME)
+        notes = store.review_notes(filename, owner)
+    except PermissionError:
+        abort(403)
+    except RevisionError as exc:
+        abort(409, description=str(exc))
+    except StorageLimitExceeded as exc:
+        return str(exc), 507, {"Content-Type": "text/plain; charset=utf-8"}
+    return render_template("studio_notebook.html", filename=filename, mode="notes", notes=notes,
+                           notebook=notebook, version=sha256(notebook.encode()).hexdigest())
 
 
 @app.get("/studio/<filename>")
@@ -1276,7 +1433,11 @@ def studio_revision(filename):
                                        for name, value in AI_GROUPS.items()},
                          "confirm_counts": {name: sum(confirm_group(confirmed["findings"].get(item["id"]),
                                                                     confirmed["active"]) == name
-                                                      for item in everything) for name in CONFIRM_GROUPS}}
+                                                      for item in everything) for name in CONFIRM_GROUPS},
+                         # Findings the "Test likely-real findings" button would send to the sandbox.
+                         "test_ready": len(select_candidates(findings_report, triage, confirmation))
+                         if confirmation is not None else 0,
+                         "test_provider": confirm_provider(confirmation, triage) is not None}
     return render_template(
         "studio_revision.html", filename=filename, mode=mode, scopes=scopes, scope=scope, query=query,
         selection=selection, findings_report=findings_report, findings_view=findings_view,
@@ -1286,6 +1447,7 @@ def studio_revision(filename):
         confirmation=confirmation, confirm_state=confirmation_status(confirmation) if confirmation else None,
         confirm_labels=CONFIRM_LABELS, confirm_reasons=CONFIRM_REASON_TEXT,
         confirm_action=confirm_action(confirmation, triage, finding) if confirmation and finding else None,
+        **confirm_panel(folder, confirmation, finding),
         summary=summary_status(filename, folder, (folder / FINDINGS_NAME).read_bytes() if (folder / FINDINGS_NAME).is_file() else None)
         if mode == "findings" and findings_report else None,
         summary_labels={"timeout": "it took too long", "unreachable": "Claude could not be reached",

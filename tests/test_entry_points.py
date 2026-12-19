@@ -227,6 +227,53 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(len(entries["entries"][0]["guards"]["capability"]), 1)
 
 
+class RequestDispatchTests(unittest.TestCase):
+    """includes/dispatch.php: $this->$fn() chosen by the request, $this->store->save() and secret responses."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.nopriv = {e["handler"]["name"].split("::")[1]: e for e in ENTRIES["entries"]
+                      if e["kind"] == "wp_ajax_nopriv" and e["hook"] == "wp_ajax_nopriv_dispatch_ajax"}
+        cls.findings = [f for f in entry_points.authorization_findings(SOURCES, ENTRIES)
+                        if f["sink"]["path"] == "includes/dispatch.php"]
+
+    def nopriv_authz(self, method):
+        return [f for f in self.findings if f["entry_id"] == self.nopriv[method]["id"]
+                and f["class"] == "missing_authorization"]
+
+    def test_one_entry_per_public_method_and_not_private_or_magic(self):
+        self.assertEqual(sorted(self.nopriv), ["dispatch_ajax", "dispatch_get_key", "dispatch_guarded_update",
+                                               "dispatch_save_settings"])
+        derived = self.nopriv["dispatch_get_key"]
+        self.assertEqual(derived["inference"]["dispatch"], "$this->$fn()")
+        self.assertTrue(derived["unauthenticated"])
+        self.assertNotIn("inference", self.nopriv["dispatch_ajax"])
+
+    def test_guard_in_one_method_does_not_cover_the_others(self):
+        self.assertTrue(self.nopriv["dispatch_guarded_update"]["guards"]["capability"])
+        self.assertFalse(self.nopriv["dispatch_save_settings"]["guards"]["capability"])
+        self.assertTrue(self.nopriv["dispatch_get_key"]["guards"]["nonce"])
+
+    def test_property_receiver_resolves_to_its_class_not_the_other_save(self):
+        (finding,) = self.nopriv_authz("dispatch_save_settings")
+        self.assertEqual(finding["sink"]["name"], "$wpdb->update")
+        self.assertEqual((finding["severity"], finding["interprocedural"]), ("high", True))
+        self.assertIn("method selected by the request", finding["source"]["label"])
+
+    def test_secret_returned_without_capability_check(self):
+        (finding,) = self.nopriv_authz("dispatch_get_key")
+        self.assertEqual((finding["cwe"], finding["severity"]), ("CWE-862", "high"))
+        self.assertTrue(finding["title"].startswith("Secret returned by wp_send_json_success"))
+        self.assertEqual([f for f in self.findings if f["entry_id"] == self.nopriv["dispatch_get_key"]["id"]
+                          and f["class"] == "csrf"], [])
+
+    def test_capability_guarded_method_is_not_flagged(self):
+        self.assertEqual(self.nopriv_authz("dispatch_guarded_update"), [])
+
+    def test_private_method_is_not_flagged(self):
+        self.assertFalse(any(f["sink"]["span"]["start_line"] == 48 for f in self.findings))
+
+
 class AuthorizationFindingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

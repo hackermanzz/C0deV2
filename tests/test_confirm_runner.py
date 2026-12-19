@@ -161,3 +161,88 @@ class FixtureSpecs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Screenshot(unittest.TestCase):
+    TOKEN = "cvm0123456789abcdef"
+
+    def test_annotate_keeps_doctype_first_and_highlights_markers(self):
+        page = runner.annotate("<!DOCTYPE html><html><p>%s</p>" % self.TOKEN, [self.TOKEN, "</script>"])
+        self.assertTrue(page.startswith('<!DOCTYPE html><base href="http://wp/">'))
+        self.assertIn("cvm-0123456789abcdef{", page)
+        self.assertIn('["%s"]' % self.TOKEN, page)
+        self.assertNotIn("</script>\"", page)  # only marker-shaped tokens reach the script
+        self.assertTrue(runner.annotate("<p>x</p>", []).startswith('<base href="http://wp/"><p>'))
+
+    def serve_pages(self):
+        class Pages(BaseHTTPRequestHandler):
+            seen = []
+
+            def do_GET(self):
+                Pages.seen.append((self.path, self.headers.get("Cookie")))
+                if self.path.startswith("/?p="):
+                    self.send_response(301)
+                    self.send_header("Location", "http://127.0.0.1/hello/?x=1")  # WordPress names its own host
+                    self.end_headers()
+                    return
+                body = b"{}" if self.path.startswith("/json") else b"<p>page</p>"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json" if self.path.startswith("/json") else
+                                 "text/html; charset=UTF-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+        server = serve(Pages)
+        self.addCleanup(stop, server)
+        patcher = mock.patch.multiple(runner, TARGET_HOST="127.0.0.1", TARGET_PORT=server.server_address[1])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return Pages
+
+    def test_fetches_as_the_role_follows_site_redirects_and_renders(self):
+        pages = self.serve_pages()
+        rendered = []
+        with mock.patch.object(runner, "render", lambda html, markers, name: rendered.append((html, markers, name))
+                               or b"\x89PNG-data"):
+            result = runner.screenshot({"label": "Post page", "markers": [self.TOKEN], "request": {
+                "path": "/", "query": {"p": "5"}, "cookies": {"wordpress_x": "A"}, "headers": {}}})
+        self.assertIsNone(result["error"])
+        self.assertEqual((result["status"], result["path"]), (200, "/hello/"))
+        self.assertEqual(result["png"], "iVBORy1kYXRh")
+        self.assertEqual(pages.seen, [("/?p=5", "wordpress_x=A"), ("/hello/?x=1", "wordpress_x=A")])
+        self.assertEqual(rendered, [("<p>page</p>", [self.TOKEN], "post-page")])
+
+    def test_non_html_page_is_reported_not_rendered(self):
+        self.serve_pages()
+        with mock.patch.object(runner, "render", side_effect=AssertionError("rendered")):
+            result = runner.screenshot({"label": "x", "request": {"path": "/json", "cookies": {}}})
+        self.assertIsNone(result["png"])
+        self.assertIn("not HTML", result["error"])
+
+    def test_render_runs_headless_chromium_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def chromium(argv, **kwargs):
+                shot = next(arg for arg in argv if arg.startswith("--screenshot="))[13:]
+                with open(shot, "wb") as handle:
+                    handle.write(b"\x89PNG image")
+                calls.append((argv, kwargs))
+            calls = []
+            with mock.patch.object(runner, "SHOT_DIR", folder), mock.patch.object(runner.subprocess, "run", chromium):
+                self.assertEqual(runner.render("<p>x</p>", [], "page"), b"\x89PNG image")
+                argv, kwargs = calls[0]
+                self.assertEqual(argv[0], runner.CHROMIUM)
+                self.assertIn("--headless", argv)
+                self.assertTrue(argv[-1].startswith("file://") and argv[-1].endswith("page.html"))
+                self.assertEqual(kwargs["timeout"], runner.SHOT_TIMEOUT)
+                self.assertEqual(sorted(os.listdir(folder)), [])
+
+    def test_render_without_an_image_fails(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(runner, "SHOT_DIR", folder), \
+                mock.patch.object(runner.subprocess, "run", lambda argv, **kwargs: None):
+            result = runner.screenshot({"label": "x", "html": "<p>"})
+        self.assertIsNone(result["png"])
+        self.assertIn("FileNotFoundError", result["error"])
+

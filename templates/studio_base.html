@@ -7,6 +7,8 @@
     <title>{% block title %}Studio{% endblock %} · Code Visualizer</title>
     <script src="{{ url_for('static', filename='palette.js') }}"></script>
     <link rel="stylesheet" href="{{ url_for('static', filename='studio.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='workspace.css') }}">
+    <script defer src="{{ url_for('static', filename='workspace.js') }}"></script>
     <script defer src="{{ url_for('static', filename='studio.js') }}"></script>
 </head>
 <body>
@@ -18,21 +20,27 @@
 {% elif name=='flow' %}<circle cx="5" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M8 6h9a3 3 0 0 1 0 6H7a3 3 0 0 0 0 6h9"/>
 {% elif name=='matrix' %}<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18m6-18v18M3 9h18M3 15h18"/>
 {% elif name=='security' %}<path d="M12 2 3 6v6q0 6 9 10 9-4 9-10V6Z"/><path d="m8 12 3 3 5-6"/>
-{% elif name=='findings' %}<path d="M5 22V3m0 1h13l-3 4 3 4H5"/>
+{% elif name=='findings' %}<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/>
+{% elif name=='down' %}<path d="m6 9 6 6 6-6"/>
+{% elif name=='plus' %}<path d="M12 5v14M5 12h14"/>
+{% elif name=='settings' %}<path d="M9 4l1-2h4l1 2 2 1 2-.2 2 3.4-1.3 2v3.6l1.3 2-2 3.4-2-.2-2 1-1 2h-4l-1-2-2-1-2 .2-2-3.4 1.3-2v-3.6L3 8.2l2-3.4L7 5z"/><circle cx="12" cy="12" r="3.5"/>
+{% elif name=='studio' %}<path d="M4 5h5l7 14h4M4 19h5l7-14h4"/>
 {% elif name=='upload' %}<path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5"/>
 {% elif name=='file' %}<path d="M5 2h9l5 5v15H5zM14 2v6h5M9 13h6m-6 4h4"/>
 {% elif name=='input' %}<path d="M2 12h13m-5-5 5 5-5 5M15 3h6v18h-6"/>
 {% elif name=='search' %}<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>
 {% elif name=='arrow' %}<path d="M4 12h16m-6-6 6 6-6 6"/>
 {% elif name=='check' %}<path d="m4 12 5 5L20 6"/>
+{% elif name=='cross' %}<path d="M6 6l12 12M18 6 6 18"/>
+{% elif name=='flask' %}<path d="M9 2h6M10 2v6L4 19a2 2 0 0 0 2 3h12a2 2 0 0 0 2-3L14 8V2M7 15h10"/>
+{% elif name=='spark' %}<path d="M12 2v5m0 10v5M2 12h5m10 0h5M5 5l3 3m8 8 3 3M19 5l-3 3m-8 8-3 3"/>
+{% elif name=='sink' %}<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r=".5"/>
+{% elif name=='note' %}<path d="M4 4h16v12l-4 4H4z"/><path d="M16 20v-4h4M8 9h8m-8 4h5"/>
+{% elif name=='download' %}<path d="M12 3v12m-5-5 5 5 5-5M4 19h16"/>
+{% elif name=='filter' %}<path d="M3 5h18l-7 8v6l-4 2v-8z"/>
+{% elif name=='panel' %}<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>
 {% endif %}</svg>
 {%- endmacro %}
-<header class="top">
-    <a class="brand" href="{{ url_for('studio_home') }}"><svg width="30" height="30" viewBox="0 0 30 30" fill="none" aria-hidden="true"><path d="M4 5h7l8 20h7M4 25h7l8-20h7" stroke="#8ce4c5" stroke-width="3"/><circle cx="4" cy="5" r="3" fill="white"/><circle cx="26" cy="25" r="3" fill="white"/></svg>Code Visualizer <span>Studio</span></a>
-    <nav><a href="{{ url_for('index', _anchor='projects') }}">Projects</a>
-        <select aria-label="Color theme" id="palette"><option value="sage">Soft sage</option><option value="slate">Dim slate</option></select>
-    </nav>
-</header>
 {% block content %}{% endblock %}
 </body>
 </html>

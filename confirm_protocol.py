@@ -22,8 +22,21 @@ SPEC_TIMEOUT = 240
 SPEC_ATTEMPTS = 4
 AUTO_LIMIT = 5
 CONFIRM_MAX_REQUEST = 64 * 1024
-CONFIRM_MAX_RESPONSE = 64 * 1024
-SPEC_MAX_RESPONSE = 16 * 1024
+CONFIRM_MAX_RESPONSE = 512 * 1024
+# What the test used, shown in Studio: the plan, every harness script and payload, every request and response.
+TRANSCRIPT_NAME = ".findings-transcripts.json"
+TRANSCRIPT_LIMIT = 384 * 1024
+TRANSCRIPT_FILE_LIMIT = 4 * 1024 * 1024
+TRANSCRIPT_BODY_LIMIT = 16 * 1024
+# Sandboxes kept open after a test the owner started, until they press End. Closed run ids live in their own file
+# so the web service never rewrites the worker's confirmation record.
+SANDBOXES_NAME = ".findings-sandboxes.json"
+MAX_OPEN_SANDBOXES = 3
+SANDBOX_URL = re.compile(r"http://cvm-[0-9a-f]{8}\.localhost:[0-9]{2,5}/")
+SANDBOX_STATES = ("open", "not_kept")
+LOGIN_NAME = re.compile(r"cvm_[a-z]{1,20}")
+LOGIN_PASSWORD = re.compile(r"[0-9a-f]{24}")
+SPEC_MAX_RESPONSE = 32 * 1024
 SPEC_FINDING_LIMIT = 32 * 1024
 MODEL_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 
@@ -62,6 +75,15 @@ PLACEHOLDERS = {
     "MARKER_WRITE": "Absolute path in a scratch directory that does not exist before the request",
     "MARKER_SERIALIZED": "PHP serialized object of a probe class named after the token; inert when unserialized",
 }
+# Run-time values from fixtures. Not markers: a spec still needs a marker placeholder where its oracle looks for one.
+FIXTURE_PLACEHOLDERS = {
+    "POST_ID": "Numeric ID of the post fixture that observe watches (or of the first post fixture), owned by the "
+               "administrator. Use it where the request names an existing post",
+}
+KNOWN_PLACEHOLDERS = {**PLACEHOLDERS, **FIXTURE_PLACEHOLDERS}
+# Only in the operator's manual steps: Studio shows the kept sandbox's address in its place.
+MANUAL_PLACEHOLDERS = {**KNOWN_PLACEHOLDERS,
+                       "SITE_URL": "Address of the sandbox site, ending in /, e.g. http://cvm-1a2b3c4d.localhost:52011/"}
 PLACEHOLDER = re.compile(r"\{\{([A-Z_]+)\}\}")
 
 ORACLES = ("differential_content", "state_change", "query_log", "html_marker", "listener",
@@ -78,7 +100,31 @@ CLASS_ORACLES = {
     "deserialization": ("unserialize",),
     "open_redirect": ("redirect",),
 }
-OBSERVE_TYPES = ("option", "option_key", "post_count", "file")
+OBSERVE_TYPES = ("option", "option_key", "post_count", "post", "file")
+# The direction of change the finding claims. state_change confirms only that direction.
+EXPECTATIONS = ("changed", "increased", "decreased", "removed")
+OBSERVE_EXPECT = {"option": ("changed", "removed"), "option_key": ("changed", "removed"),
+                  "post_count": ("increased", "decreased"), "post": ("changed", "removed"),
+                  "file": ("changed", "removed")}
+POST_FIXTURES = ("create_post", "create_protected_post")
+POST_TYPE = re.compile(r"[a-z0-9_-]{1,20}")
+POST_STATUS = re.compile(r"[a-z0-9_-]{1,20}")
+OBSERVE_FILES = ("{{MARKER_WRITE}}", "{{MARKER_FILE}}")
+# What each state-changing sink can do, so the observation watches the sink's own effect. A post the request
+# creates for itself is not evidence that it can trash or edit someone else's post. Sinks not listed (meta,
+# users, roles, raw $wpdb) accept any observation type and direction.
+_POST_REMOVAL = (("post", "post_count"), ("removed", "decreased"))
+_OPTION_WRITE = (("option", "option_key"), ("changed",))
+_FILE_WRITE = (("file",), ("changed",))
+SINK_EFFECTS = {
+    "wp_trash_post": _POST_REMOVAL, "wp_delete_post": _POST_REMOVAL, "wp_delete_attachment": _POST_REMOVAL,
+    "wp_update_post": (("post",), ("changed", "removed")),
+    "wp_insert_post": (("post_count", "post"), ("increased", "changed")),
+    "update_option": _OPTION_WRITE, "add_option": _OPTION_WRITE, "update_site_option": _OPTION_WRITE,
+    "delete_option": (("option", "option_key"), ("removed", "changed")),
+    "file_put_contents": _FILE_WRITE, "move_uploaded_file": _FILE_WRITE, "wp_handle_upload": _FILE_WRITE,
+    "unlink": (("file",), ("removed",)),
+}
 
 RESULTS = ("confirmed", "not_reproduced", "not_testable", "harness_error")
 # Reasons are stable codes; the UI maps them to wording.
@@ -95,6 +141,13 @@ LIMITS = {"param_value": 512, "fixture_value": 2048, "rationale": 300, "detail":
 MAX_PARAMS = 16
 MAX_FIXTURES = 6
 MAX_OBSERVATIONS = 12
+# What the model writes for the human operator who repeats the test by hand in the kept sandbox.
+MANUAL_LIMITS = {"setup": 8, "steps": 14, "text": 400}
+MANUAL_KEYS = ("setup", "steps", "vulnerable_if", "safe_if")
+# Pages the harness captures in a headless browser, as the role named, before the first request or after the last.
+MAX_SCREENSHOTS = 4
+SCREENSHOT_TIMES = ("before", "after")
+SCREENSHOT_PATH = re.compile(r"/(?!/)[A-Za-z0-9_.~%/?&=+,;:@{}\[\]-]{0,255}")
 
 SPEC_SYSTEM = (
     "You write one test specification that tries to reproduce a static-analysis finding in the owner's own "
@@ -107,9 +160,24 @@ SPEC_SYSTEM = (
     "Supply every field the handler reads, including keys inside nested option strings or arrays, with the "
     "values the plugin's own front end would send; read the PHP that parses those fields (for example "
     "parse_str results and the keys later checked with isset) to find which must be present. "
+    "For state_change, watch the exact thing the finding's sink changes and set expect to the change the finding "
+    "claims. To show that a request can trash, edit or delete content it should not reach, create that content "
+    "with a post fixture, pass {{POST_ID}} where the handler takes a post ID, and observe that post. A post, "
+    "booking or entry the request creates for itself is the feature working, not evidence. When a missing "
+    "authorization test watches a count rise, give a baseline: overrides that turn the request into the "
+    "plugin's ordinary use; if the ordinary use makes the same change, the test is not reproduced. "
     "Put placeholders such as {{MARKER}} where the harness should insert its inert marker. A separate oracle "
-    "decides the outcome; you do not. If a previous attempt was rejected, fix exactly the stated reason. "
-    "Answer only with the requested JSON object."
+    "decides the outcome; you do not. "
+    "Also write manual: instructions a security engineer follows by hand in the same sandbox to reproduce the "
+    "finding and judge it without your test. Make every step one concrete action: which test account to log "
+    "in as, the exact page under {{SITE_URL}} to open, the menu, form field or link to use, or the exact request "
+    "to send (method, URL, every parameter and value, and where to get the nonce, for example from the page "
+    "source or with a browser's developer tools), then what to look for on screen or in the response. "
+    "vulnerable_if and safe_if describe the visible evidence that decides it either way. Then list screenshots: "
+    "up to four WordPress pages that show the effect or its absence to a reader, such as the page that renders "
+    "the marker, the post or setting the request changed, or the screen a lower role should not see, taken "
+    "before the first request or after the last; leave it empty when nothing visible would help. "
+    "If a previous attempt was rejected, fix exactly the stated reason. Answer only with the requested JSON object."
 )
 
 
@@ -157,13 +225,16 @@ def finding_digest(finding):
                      "name": (finding.get("sink") or {}).get("name")}}
 
 
+SPEC_KEYS = ("template", "entry_id", "role", "action", "route", "method", "shortcode", "nonce",
+             "params", "fixtures", "oracle", "rationale", "manual", "screenshots")
+
+
 def spec_schema():
     text = lambda limit: {"type": "string", "maxLength": limit}
     nullable = lambda schema: {"anyOf": [schema, {"type": "null"}]}
     return {
         "type": "object", "additionalProperties": False,
-        "required": ["template", "entry_id", "role", "action", "route", "method", "shortcode", "nonce",
-                     "params", "fixtures", "oracle", "rationale"],
+        "required": list(SPEC_KEYS),
         "properties": {
             "template": {"type": "string", "enum": list(TEMPLATES)},
             "entry_id": text(32),
@@ -187,17 +258,36 @@ def spec_schema():
                                "value_type": {"type": "string", "enum": list(VALUE_TYPES)},
                                "status": nullable({"type": "string", "enum": list(POST_STATUSES)})}}},
             "oracle": {"type": "object", "additionalProperties": False,
-                       "required": ["kind", "compare_role", "observe"],
+                       "required": ["kind", "compare_role", "observe", "baseline"],
                        "properties": {"kind": {"type": "string", "enum": list(ORACLES)},
                                       "compare_role": nullable({"type": "string", "enum": list(ROLES)}),
                                       "observe": nullable({"type": "object", "additionalProperties": False,
-                                                           "required": ["type", "name", "key"],
+                                                           "required": ["type", "name", "key", "expect"],
                                                            "properties": {
                                                                "type": {"type": "string",
                                                                         "enum": list(OBSERVE_TYPES)},
                                                                "name": nullable(text(191)),
-                                                               "key": nullable(text(128))}})}},
+                                                               "key": nullable(text(128)),
+                                                               "expect": {"type": "string",
+                                                                          "enum": list(EXPECTATIONS)}}}),
+                                      "baseline": nullable({"type": "array", "maxItems": MAX_PARAMS, "items": {
+                                          "type": "object", "additionalProperties": False,
+                                          "required": ["name", "value"],
+                                          "properties": {"name": text(64),
+                                                         "value": nullable(text(LIMITS["param_value"]))}}})}},
             "rationale": text(LIMITS["rationale"]),
+            "manual": {"type": "object", "additionalProperties": False, "required": list(MANUAL_KEYS),
+                       "properties": {
+                           "setup": {"type": "array", "maxItems": MANUAL_LIMITS["setup"],
+                                     "items": text(MANUAL_LIMITS["text"])},
+                           "steps": {"type": "array", "minItems": 2, "maxItems": MANUAL_LIMITS["steps"],
+                                     "items": text(MANUAL_LIMITS["text"])},
+                           "vulnerable_if": text(MANUAL_LIMITS["text"]),
+                           "safe_if": text(MANUAL_LIMITS["text"])}},
+            "screenshots": {"type": "array", "maxItems": MAX_SCREENSHOTS, "items": {
+                "type": "object", "additionalProperties": False, "required": ["label", "role", "path", "when"],
+                "properties": {"label": text(60), "role": {"type": "string", "enum": list(ROLES)},
+                               "path": text(256), "when": {"type": "string", "enum": list(SCREENSHOT_TIMES)}}}},
         },
     }
 
@@ -218,7 +308,7 @@ def validate_spec(spec, finding):
     `finding` is the full finding record or finding_digest(); both carry the testable entries.
     """
     try:
-        if not isinstance(spec, dict) or set(spec) != set(spec_schema()["required"]):
+        if not isinstance(spec, dict) or set(spec) != set(SPEC_KEYS):
             return "The spec must contain exactly the schema's keys."
         entries = finding["entries"] if "entries" in finding else testable_entries(finding)
         entry = next((item for item in entries if item.get("id") == spec["entry_id"]), None)
@@ -269,7 +359,7 @@ def validate_spec(spec, finding):
                 return "attribute params are only for shortcode_render."
             if param["name"] == "action" and spec["template"] in ("wp_ajax", "admin_post"):
                 return "Do not set the action param; the template sets it."
-            unknown = set(PLACEHOLDER.findall(param["value"])) - set(PLACEHOLDERS)
+            unknown = set(PLACEHOLDER.findall(param["value"])) - set(KNOWN_PLACEHOLDERS)
             if unknown:
                 return "Unknown placeholder %s." % sorted(unknown)[0]
         fixtures = spec["fixtures"]
@@ -279,11 +369,16 @@ def validate_spec(spec, finding):
             problem = _validate_fixture(fixture)
             if problem:
                 return problem
+        posts = [index for index, fixture in enumerate(fixtures) if fixture["kind"] in POST_FIXTURES]
+        if any("{{POST_ID}}" in param["value"] for param in params) and not posts:
+            return "{{POST_ID}} needs a create_post or create_protected_post fixture."
         oracle = spec["oracle"]
         allowed = oracles_for(finding) if "class" in finding else ()
         if not isinstance(oracle, dict) or oracle.get("kind") not in allowed:
             return "oracle.kind must be one of %s for class %s." % (", ".join(allowed) or "none",
                                                                    finding.get("class"))
+        if not {"kind", "compare_role", "observe"} <= set(oracle) <= {"kind", "compare_role", "observe", "baseline"}:
+            return "oracle needs exactly kind, compare_role, observe and baseline."
         compare = oracle.get("compare_role")
         if oracle["kind"] == "differential_content":
             if compare not in ROLES or ROLES.index(compare) <= ROLES.index(spec["role"]):
@@ -292,14 +387,14 @@ def validate_spec(spec, finding):
             return "compare_role is only used by differential_content."
         observe = oracle.get("observe")
         if oracle["kind"] == "state_change":
-            if not isinstance(observe, dict) or observe.get("type") not in OBSERVE_TYPES:
-                return "state_change needs observe with an allowed type."
-            if observe["type"] in ("option", "option_key") and not OPTION_NAME.fullmatch(observe.get("name") or ""):
-                return "observe.name must be an option name."
-            if observe["type"] == "option_key" and not IDENT.fullmatch(observe.get("key") or ""):
-                return "observe.key must name the array key."
+            problem = _validate_observe(observe, fixtures, posts, finding)
+            if problem:
+                return problem
         elif observe is not None:
             return "observe is only used by state_change."
+        problem = _validate_baseline(oracle.get("baseline"), oracle, params, finding)
+        if problem:
+            return problem
         if finding.get("class") == "csrf":
             if nonce is not None:
                 return "A CSRF test sends no nonce."
@@ -307,13 +402,136 @@ def validate_spec(spec, finding):
                 return "A CSRF test uses a logged-in role."
         values = " ".join(param["value"] for param in params) + " ".join(
             fixture.get("value") or "" for fixture in fixtures)
-        if oracle["kind"] not in ("state_change",) and not PLACEHOLDER.search(values):
+        markers = set(PLACEHOLDER.findall(values)) & set(PLACEHOLDERS)
+        if oracle["kind"] not in ("state_change",) and not markers:
             return "Place a marker placeholder such as {{MARKER}} in a param or fixture."
         if not _clean(spec["rationale"], LIMITS["rationale"]):
             return "rationale must be a short plain sentence."
+        problem = _validate_manual(spec["manual"]) or _validate_screenshots(spec["screenshots"], posts)
+        if problem:
+            return problem
         return None
     except (TypeError, KeyError, AttributeError, ValueError):
         return "Malformed spec."
+
+
+def sink_name(finding):
+    return str((finding.get("sink") or {}).get("name") or "").lower()
+
+
+def observed_post(spec):
+    """Index into spec["fixtures"] of the post that observe watches and {{POST_ID}} names, or None.
+
+    observe.key "1".."6" picks a post fixture by position; otherwise it is the first post fixture.
+    """
+    fixtures = spec.get("fixtures") or []
+    observe = (spec.get("oracle") or {}).get("observe") or {}
+    if observe.get("type") == "post" and isinstance(observe.get("key"), str) and observe["key"].isdigit():
+        index = int(observe["key"]) - 1
+        return index if 0 <= index < len(fixtures) and fixtures[index].get("kind") in POST_FIXTURES else None
+    return next((index for index, fixture in enumerate(fixtures) if fixture.get("kind") in POST_FIXTURES), None)
+
+
+def _validate_observe(observe, fixtures, posts, finding):
+    if not isinstance(observe, dict) or set(observe) != {"type", "name", "key", "expect"} \
+            or observe["type"] not in OBSERVE_TYPES:
+        return "state_change needs observe {type, name, key, expect} with an allowed type."
+    kind, name, key, expect = observe["type"], observe["name"], observe["key"], observe["expect"]
+    if expect not in OBSERVE_EXPECT[kind]:
+        return "observe.expect for %s must be one of %s." % (kind, ", ".join(OBSERVE_EXPECT[kind]))
+    if kind in ("option", "option_key") and not OPTION_NAME.fullmatch(name or ""):
+        return "observe.name must be an option name."
+    if kind == "option_key" and not IDENT.fullmatch(key or ""):
+        return "observe.key must name the array key."
+    if kind == "option" and key is not None:
+        return "observe.key must be null for option."
+    if kind == "post_count":
+        if not POST_TYPE.fullmatch(name or ""):
+            return "post_count needs observe.name, the post type to count (for example post or a custom type)."
+        if key is not None and not POST_STATUS.fullmatch(key):
+            return "post_count observe.key must be null (every live status) or one post status such as publish."
+    if kind == "post":
+        if name is not None:
+            return "observe.name must be null for post."
+        if key is not None and not (isinstance(key, str) and key.isdigit()
+                                    and 0 < int(key) <= len(fixtures) and int(key) - 1 in posts):
+            return "post observe.key must be null (the first post fixture) or the 1-based position of a post fixture."
+        if not posts:
+            return "post observes a post fixture; add create_post or create_protected_post."
+    if kind == "file":
+        if name is not None and name not in OBSERVE_FILES:
+            return "file observe.name must be null, {{MARKER_WRITE}} or {{MARKER_FILE}}."
+        if key is not None:
+            return "observe.key must be null for file."
+    effects = SINK_EFFECTS.get(sink_name(finding))
+    if effects:
+        types, directions = effects
+        if kind not in types or expect not in directions:
+            return ("The finding's sink %s can only be seen as observe.type %s with expect %s. Watch what the sink "
+                    "itself changes, not a side effect such as a post the request creates for itself."
+                    % (sink_name(finding), " or ".join(types), " or ".join(directions)))
+    return None
+
+
+def _validate_manual(manual):
+    if not isinstance(manual, dict) or set(manual) != set(MANUAL_KEYS):
+        return "manual needs exactly setup, steps, vulnerable_if and safe_if."
+    limit = MANUAL_LIMITS["text"]
+    setup, steps = manual["setup"], manual["steps"]
+    if not isinstance(setup, list) or len(setup) > MANUAL_LIMITS["setup"] \
+            or not isinstance(steps, list) or not 2 <= len(steps) <= MANUAL_LIMITS["steps"]:
+        return "manual needs up to %d setup items and 2 to %d steps." % (MANUAL_LIMITS["setup"], MANUAL_LIMITS["steps"])
+    texts = [*setup, *steps, manual["vulnerable_if"], manual["safe_if"]]
+    if not all(_clean(text, limit) for text in texts):
+        return "Each manual item must be plain text of at most %d characters." % limit
+    unknown = set(PLACEHOLDER.findall(" ".join(texts))) - set(MANUAL_PLACEHOLDERS)
+    if unknown:
+        return "Unknown placeholder %s in manual." % sorted(unknown)[0]
+    return None
+
+
+def _validate_screenshots(screenshots, posts):
+    if not isinstance(screenshots, list) or len(screenshots) > MAX_SCREENSHOTS:
+        return "screenshots is a list of at most %d pages." % MAX_SCREENSHOTS
+    for shot in screenshots:
+        if not isinstance(shot, dict) or set(shot) != {"label", "role", "path", "when"} \
+                or not _clean(shot["label"], 60) or shot["role"] not in ROLES or shot["when"] not in SCREENSHOT_TIMES:
+            return "Each screenshot needs a short label, a role, a path and when (before or after)."
+        if not isinstance(shot["path"], str) or not SCREENSHOT_PATH.fullmatch(shot["path"]):
+            return "A screenshot path is a site-relative URL such as /wp-admin/edit.php?post_status=trash."
+        unknown = set(PLACEHOLDER.findall(shot["path"])) - set(KNOWN_PLACEHOLDERS)
+        if unknown:
+            return "Unknown placeholder %s in a screenshot path." % sorted(unknown)[0]
+        if "{{POST_ID}}" in shot["path"] and not posts:
+            return "{{POST_ID}} needs a create_post or create_protected_post fixture."
+    return None
+
+
+def _validate_baseline(baseline, oracle, params, finding):
+    """A baseline is the plugin's ordinary use of the same request: overrides on params, null omits a param."""
+    expect = ((oracle.get("observe") or {}).get("expect") if oracle["kind"] == "state_change" else None)
+    needs = oracle["kind"] == "state_change" and finding.get("class") == "missing_authorization" \
+        and expect == "increased"
+    if baseline is None:
+        return ("A count that rises can be the feature's ordinary use. Add oracle.baseline: overrides (possibly "
+                "none) that make the request the plugin's normal use.") if needs else None
+    if oracle["kind"] != "state_change" or finding.get("class") != "missing_authorization":
+        return "baseline is only used by state_change for missing_authorization findings."
+    if not isinstance(baseline, list) or len(baseline) > MAX_PARAMS:
+        return "Too many baseline overrides."
+    names = {param["name"] for param in params}
+    seen = set()
+    for item in baseline:
+        if not isinstance(item, dict) or set(item) != {"name", "value"} or item["name"] not in names \
+                or item["name"] in seen:
+            return "Each baseline override names one of the spec's params once, with a value or null to omit it."
+        seen.add(item["name"])
+        value = item["value"]
+        if value is not None and (not isinstance(value, str) or len(value) > LIMITS["param_value"]):
+            return "Baseline values must be bounded strings or null."
+        if value is not None and set(PLACEHOLDER.findall(value)) - set(KNOWN_PLACEHOLDERS):
+            return "Unknown placeholder in baseline."
+    return None
 
 
 def _validate_fixture(fixture):
@@ -324,6 +542,8 @@ def _validate_fixture(fixture):
         return "Unknown fixture kind or value_type."
     if value is not None and (not isinstance(value, str) or len(value) > LIMITS["fixture_value"]):
         return "Fixture value must be a bounded string."
+    if value is not None and set(PLACEHOLDER.findall(value)) - set(PLACEHOLDERS):
+        return "Fixture values may only use marker placeholders."
     if kind in ("create_post", "create_protected_post"):
         if value is None or fixture["name"] is not None and kind == "create_post":
             return "%s needs value (content); name must be null." % kind
@@ -370,12 +590,36 @@ def spec_prompt(request):
              "Testable entries: " + json.dumps(finding["entries"], separators=(",", ":")),
              "Allowed oracles for this class: " + ", ".join(oracles_for(finding)),
              "Fixtures: " + ", ".join(FIXTURES) + ". Placeholders: " +
-             "; ".join("{{%s}} = %s" % item for item in PLACEHOLDERS.items())]
+             "; ".join("{{%s}} = %s" % item for item in KNOWN_PLACEHOLDERS.items())]
+    sink = finding.get("sink") or {}
+    if sink.get("name"):
+        line = "Sink: %s at %s:%s." % (sink.get("name"), sink.get("path"), sink.get("line"))
+        effects = SINK_EFFECTS.get(sink_name(finding))
+        if effects:
+            line += " A state_change test of this sink observes %s with expect %s." % (
+                " or ".join(effects[0]), " or ".join(effects[1]))
+        lines.append(line)
     lines.append("Field rules: the template sets the action parameter itself, so never add a param named action. "
                  "create_post: value = content, status required, name/key null. create_protected_post: value = "
-                 "content, name/key/status null (the harness sets the password). set_option: name, value, "
-                 "value_type. update_option_key: name, key, value, value_type. Unused fields are null. "
-                 "differential_content needs compare_role more privileged than role; state_change needs observe.")
+                 "content, name/key/status null (the harness sets the password). Post fixtures are type post, "
+                 "owned by the administrator. set_option: name, value, value_type. update_option_key: name, key, "
+                 "value, value_type. Unused fields are null. differential_content needs compare_role more "
+                 "privileged than role; observe and baseline are null. state_change needs observe {type, name, "
+                 "key, expect}: option (name; expect changed or removed), option_key (name, key; changed or "
+                 "removed), post_count (name = post type, key = one status or null for every live status; "
+                 "increased or decreased), post (one post fixture, key = its 1-based position among fixtures or "
+                 "null for the first; changed or removed, where removed includes moved to trash), file (name "
+                 "null, {{MARKER_WRITE}} or {{MARKER_FILE}}; changed or removed). baseline is null, or for "
+                 "missing_authorization state_change a list of {name, value} overrides of params that make the "
+                 "request the plugin's ordinary use (value null omits the param, an empty list repeats the "
+                 "request); it is required when expect is increased.")
+    lines.append("manual: setup lists what must exist first (test account, plugin settings, a post); steps are "
+                 "numbered actions, one per item, with full URLs written as {{SITE_URL}}path. Test accounts are "
+                 "cvm_<role> (for example cvm_subscriber); Studio shows their passwords. Write {{MARKER}} or another "
+                 "placeholder where the operator should type a recognisable value; Studio shows this run's value. "
+                 "screenshots: {label, role, path, when}; path is a site-relative GET URL such as "
+                 "/wp-admin/edit.php?post_status=trash or /?p={{POST_ID}}; the marker response is captured "
+                 "automatically when it is a web page.")
     for reason in request.get("rejections") or ():
         lines.append("A previous attempt was rejected: " + reason)
     return "\n".join(lines)
@@ -384,8 +628,10 @@ def spec_prompt(request):
 def validate_run_request(request):
     """Shape of the worker's /confirm/run body. Returns None or a reason."""
     try:
-        if not isinstance(request, dict) or set(request) != {"run_id", "revision", "archive", "archive_sha256",
-                                                              "finding", "spec"}:
+        required = {"run_id", "revision", "archive", "archive_sha256", "finding", "spec"}
+        if not isinstance(request, dict) or not required <= set(request) <= required | {"keep"}:
+            return "keys"
+        if "keep" in request and not isinstance(request["keep"], bool):
             return "keys"
         if not RUN_ID.fullmatch(request["run_id"]) or not REVISION_NAME.fullmatch(request["revision"]) \
                 or not ARCHIVE_NAME.fullmatch(request["archive"]) or not SHA256.fullmatch(request["archive_sha256"]):
@@ -403,8 +649,12 @@ def validate_run_request(request):
 def validate_result(result, run_id=None):
     """Shape of the helper's result. Raises ValueError when it is not acceptable."""
     keys = {"run_id", "result", "reason", "detail", "environment", "observations", "evidence_path", "duration_ms"}
-    if not isinstance(result, dict) or set(result) != keys:
+    if not isinstance(result, dict) or not keys <= set(result) <= keys | {"transcript", "sandbox"}:
         raise ValueError("Malformed confirmation result")
+    if result.get("transcript") is not None:
+        validate_transcript(result["transcript"])
+    if result.get("sandbox") is not None:
+        validate_sandbox(result["sandbox"])
     if not RUN_ID.fullmatch(result["run_id"] or "") or (run_id is not None and result["run_id"] != run_id):
         raise ValueError("Unexpected run")
     if result["result"] not in RESULTS or result["reason"] not in REASONS[result["result"]]:
@@ -430,11 +680,60 @@ def validate_result(result, run_id=None):
 
 
 def make_result(run_id, result, reason, detail="", *, environment=None, observations=(), evidence_path=None,
-                duration_ms=None):
+                duration_ms=None, transcript=None, sandbox=None):
     """Build and validate a result (used by the helper, and by the worker for local outcomes)."""
-    return validate_result({"run_id": run_id, "result": result, "reason": reason, "detail": detail[:LIMITS["detail"]],
-                            "environment": environment, "observations": list(observations)[:MAX_OBSERVATIONS],
-                            "evidence_path": evidence_path, "duration_ms": duration_ms}, run_id)
+    value = {"run_id": run_id, "result": result, "reason": reason, "detail": detail[:LIMITS["detail"]],
+             "environment": environment, "observations": list(observations)[:MAX_OBSERVATIONS],
+             "evidence_path": evidence_path, "duration_ms": duration_ms}
+    if transcript is not None:
+        value["transcript"] = transcript
+    if sandbox is not None:
+        value["sandbox"] = sandbox
+    return validate_result(value, run_id)
+
+
+TRANSCRIPT_KEYS = {"spec", "values", "fixtures", "scripts", "steps", "requests", "oracle", "setup_log", "screenshots"}
+SCREENSHOT_FILE = re.compile(r"screenshots/[0-9]{2}-[a-z0-9-]{1,40}\.png")
+
+
+def validate_transcript(transcript):
+    """Bounded JSON of what one run used. Shown as text in Studio, never executed or followed."""
+    if not isinstance(transcript, dict) or not set(transcript) <= TRANSCRIPT_KEYS:
+        raise ValueError("Malformed transcript")
+    for key in ("scripts", "values"):
+        if key in transcript and not (isinstance(transcript[key], dict) and all(
+                isinstance(name, str) and isinstance(text, str) for name, text in transcript[key].items())):
+            raise ValueError("Malformed transcript")
+    for key in ("steps", "requests", "fixtures", "screenshots"):
+        if key in transcript and not (isinstance(transcript[key], list)
+                                      and all(isinstance(item, dict) for item in transcript[key])):
+            raise ValueError("Malformed transcript")
+    if "setup_log" in transcript and not isinstance(transcript["setup_log"], str):
+        raise ValueError("Malformed transcript")
+    if len(json.dumps(transcript, separators=(",", ":"), default=str)) > TRANSCRIPT_LIMIT:
+        raise ValueError("Transcript too large")
+    return transcript
+
+
+def validate_sandbox(sandbox):
+    """A kept sandbox's loopback address and throwaway logins, or why it was not kept."""
+    if not isinstance(sandbox, dict) or sandbox.get("state") not in SANDBOX_STATES:
+        raise ValueError("Malformed sandbox")
+    if sandbox["state"] == "not_kept":
+        if set(sandbox) != {"state", "reason"} or not _clean(sandbox["reason"], LIMITS["reason"]):
+            raise ValueError("Malformed sandbox")
+        return sandbox
+    if set(sandbox) != {"state", "url", "logins"} or not isinstance(sandbox["url"], str) \
+            or not SANDBOX_URL.fullmatch(sandbox["url"]):
+        raise ValueError("Malformed sandbox")
+    logins = sandbox["logins"]
+    if not isinstance(logins, list) or not 1 <= len(logins) <= len(ROLES) or not all(
+            isinstance(item, dict) and set(item) == {"role", "user", "password"} and item["role"] in ROLES
+            and isinstance(item["user"], str) and LOGIN_NAME.fullmatch(item["user"])
+            and isinstance(item["password"], str) and LOGIN_PASSWORD.fullmatch(item["password"])
+            for item in logins):
+        raise ValueError("Malformed sandbox logins")
+    return sandbox
 
 
 def validate_spec_request(request):

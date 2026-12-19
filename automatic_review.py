@@ -4,8 +4,6 @@ from http.client import HTTPConnection, HTTPException
 import json
 import os
 import socket
-from connector_protocol import (ACCOUNTS as CONNECTOR_ACCOUNTS, OPERATIONS as CONNECTOR_OPERATIONS,
-                                validate_status)
 from input_inventory import verify_inputs
 from review_protocol import (CLAUDE_CODE_PROVIDERS, CLAUDE_CODE_TIMEOUT, CODEX_TIMEOUT, CONTROL_OPERATIONS, CONTROL_SHAPES, FOLLOWUPS, MAX_BYTES,
                              MAX_FACTS, MODEL_TIMEOUT, OPERATIONS, PROVIDERS,
@@ -64,31 +62,13 @@ def provider_options():
     return [{"id": key, "label": label, "model": options[key]} for key, label in PROVIDERS.items()]
 
 
-def connector_report():
-    """The workstation connector's account states, or {"connector": False} when it is not attached."""
-    path = os.getenv("CODEVISOR_CLOUD_SOCKET")
-    if not path:
-        return {"connector": False}
+def account_request(owner, op="status", **fields):
+    """Web-only socket. Never send login instructions over the worker's broker socket."""
     try:
-        return validate_status(_unix_json(path, "/connector", timeout=2))
+        return _unix_json(os.environ["CODEVISOR_ACCOUNT_SOCKET"], "/accounts",
+                          {"owner": owner, "op": op, **fields}, timeout=2)
     except (OSError, HTTPException, ValueError, RecursionError):
-        return {"connector": False}
-
-
-def connector_command(op, account):
-    """Ask the connector to connect or disconnect one account. True when it was queued."""
-    path = os.getenv("CODEVISOR_CLOUD_SOCKET")
-    if not path or op not in CONNECTOR_OPERATIONS or account not in CONNECTOR_ACCOUNTS:
-        return False
-    connection = UnixModelConnection(path, timeout=3)
-    try:
-        connection.request("POST", f"/connector/{op}/{account}", b"", {"Content-Length": "0"})
-        with connection.getresponse() as response:
-            return response.status == 202 and json.loads(response.read(256)) == {"accepted": True}
-    except (OSError, HTTPException, ValueError, RecursionError):
-        return False
-    finally:
-        connection.close()
+        return None
 
 
 def _request_model(path, facts):

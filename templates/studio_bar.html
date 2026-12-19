@@ -1,0 +1,34 @@
+<header class="studio-bar" data-home="{{ url_for('studio_home') }}">
+    <div class="identity">
+        <a class="studio-logo" href="{{ url_for('index', _anchor='projects') }}" aria-label="Studio projects">{{ icon('studio') }}<span>Studio</span></a>
+        {% if filename %}
+        <button type="button" class="switch-project" data-panel="project-picker" title="{{ filename }}" aria-label="Switch project, {{ filename|studio_name }}"><span>{{ filename|studio_name }}</span>{{ icon('down') }}</button>
+        {% endif %}
+    </div>
+    {% if filename %}
+    {% set nav = context if context is defined else dict(filename=filename) %}
+    <nav class="tabs" aria-label="Project views">
+        {% for id, label in [('findings','Findings'),('source','Source'),('notes','Notes')] %}
+        <a href="{{ url_for('studio_notebook',filename=filename) if id=='notes' else url_for('studio_revision',view=id,**nav) }}"{% if mode==id or (id=='source' and mode=='trace') %} aria-current="page"{% endif %}>{{ icon('note' if id=='notes' else id) }}{{ label }}</a>
+        {% endfor %}
+        <details class="more">
+            <summary>More {{ icon('down') }}</summary>
+            <div class="more-links">
+                {% for id, label in [('blocks','Blocks'),('calls','Calls'),('flow','Flow'),('matrix','Matrix'),('security','Security')] %}
+                <a href="{{ url_for('studio_revision',view=id,**nav) }}"{% if mode==id %} aria-current="page"{% endif %}>{{ icon(id) }}{{ label }}</a>
+                {% endfor %}
+                <a href="{{ map_url if map_url is defined else url_for('explore_input_map',filename=filename) }}">{{ icon('input') }}{{ 'Back to input map' if navigation is defined and (navigation.category or navigation.focus or navigation.markers) else 'Input map' }}</a>
+                <a href="{{ url_for('explore_revision',filename=filename,scope=scope.id if scope else none) }}">{{ icon('search') }}Explore</a>
+                <a href="{{ url_for('index', _anchor='projects') }}">{{ icon('file') }}Projects</a>
+            </div>
+        </details>
+    </nav>
+    {% endif %}
+    <div class="bar-actions">
+        {% if filename and mode!='notes' %}
+        <button type="button" id="tree-toggle" class="tree-toggle" aria-controls="studio-tree" aria-expanded="{{ 'false' if mode=='findings' else 'true' }}" title="Inputs and scopes">{{ icon('panel') }}<span class="sr-only">Inputs and scopes</span></button>
+        {% endif %}
+        <button type="button" class="primary" data-panel="new-review">{{ icon('plus') }}New review</button>
+        <button type="button" data-panel="settings" title="Settings" aria-label="Settings">{{ icon('settings') }}</button>
+    </div>
+</header>

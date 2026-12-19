@@ -47,7 +47,8 @@ CSPEC = {"template": "wp_ajax", "entry_id": "E1", "role": "anonymous", "action":
          "method": "GET", "shortcode": None, "nonce": None,
          "params": [{"name": "t", "value": "{{MARKER_SQL}}", "location": "query"}], "fixtures": [],
          "oracle": {"kind": "query_log", "compare_role": None, "observe": None},
-         "rationale": "Send the marker into the query."}
+         "rationale": "Send the marker into the query.",
+         "manual": {"setup": [], "steps": ["Open {{SITE_URL}}.", "Send the request."], "vulnerable_if": "The marker appears.", "safe_if": "It does not."}, "screenshots": []}
 SPEC_REQUEST = {"finding": CFINDING, "bundle": BUNDLE, "rejections": []}
 SPEC_RESULT = {"spec": CSPEC, "model": MODEL, "duration_ms": 800}
 

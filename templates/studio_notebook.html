@@ -1,0 +1,29 @@
+{% extends 'studio_base.html' %}
+{% block title %}Notes · {{ filename|studio_name }}{% endblock %}
+{% block content %}
+{% include 'studio_bar.html' %}
+<main class="notebook" data-revision-root="{{ url_for('studio_revision',filename=filename) }}">
+    <h1>Notes</h1>
+    <form method="post" action="{{ url_for('studio_notebook',filename=filename) }}">
+        <input type="hidden" name="request_token" value="{{ request_token() }}">
+        <input type="hidden" name="version" value="{{ version }}">
+        <label for="notebook">Project notebook</label>
+        <textarea id="notebook" name="notebook" maxlength="4000" rows="7" placeholder="Write a note about this revision…">
+{{ notebook }}</textarea>
+        <div class="note-save"><small role="status">{{ 'Saved' if request.args.get('saved') else 'Saved with this revision' }}</small><button class="primary" type="submit">Save notebook</button></div>
+    </form>
+    <section class="projects">
+        <h2>Code notes <span class="count">{{ notes|length }}</span></h2>
+        {% for note in notes|reverse %}
+        <article>
+            <a href="{{ url_for('view_note_source',filename=filename,note_id=note.id) }}">{{ note.anchor.path }}:{{ note.anchor.span.start_line }}</a>
+            {% if note.provenance=='model' %}<small>Model suggestion</small>{% endif %}
+            <p>{{ note.note }}</p>
+            {% if note.uncertainty %}<small>Uncertainty · {{ note.uncertainty }}</small>{% endif %}
+            {% if note.remediation %}<small>Remediation · {{ note.remediation }}</small>{% endif %}
+        </article>
+        {% else %}<p>No code notes yet.</p>{% endfor %}
+        <a class="tool" href="{{ url_for('studio_revision',filename=filename,view='source',_anchor='scope-notes') }}">Add a note in Source {{ icon('arrow') }}</a>
+    </section>
+</main>
+{% endblock %}

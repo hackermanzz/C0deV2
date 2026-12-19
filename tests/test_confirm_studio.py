@@ -25,6 +25,10 @@ SPEC = {"template": "wp_ajax", "role": "anonymous", "oracle": {"kind": "query_lo
         "fixtures": [{"kind": "set_option"}], "rationale": "Reads the term parameter."}
 
 
+def text(element):
+    return " ".join(element.text_content().split())
+
+
 def entry(result=None, reason=None, state="done", **extra):
     return {"state": state, "result": result, "reason": reason, "detail": "detail text", "attempts": 1,
             "rejections": [], "spec": SPEC, "environment": ENVIRONMENT, "observations": [
@@ -166,14 +170,15 @@ class ConfirmStudioTests(TestCase):
         self.assertFalse(EVIDENCE.startswith("/") or ":" in EVIDENCE)
 
     def test_no_record_still_offers_a_run(self):
-        section = self.detail().xpath("//section[@class='confirm-section']")[0]
+        page = self.detail()
+        section = page.xpath("//section[@class='confirm-section']")[0]
         self.assertIn("Not run for this finding", section.text_content())
-        button = section.xpath(".//form[@class='confirm-actions']//button")[0]
-        self.assertEqual(button.text_content(), "Run confirmation")
+        button = page.xpath("//*[@class='finding-toolbar']/form[@class='confirm-actions']//button")[0]
+        self.assertEqual(text(button), "Run dynamic test")
         self.assertNotIn("disabled", button.attrib)
         self.document["findings"] = {self.ids[0]: entry("confirmed", "oracle_observed")}
         again = self.detail().xpath("//form[@class='confirm-actions']//button")[0]
-        self.assertEqual(again.text_content(), "Run again")
+        self.assertEqual(text(again), "Run again")
 
     def test_button_rules(self):
         self.document["job"]["provider"] = "local"
@@ -190,13 +195,16 @@ class ConfirmStudioTests(TestCase):
         page = self.detail()
         self.assertFalse(page.xpath("//form[@class='confirm-actions']"))
         self.assertIn("no entry point or check", page.xpath("string(//section[@class='confirm-section'])"))
-        self.assertTrue(self.detail(self.ids[1]).xpath("//form[@class='confirm-actions']"))
+        self.assertEqual(text(self.detail(self.ids[1]).xpath("//form[@class='confirm-actions']//button")[0]),
+                         "Run dynamic test")
 
     def test_helper_disconnected_disables_the_button(self):
         self.state["helper"] = False
         page = self.detail()
         self.assertTrue(page.xpath("//form[@class='confirm-actions']//button[@disabled]"))
-        self.assertIn("Connect-Confirm.cmd", page.xpath("string(//form[@class='confirm-actions'])"))
+        hint = page.xpath("string(//form[@class='confirm-actions'])")
+        self.assertIn("Docker sandbox service", hint)
+        self.assertNotIn(".cmd", hint)
         self.state.update(helper=True, active=True)
         self.assertTrue(self.detail().xpath("//form[@class='confirm-actions']//button[@disabled]"))
 
@@ -241,14 +249,44 @@ class ConfirmStudioTests(TestCase):
             self.assertEqual(self.client.post(url, data=data).status_code, 409, "stale revision")
             queue.assert_not_called()
 
-    def test_post_refuses_non_testable_finding(self):
+    def test_non_testable_finding_is_refused(self):
         report = json.loads((self.folder / FINDINGS_NAME).read_bytes())
         report["findings"][0]["reachability"]["entries"] = []
         (self.folder / FINDINGS_NAME).write_text(json.dumps(report))
-        with patch("app.enqueue_confirmation") as queue:
+        with patch("app.enqueue_confirmation", return_value=True) as queue:
             response = self.client.post("/studio/wp/confirm", data={"finding": self.ids[0], "request_token": TOKEN})
             self.assertEqual(response.status_code, 409)
             queue.assert_not_called()
+
+    def test_post_without_the_sandbox_service_is_refused(self):
+        self.state["helper"] = False
+        with patch("app.enqueue_confirmation", return_value=True) as queue:
+            response = self.client.post("/studio/wp/confirm", data={"finding": self.ids[0], "request_token": TOKEN})
+            self.assertEqual(response.status_code, 409)
+            self.assertIn(b"Docker sandbox service", response.data)
+            self.assertNotIn(b".cmd", response.data)
+            queue.assert_not_called()
+
+    def test_test_likely_real_button_uses_the_automatic_selection(self):
+        url = "/studio/wp/confirm"
+        data = {"scope": "top", "request_token": TOKEN}
+        button = self.page("/studio/wp?view=findings").xpath("//form[@class='test-actions']//button")[0]
+        self.assertIn("disabled", button.attrib, "nothing is rated likely real yet")
+        with patch("app.enqueue_confirmation") as queue:
+            self.assertEqual(self.client.post(url, data=data).status_code, 409)
+            queue.assert_not_called()
+        document = json.loads((self.folder / TRIAGE_NAME).read_text())
+        for ident in self.ids[:2]:
+            document["findings"][ident] = {"state": "done", "verdict": {"verdict": "likely_true_positive",
+                                                                       "confidence": "high", "summary": "s"}}
+        (self.folder / TRIAGE_NAME).write_text(json.dumps(document))
+        with patch("app.read_triage", side_effect=lambda folder, ids=None: document):
+            button = self.page("/studio/wp?view=findings").xpath("//form[@class='test-actions']//button")[0]
+            self.assertNotIn("disabled", button.attrib)
+            self.assertIn("2", text(button))
+            with patch("app.enqueue_confirmation", return_value=True) as queue:
+                self.assertEqual(self.client.post(url, data=data).status_code, 303)
+            self.assertEqual(sorted(queue.call_args.kwargs["finding_ids"]), sorted(self.ids[:2]))
 
     def test_status_endpoint_polling_and_owner(self):
         url = "/studio/wp/confirm/status"

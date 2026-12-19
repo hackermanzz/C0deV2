@@ -1,4 +1,3 @@
-{% set overview = connect_overview() %}
 {% set accounts = [
     {'id': 'codex', 'name': 'ChatGPT', 'detail': 'Codex · uses your ChatGPT plan', 'cli': 'The Codex CLI',
      'install': 'https://developers.openai.com/codex/cli'},
@@ -11,10 +10,10 @@
          data-token="{{ request_token() }}"
          data-connector="{{ 'ready' if overview.connector else 'missing' }}">
     <h2 id="connect-title">Connect accounts</h2>
-    <p class="intro">Pick a model to review with your ChatGPT or Claude subscription. <strong>Connect</strong> opens the provider's own sign-in on this computer. You only sign in once, and no API key is stored.</p>
+    <p class="intro">{% if overview.managed %}Choose Connect and follow the sign-in link here. Docker saves your CLI sign-in for future visits.{% else %}Choose Connect to sign in through the provider’s CLI on this computer.{% endif %}</p>
     <div class="connect-setup" data-connect-setup{% if overview.connector %} hidden{% endif %}>
-        <strong>One-time setup on this computer</strong>
-        <span>Open the Code Visualizer project folder and double-click <code>Install-Connector.cmd</code>. This panel updates by itself when it's ready.</span>
+        <strong>Waiting for account connections</strong>
+        <span>Check that the Docker accounts service is running. This panel retries automatically.</span>
     </div>
     {% for account in accounts %}
     {% set info = overview.accounts[account.id] %}
@@ -27,8 +26,24 @@
         <span class="connect-state" role="status" data-state="{{ 'connected' if info.models else 'waiting' }}">{{ 'Connected · ' ~ info.models|join(', ') if info.models else 'Not connected' }}</span>
         <button type="button" class="connect-action" data-connect-action{% if not overview.connector %} disabled{% endif %}>{{ 'Disconnect' if info.models else 'Connect' }}</button>
         <small class="connect-help" data-connect-help hidden></small>
+        {% if overview.managed %}
+        <div class="connect-login" data-login hidden>
+            <a target="_blank" rel="noopener noreferrer" data-login-link>Sign in with {{ account.name }} ↗</a>
+            {% if account.id == 'codex' %}
+            <small>Enter this code on the OpenAI page only if you started this sign-in here.</small>
+            <code data-device-code></code>
+            {% else %}
+            <small>After signing in, paste the one-time code from Claude here if prompted.</small>
+            <form data-return-code autocomplete="off">
+                <input type="password" aria-label="Claude sign-in code" placeholder="Claude sign-in code" autocomplete="off" required maxlength="769">
+                <button type="submit" class="connect-action">Finish sign-in</button>
+            </form>
+            {% endif %}
+        </div>
+        {% endif %}
     </div>
     {% endfor %}
+    <small role="alert" data-connect-error></small>
     <small>Anyone who can use this workbench can spend a connected plan's allowance, and the code a model reads is sent to its provider. Connect only on a trusted workstation. Local or static review stays the default until you choose a connected model for an upload. Disconnect stops serving the model here and leaves you signed in to the CLI.</small>
 </section>
 <script type="module" src="{{ url_for('static', filename='connect_panel.js') }}"></script>

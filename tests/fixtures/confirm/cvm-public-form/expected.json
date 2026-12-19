@@ -1,0 +1,92 @@
+{
+  "note": "Hand-written spec for both variants. Mirrors pickybooking 1.0.36: an anonymous form creates a booking post on every request, which must not count as evidence that it can trash a post. The finding below is a stand-in; replace entry_id with the id the scanner assigns when replaying against a real scan.",
+  "finding": {
+    "id": "F0000000000000000",
+    "class": "missing_authorization",
+    "entries": [
+      {
+        "id": "e1",
+        "kind": "wp_ajax_nopriv",
+        "hook": "wp_ajax_nopriv_cvm_book",
+        "route": null,
+        "methods": null,
+        "unauthenticated": true
+      }
+    ],
+    "sink": {
+      "path": "cvm-public-form.php",
+      "line": 23,
+      "name": "wp_trash_post"
+    }
+  },
+  "spec": {
+    "template": "wp_ajax",
+    "entry_id": "e1",
+    "role": "anonymous",
+    "action": "cvm_book",
+    "route": null,
+    "method": "POST",
+    "shortcode": null,
+    "nonce": null,
+    "params": [
+      {
+        "name": "name",
+        "value": "{{MARKER}}",
+        "location": "body"
+      },
+      {
+        "name": "replace",
+        "value": "{{POST_ID}}",
+        "location": "body"
+      }
+    ],
+    "fixtures": [
+      {
+        "kind": "create_post",
+        "name": null,
+        "key": null,
+        "value": "cvm target post",
+        "value_type": "string",
+        "status": "publish"
+      }
+    ],
+    "oracle": {
+      "kind": "state_change",
+      "compare_role": null,
+      "observe": {
+        "type": "post",
+        "name": null,
+        "key": null,
+        "expect": "removed"
+      },
+      "baseline": null
+    },
+    "rationale": "An anonymous booking names the administrator's post; the finding is real only if that post is trashed.",
+    "manual": {
+      "setup": [],
+      "steps": [
+        "Open {{SITE_URL}} in a browser.",
+        "Send the request the test plan describes."
+      ],
+      "vulnerable_if": "The marker shows the effect the finding describes.",
+      "safe_if": "The effect does not appear."
+    },
+    "screenshots": []
+  },
+  "variants": {
+    "vulnerable": {
+      "file": "vulnerable/cvm-public-form.php",
+      "expected": {
+        "result": "confirmed",
+        "reason": "oracle_observed"
+      }
+    },
+    "sanitized": {
+      "file": "sanitized/cvm-public-form.php",
+      "expected": {
+        "result": "not_reproduced",
+        "reason": "oracle_silent"
+      }
+    }
+  }
+}

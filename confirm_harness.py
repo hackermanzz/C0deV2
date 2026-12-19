@@ -6,6 +6,7 @@ and lets confirm_oracles decide. Values never enter PHP source: every wp_eval re
 payload on stdin and the PHP below is constant.
 """
 
+import base64
 import json
 import os
 import re
@@ -48,7 +49,8 @@ foreach ($p['fixtures'] as $f) {
     $row = array('kind' => $f['kind']);
     if ($f['kind'] === 'create_post' || $f['kind'] === 'create_protected_post') {
         $post = array('post_title' => 'cvm fixture', 'post_content' => $f['value'], 'post_type' => 'post',
-                      'post_status' => $f['kind'] === 'create_post' ? $f['status'] : 'publish');
+                      'post_status' => $f['kind'] === 'create_post' ? $f['status'] : 'publish',
+                      'post_author' => (int) $p['author']);
         if ($f['kind'] === 'create_protected_post') { $post['post_password'] = $f['password']; }
         $row['id'] = wp_insert_post(wp_slash($post), true);
         if (is_wp_error($row['id'])) { $row['id'] = null; } else { $row['path'] = wp_make_link_relative(get_permalink($row['id'])); }
@@ -91,19 +93,34 @@ foreach ($p['sessions'] as $s) {
 echo "@@CVM@@" . json_encode($out);
 """
 
+# Absent state is null: a missing option, array key or post. post_count counts one post type, either in one
+# status or in every live status (not trash, auto-draft or inherit), so trashing a post lowers the live count.
 PHP_OBSERVE = r"""
 $p = json_decode(stream_get_contents(STDIN), true);
 global $wpdb;
 if ($p['type'] === 'option') {
-    $v = get_option($p['name']);
+    $missing = new stdClass();
+    $v = get_option($p['name'], $missing);
+    if ($v === $missing) { $v = null; }
 } elseif ($p['type'] === 'option_key') {
     $opt = get_option($p['name']);
     $v = (is_array($opt) && array_key_exists($p['key'], $opt)) ? $opt[$p['key']] : null;
+} elseif ($p['type'] === 'post') {
+    $post = get_post((int) $p['id']);
+    $v = $post ? array('status' => $post->post_status, 'type' => $post->post_type, 'author' => (int) $post->post_author,
+                       'title' => $post->post_title, 'content_sha1' => sha1($post->post_content)) : null;
+} elseif ($p['key'] !== null) {
+    $v = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type = %s AND post_status = %s",
+                                             $p['name'], $p['key']));
 } else {
-    $v = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type <> 'revision' AND post_status <> 'auto-draft'");
+    $v = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type = %s AND post_status NOT IN ('trash', 'auto-draft', 'inherit')",
+                                             $p['name']));
 }
 echo "@@CVM@@" . json_encode(array('v' => $v));
 """
+
+
+SCRIPT_NAMES = {"fixtures": PHP_FIXTURES, "sessions": PHP_SESSIONS, "observe": PHP_OBSERVE, "scratch": PHP_SCRATCH}
 
 
 class HarnessFailure(Exception):
@@ -260,6 +277,48 @@ class Run:
         self.sessions = {}
         self.shortcode_post = None
         self.control_post = None
+        self.post_id = None
+        self.steps = []
+        self.exchanges = []
+        self.oracle_summary = None
+        self.shots = []
+
+    def eval(self, name, purpose, payload, shown=None):
+        """Run one fixed harness script with its JSON payload and record both for the transcript."""
+        step = {"script": name, "purpose": purpose, "payload": payload}
+        self.steps.append(step)
+        result = _eval_json(self.sandbox, SCRIPT_NAMES[name], payload)
+        step["result"] = shown(result) if shown else result
+        return result
+
+    def transcript(self):
+        """Everything the run used, bounded for Studio: the plan, values, scripts, steps, requests and decision."""
+        used = []
+        for step in self.steps:
+            if step["script"] not in used:
+                used.append(step["script"])
+        document = {"spec": self.spec, "values": {key: str(value) for key, value in self.marker_values.items()},
+                    "fixtures": [dict(row) for row in self.fixture_rows],
+                    "scripts": {name: SCRIPT_NAMES[name].strip() for name in used},
+                    "steps": json.loads(json.dumps(self.steps, default=str)),
+                    "requests": [dict(item) for item in self.exchanges]}
+        if self.shots:
+            document["screenshots"] = [dict(item) for item in self.shots]
+        if self.oracle_summary is not None:
+            document["oracle"] = json.loads(json.dumps(self.oracle_summary, default=str))
+        # The setup log (added by the helper) needs room too; response bodies shrink until the rest fits.
+        limit = confirm_protocol.TRANSCRIPT_LIMIT - 64 * 1024
+        shown = document
+        for cap in (confirm_protocol.TRANSCRIPT_BODY_LIMIT, 4096, 1024, 0):
+            shown = json.loads(json.dumps(document, default=str))
+            for item in shown["requests"]:
+                item["response"]["body"] = item["response"]["body"][:cap]
+                item["response"]["body_shown"] = len(item["response"]["body"])
+            if len(json.dumps(shown, separators=(",", ":"))) <= limit:
+                return shown
+        shown["steps"] = [dict(step, payload="(omitted: too large)", result="(omitted: too large)")
+                          for step in shown["steps"]]
+        return shown
 
     def observe(self, label, text):
         if len(self.observations) < confirm_protocol.MAX_OBSERVATIONS:
@@ -276,7 +335,7 @@ class Run:
             for token, values in ((self.marker, self.marker_values), (self.control_token, self.control_values)):
                 files.append({"path": values["MARKER_FILE"], "content": "CVM-FILE %s\n" % token})
         if self.uses("MARKER_FILE") or self.uses("MARKER_WRITE") or self.spec["oracle"]["kind"] == "file_write":
-            _eval_json(self.sandbox, PHP_SCRATCH, {"dir": SCRATCH_DIR, "files": files})
+            self.eval("scratch", "Create the scratch folder and the marker files", {"dir": SCRATCH_DIR, "files": files})
 
     def create_fixtures(self):
         items = []
@@ -295,12 +354,21 @@ class Run:
                               "value": shortcode_markup(self.spec["shortcode"], attributes)})
         if not items:
             return
-        rows = _eval_json(self.sandbox, PHP_FIXTURES, {"fixtures": items})
+        author = int((getattr(self.sandbox, "users", None) or {}).get("administrator") or 0)
+        rows = self.eval("fixtures", "Create the test plan's fixtures", {"fixtures": items, "author": author})
         for item, row in zip(items, rows):
             row = dict(row)
             if item.get("password"):
                 row["password"] = item["password"]
             self.fixture_rows.append(row)
+        index = confirm_protocol.observed_post(self.spec)
+        if index is not None:
+            post_id = self.fixture_rows[index].get("id") if index < len(self.fixture_rows) else None
+            if not post_id:
+                raise HarnessFailure("harness_error", "sandbox_failed", "The post fixture was not created.")
+            self.post_id = int(post_id)
+            for values in (self.marker_values, self.control_values):
+                values["POST_ID"] = str(self.post_id)
         if self.spec["template"] == "shortcode_render":
             self.control_post = (rows[-2].get("id"), rows[-2].get("path"))
             self.shortcode_post = (rows[-1].get("id"), rows[-1].get("path"))
@@ -312,6 +380,8 @@ class Run:
         roles = [spec["role"]]
         if spec["oracle"]["kind"] == "differential_content":
             roles.append(spec["oracle"]["compare_role"])
+        roles += [shot["role"] for shot in spec["screenshots"] if shot["role"] not in roles]
+        roles = list(dict.fromkeys(roles))
         send_nonce = spec.get("nonce") and self.finding.get("class") != "csrf"
         sessions = []
         for role in roles:
@@ -322,7 +392,10 @@ class Run:
                 actions.append("wp_rest")
             user = 0 if role == "anonymous" else self.sandbox.users[role]
             sessions.append({"role": role, "user": user, "actions": actions})
-        self.sessions = _eval_json(self.sandbox, PHP_SESSIONS, {"sessions": sessions})
+        self.sessions = self.eval(
+            "sessions", "Log in each role used by the test and create its nonces", {"sessions": sessions},
+            shown=lambda out: {role: {"cookies": "<redacted>", "nonces": (value or {}).get("nonces") or {}}
+                               for role, value in (out or {}).items()} if isinstance(out, dict) else out)
         for role in roles:
             entry = self.sessions.setdefault(role, {})
             for key in ("cookies", "nonces"):
@@ -335,14 +408,20 @@ class Run:
 
     # --- requests ------------------------------------------------------------------------
 
-    def send(self, label, values, role, title):
-        request = build_request(self.sandbox, self.effective_spec(), values, self.sessions[role], label,
+    def send(self, label, values, role, title, spec=None):
+        request = build_request(self.sandbox, spec or self.effective_spec(), values, self.sessions[role], label,
                                 self.control_post if values is self.control_values else self.shortcode_post)
         responses = self.sandbox.http([request])
         if not isinstance(responses, list) or len(responses) != 1 or not isinstance(responses[0], dict):
             raise HarnessFailure("harness_error", "invalid_response", "The runner returned an unexpected reply.")
         response = responses[0]
         self.sent += 1
+        body = str(response.get("body") or "")
+        self.exchanges.append({
+            "label": label, "title": title, "role": role, "request": redact(request),
+            "response": {"status": response.get("status"), "headers": dict(response.get("headers") or {}),
+                         "body": body, "body_length": len(body), "body_truncated": bool(response.get("body_truncated")),
+                         "elapsed_ms": response.get("elapsed_ms"), "error": response.get("error")}})
         self.evidence["requests/%02d-%s.json" % (self.sent, label)] = json.dumps(
             {"request": redact(request), "response": _truncate_response(response)}, indent=2, default=str)
         self.observe("%s (%s)" % (title, role), _describe(response, self.marker))
@@ -358,14 +437,91 @@ class Run:
     def control_request(self):
         return self.send("control", self.control_values, self.spec["role"], "Control request")
 
+    def baseline_request(self, overrides):
+        """The plugin's ordinary use of the same request: params overridden or omitted, control values."""
+        spec = self.effective_spec()
+        changes = {item["name"]: item["value"] for item in overrides}
+        params = [dict(param, value=changes[param["name"]]) if param["name"] in changes else param
+                  for param in spec["params"] if not (param["name"] in changes and changes[param["name"]] is None)]
+        response = self.send("baseline", self.control_values, spec["role"], "Baseline request",
+                             dict(spec, params=params))
+        if response.get("error"):
+            reason = "timeout" if "timeout" in response["error"].lower() else "sandbox_failed"
+            raise HarnessFailure("harness_error", reason, "The baseline request failed: %s" % response["error"][:200])
+        return response
+
+    # --- screenshots ---------------------------------------------------------------------
+    # Pictures for the reader; they never feed the oracle, and a failed one is recorded, not raised.
+
+    def capture(self, label, role, when, item, shown_path):
+        number = len(self.shots) + 1
+        entry = {"label": label, "role": role, "when": when, "path": shown_path, "status": None, "file": None,
+                 "error": None}
+        self.shots.append(entry)
+        try:
+            reply = self.sandbox.screenshot(dict(item, label=label, markers=[self.marker]))
+            if not isinstance(reply, dict):
+                raise ValueError("unexpected reply")
+            entry["status"] = reply.get("status")
+            entry["path"] = str(reply.get("path") or shown_path)[:300]
+            if reply.get("png") is None:
+                raise ValueError(str(reply.get("error") or "no image")[:200])
+            data = base64.b64decode(reply["png"], validate=True)
+            slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")[:40] or "page"
+            entry["file"] = "screenshots/%02d-%s.png" % (number, slug)
+            self.evidence[entry["file"]] = data
+        except Exception as error:  # A sandbox or rendering failure costs the picture, never the result.
+            entry["error"] = str(error)[:200] or type(error).__name__
+
+    def capture_pages(self, when):
+        """The spec's pages for this moment, fetched as each page's role with this run's values."""
+        for shot in self.spec["screenshots"]:
+            if shot["when"] != when:
+                continue
+            target = urllib.parse.urlsplit(expand(shot["path"], self.marker_values))
+            request = _request(shot["label"], "GET", target.path or "/", dict(urllib.parse.parse_qsl(target.query)),
+                               None, None, {}, self.sessions[shot["role"]])
+            shown = target.path + ("?" + target.query if target.query else "")
+            self.capture(shot["label"], shot["role"], when, {"request": request}, shown)
+
+    def capture_responses(self, obs):
+        """The marker (and compare) response the oracle judged, rendered when it is a web page."""
+        for key, title, role in (("marker_response", "Marker response", self.spec["role"]),
+                                 ("compare", "Compare response", (self.spec["oracle"].get("compare_role")))):
+            response = obs.get(key)
+            if not isinstance(response, dict) or response.get("error") or "text/html" not in str(
+                    (response.get("headers") or {}).get("content-type", "")).lower():
+                continue
+            label = key.split("_")[0]
+            request = next((item["request"] for item in reversed(self.exchanges) if item["label"] == label), {})
+            self.capture(title, role, "after", {"html": str(response.get("body") or "")},
+                         str(request.get("path") or "/"))
+
+    def describe_observation(self):
+        observe = self.spec["oracle"]["observe"]
+        kind = observe["type"]
+        if kind == "post_count":
+            what = "Number of %s posts %s" % (observe["name"], "with status %s" % observe["key"] if observe["key"]
+                                              else "in live statuses")
+        elif kind == "post":
+            what = "Fixture post #%s" % self.post_id
+        elif kind == "option_key":
+            what = "Option %s[%s]" % (observe["name"], observe["key"])
+        elif kind == "option":
+            what = "Option %s" % observe["name"]
+        else:
+            what = "File %s" % expand(observe.get("name") or "{{MARKER_WRITE}}", self.marker_values)
+        return "%s, expected to be %s" % (what, observe["expect"])
+
     def observe_state(self):
         observe = self.spec["oracle"]["observe"]
         if observe["type"] == "file":
             path = expand(observe.get("name") or "{{MARKER_WRITE}}", self.marker_values)
             data = self.sandbox.read_file(path)
             return None if data is None else data.decode("utf-8", "replace")
-        payload = {"type": observe["type"], "name": observe.get("name"), "key": observe.get("key")}
-        return _eval_json(self.sandbox, PHP_OBSERVE, payload)["v"]
+        payload = {"type": observe["type"], "name": observe.get("name"), "key": observe.get("key"),
+                   "id": self.post_id}
+        return self.eval("observe", "Read the watched state", payload)["v"]
 
     # --- main ----------------------------------------------------------------------------
 
@@ -382,13 +538,23 @@ class Run:
             self.observe("Fixtures", "; ".join("%s%s" % (row["kind"], " #%s" % row["id"] if row.get("id") else
                                                         " " + str(row.get("name", ""))) for row in self.fixture_rows))
         self.create_sessions()
+        # Before any request and before the watched state is read, so a page view cannot move the baseline.
+        self.capture_pages("before")
         obs = {"marker": self.marker, "control_token": self.control_token, "values": self.marker_values}
         if kind == "state_change":
+            # Only the claimed change on the watched state counts, and not when the plugin's ordinary use (the
+            # baseline, sent first) already makes it. A replay with other marker values would make the same
+            # change as the marker request, so no separate control is sent.
+            obs["expect"] = spec["oracle"]["observe"]["expect"]
+            obs["observed"] = self.describe_observation()
+            self.observe("Watched", obs["observed"])
             obs["before"] = self.observe_state()
+            baseline = spec["oracle"].get("baseline")
+            if baseline is not None:
+                obs["baseline_response"] = self.baseline_request(baseline)
+                obs["baseline_after"] = self.observe_state()
             obs["marker_response"] = self.marker_request()
             obs["after"] = self.observe_state()
-            if confirm_protocol.PLACEHOLDER.search(json.dumps(spec["params"])):
-                obs["control"] = self.control_request()
         else:
             # Without a placeholder in the request the control would be the marker request again, so it could
             # not tell the two apart; the marker then lives only in fixture content and the compare role checks it.
@@ -416,10 +582,13 @@ class Run:
                 data = self.sandbox.read_file(PROBE_LOG)
                 obs["probe_log"] = (data or b"").decode("utf-8", "replace")
         decision = confirm_oracles.decide(kind, obs)
-        self.evidence["oracle.json"] = json.dumps(confirm_oracles.summarize(kind, obs, decision), indent=2,
-                                                  default=str)
+        self.oracle_summary = confirm_oracles.summarize(kind, obs, decision)
+        self.evidence["oracle.json"] = json.dumps(self.oracle_summary, indent=2, default=str)
         self.observe("Oracle %s" % kind, decision[2])
         self.collect_logs()
+        # After the decision, so nothing captured here can change it.
+        self.capture_responses(obs)
+        self.capture_pages("after")
         return decision
 
     def collect_logs(self):
@@ -433,9 +602,18 @@ class Run:
 
 
 def _outcome(result, reason, detail, run):
+    transcript = None
+    if run is not None:
+        try:
+            transcript = run.transcript()
+        except (TypeError, ValueError, KeyError):
+            transcript = None
+    evidence = dict(run.evidence) if run else {}
+    if transcript is not None:
+        evidence["transcript.json"] = json.dumps(transcript, indent=2)
     return {"result": result, "reason": reason, "detail": str(detail)[:confirm_protocol.LIMITS["detail"]],
             "observations": run.observations[:confirm_protocol.MAX_OBSERVATIONS] if run else [],
-            "evidence": run.evidence if run else {}}
+            "evidence": evidence, "transcript": transcript}
 
 
 def run_test(sandbox, spec, finding, run_id):

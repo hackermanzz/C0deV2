@@ -4,12 +4,15 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 import zipfile
 
 import confirm_environment as ce
 import confirm_sandbox as cs
 import connect_confirm as cc
+from confirm_link import ConfirmLink, send_request
 from confirm_protocol import validate_result
 
 HEADER = "<?php\n/* Plugin Name: Demo\nVersion: 1.0\nTested up to: 6.8 */\nadd_action('wp_ajax_nopriv_x', 'f');\n"
@@ -32,7 +35,8 @@ def spec():
             "method": "POST", "shortcode": None, "nonce": None,
             "params": [{"name": "q", "value": "{{MARKER}}", "location": "body"}], "fixtures": [],
             "oracle": {"kind": "differential_content", "compare_role": "administrator", "observe": None},
-            "rationale": "Anonymous reaches the handler."}
+            "rationale": "Anonymous reaches the handler.",
+         "manual": {"setup": [], "steps": ["Open {{SITE_URL}}.", "Send the request."], "vulnerable_if": "The marker appears.", "safe_if": "It does not."}, "screenshots": []}
 
 
 def request(data, **over):
@@ -180,45 +184,49 @@ class HelperTests(unittest.TestCase):
         self.assertIsNotNone(cc.safe_relative("requests/01.json"))
 
 
-class FakeProc:
-    def __init__(self, lines):
-        self.stdout = io.BytesIO(b"".join(lines))
-        self.stdin = io.BytesIO()
-        self.written = self.stdin
+class UploadTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name) / REVISION
+        self.folder.mkdir()
 
-    def __enter__(self):
-        return self
+    def test_reads_the_retained_upload_from_the_revisions_volume(self):
+        data = archive()
+        (self.folder / "demo.zip").write_bytes(data)
+        self.assertEqual(cc.read_upload(request(data), self.tmp.name), data)
 
-    def __exit__(self, *exc):
-        return False
-
-    def wait(self, timeout=None):
-        return 0
-
-    def poll(self):
-        return 0
+    def test_missing_empty_and_oversized_uploads_are_harness_errors(self):
+        data = archive()
+        with self.assertRaises(cc.Outcome):
+            cc.read_upload(request(data), self.tmp.name)
+        (self.folder / "demo.zip").write_bytes(b"")
+        with self.assertRaises(cc.Outcome):
+            cc.read_upload(request(data), self.tmp.name)
+        (self.folder / "demo.zip").write_bytes(b"x" * 11)
+        with patch("connect_confirm.MAX_ARCHIVE", 10), self.assertRaises(cc.Outcome) as caught:
+            cc.read_upload(request(data), self.tmp.name)
+        self.assertIn("size limit", caught.exception.detail)
 
 
 class LinkTests(unittest.TestCase):
-    def test_status_and_run_replies(self):
+    def test_status_and_run_over_the_service_socket(self):
         data = archive()
-        lines = [b'"status"\n',
-                 json.dumps({"kind": "run", "request": request(data, archive_sha256="0" * 64)}).encode() + b"\n",
-                 b'{"kind":"nope"}\n']
-        proc = FakeProc(lines)
         helper = cc.Helper(root=tempfile.gettempdir(), fetch=lambda r: data, prepare=lambda h: ENV,
                            harness_loader=lambda: Harness, sandbox_factory=FakeBox)
-        original = cc.subprocess.Popen
-        cc.subprocess.Popen = lambda *a, **k: proc
-        try:
-            self.assertEqual(cc.serve(helper, "broker", out=lambda m: None), 0)
-        finally:
-            cc.subprocess.Popen = original
-        replies = [json.loads(line) for line in proc.written.getvalue().splitlines()]
-        self.assertEqual(replies[0], {"helper": "connect_confirm", "version": 1})
-        self.assertEqual(replies[1]["reason"], "digest_mismatch")
-        validate_result(replies[1], RUN_ID)
-        self.assertIsNone(replies[2])
+        with tempfile.TemporaryDirectory() as folder:
+            address = os.path.join(folder, "confirm.sock")
+            with ConfirmLink(helper, address) as link:
+                threading.Thread(target=link.serve_forever, daemon=True).start()
+                try:
+                    self.assertEqual(send_request("status", address=address, timeout=5),
+                                     {"helper": "connect_confirm", "version": 1})
+                    reply = send_request({"kind": "run", "request": request(data, archive_sha256="0" * 64)},
+                                         address=address, timeout=30)
+                finally:
+                    link.shutdown()
+        self.assertEqual(reply["reason"], "digest_mismatch")
+        validate_result(reply, RUN_ID)
 
 
 if __name__ == "__main__":

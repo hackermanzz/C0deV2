@@ -19,12 +19,36 @@ def verify(browser, base, screenshots, local=False):
     def capture(view):
         if screenshots:
             screenshots.mkdir(exist_ok=True, parents=True)
-            page.screenshot(path=screenshots / f"studio-{view}.png", full_page=True)
+            page.screenshot(path=screenshots / f"studio-{view}.png", full_page=True, animations="disabled")
+
+    def open_view(view):
+        if view not in ("Source", "Notes", "Findings"):
+            page.locator(".more summary").click()
+        page.get_by_role("link", name=view, exact=True).click()
+        expect(page.locator(".tabs [aria-current]")).to_have_text(view)
+
+    def set_theme(name):
+        page.get_by_role("button", name="Settings").click()
+        page.locator("#palette").select_option(name)
+        page.locator("#settings [data-close]").click()
 
     def complete():
         page.wait_for_url("**/studio/*")
         revisions.append(urlsplit(page.url).path.split("/")[-1])
         assert stranger.request.get(page.url).status == 403
+        expect(page.locator(".work")).to_have_attribute("data-mode", "findings")
+        expect(page.locator(".inspector")).to_be_hidden()
+        capture("list" if len(revisions) == 1 else "resubmitted")
+        page.set_viewport_size({"width": 320, "height": 740})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.set_viewport_size({"width": 1376, "height": 850})
+        if page.locator("#finding-list .finding-title").count():
+            page.locator("#finding-list .finding-title").first.click()
+            expect(page.locator(".detail-sheet")).to_be_visible()
+            capture("drawer")
+            page.keyboard.press("Escape")
+            expect(page.locator(".detail-sheet")).to_have_count(0)
+        open_view("Source")
         expect(page.locator("mark")).to_be_visible()
 
     try:
@@ -40,7 +64,7 @@ def verify(browser, base, screenshots, local=False):
         page.get_by_role("button", name="Wrap").click()
         expect(page.locator("#wrap")).to_have_attribute("aria-pressed", "true")
         for view in ("Source", "Blocks", "Calls"):
-            page.get_by_role("link", name=view, exact=True).click()
+            open_view(view)
             expect(page.locator(".inspector h2")).to_have_text("greeting")
             expect(page.locator(".tabs [aria-current]")).to_have_text(view)
             assert not page.locator("object,iframe,canvas").count()
@@ -51,14 +75,14 @@ def verify(browser, base, screenshots, local=False):
         expect(page.locator(".neighbor")).to_have_text(["home", "welcome"])
         page.get_by_role("link", name="Call site · L5").click()
         expect(page.locator("mark")).to_have_text("welcome")
-        page.get_by_role("link", name="Blocks", exact=True).click()
+        open_view("Blocks")
         expect(page.locator(".origin")).to_contain_text("return welcome($name);")
         page.get_by_role("link", name="Entry block").click()
         expect(page.locator(".branch-tag")).to_have_text(["From 0 · True", "From 0 · False"])
         page.locator(".branch a").last.click()
         page.get_by_role("link", name="View in source").click()
         expect(page.locator("mark")).to_contain_text("Hello, guest")
-        page.get_by_role("link", name="Flow", exact=True).click()
+        open_view("Flow")
         expect(page.locator(".guide .notice")).to_contain_text("No recorded path matched")
         expect(page.locator("mark")).to_contain_text("$_GET")
         page.locator(".steps a").last.click()
@@ -68,8 +92,8 @@ def verify(browser, base, screenshots, local=False):
         page.get_by_role("button", name="Save note").click()
         expect(page.locator(".saved-notes")).to_contain_text("Check the title format.")
         expect(page.locator("mark")).to_contain_text("echo $title")
-        page.locator("#palette").select_option("slate")
-        page.get_by_role("link", name="Matrix", exact=True).click()
+        set_theme("slate")
+        open_view("Matrix")
         expect(page.locator("#palette")).to_have_value("slate")
         expect(page.locator("html")).to_have_attribute("data-theme", "slate")
         page.locator(".cell.known").click()
@@ -77,19 +101,37 @@ def verify(browser, base, screenshots, local=False):
         expect(page.locator("#sites")).to_contain_text("Greeting.php:5")
         capture("matrix")
         for tab in ("Source", "Blocks", "Calls", "Flow", "Matrix"):
-            page.get_by_role("link", name=tab, exact=True).click()
+            open_view(tab)
             page.set_viewport_size({"width": 390, "height": 844})
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             page.set_viewport_size({"width": 1376, "height": 850})
-        page.locator("#palette").select_option("sage")
-        page.get_by_role("link", name="Source", exact=True).click()
+        set_theme("sage")
+        open_view("Source")
         page.get_by_role("searchbox").fill("welcome")
         page.get_by_role("searchbox").press("Enter")
         expect(page.locator(".tree-row").filter(has_text="welcome")).to_have_count(1)
         page.locator(".tree-row").filter(has_text="welcome").click()
         expect(page.locator(".inspector h2")).to_have_text("welcome")
 
+        open_view("Notes")
+        expect(page.locator(".notebook article")).to_contain_text("Check the title format.")
+        page.get_by_label("Project notebook").fill("Confirm the updated greeting.")
+        page.get_by_role("button", name="Save notebook").click()
+        expect(page.locator(".note-save small")).to_have_text("Saved")
         page.goto(base + "/")
+        expect(page.get_by_label("Project notebook")).to_have_value("Confirm the updated greeting.")
+        reopened = owner.new_page()
+        reopened.goto(base + "/studio")
+        expect(reopened.get_by_label("Project notebook")).to_have_value("Confirm the updated greeting.")
+        reopened.close()
+        capture("notes")
+        page.locator(".switch-project").click()
+        expect(page.locator("#project-picker[open] a[data-project]")).to_have_count(1)
+        page.keyboard.press("Escape")
+        page.get_by_role("button", name="New review").click()
+        expect(page.locator("#new-review")).to_be_visible()
+        page.keyboard.press("Escape")
+        page.goto(base + "/#projects")
         page.get_by_role("link", name="Resubmit", exact=True).click()
         expect(page.get_by_role("heading", name="Submit a new revision")).to_be_visible()
         page.locator("#project-file").set_input_files({
@@ -103,7 +145,7 @@ def verify(browser, base, screenshots, local=False):
         expect(page.locator("mark")).to_have_text("$_GET")
         page.get_by_role("link", name="Classic graph").click()
         expect(page.locator("object#svgFrame")).to_be_visible()
-        page.goto(base + "/")
+        page.goto(base + "/#projects")
         expect(page.locator(".project")).to_have_count(2)
         page.once("dialog", lambda dialog: dialog.accept())
         page.locator(".project").filter(has_text="Owned").get_by_role("button", name="Delete").click()
@@ -111,6 +153,7 @@ def verify(browser, base, screenshots, local=False):
         assert owner.request.get(f"{base}/studio/{revisions[-1]}").status == 403
         revisions.pop()
         if local:
+            page.get_by_role("button", name="New review").click()
             page.locator("#project-file").set_input_files({
                 "name": "Draft.php", "mimeType": "text/plain",
                 "buffer": b"<?php\n$label = $_SERVER['HTTP_X_LABEL'];\n$body = file_get_contents('php://input');\n",
@@ -126,8 +169,8 @@ def verify(browser, base, screenshots, local=False):
             expect(page.locator("mark")).to_have_text("$_SERVER['HTTP_X_LABEL']")
             print(f"Local review verified, draft preserved. Observed pending state: {bool(pending)}")
         assert not errors, errors
-        print(f"Chrome {browser.version}: Studio default, all five views, saved step note, theme persistence,"
-              " mobile widths, scope search, owner isolation and classic SVG resubmit passed.")
+        print(f"Chrome {browser.version}: Studio navigation, review dialog, notebook, code notes, resume,"
+              " themes, mobile widths, search, owner isolation and classic SVG resubmit passed.")
     finally:
         for name in revisions:
             reply = owner.request.post(f"{base}/delete_file/{name}", headers={"X-Codevisor-Request-Token": token},

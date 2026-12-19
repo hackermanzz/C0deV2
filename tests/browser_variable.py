@@ -49,6 +49,7 @@ function showCaption($label) {
     page.wait_for_url("**/studio/*", timeout=30000)
     revision = urlsplit(page.url).path.split("/")[-1]
     try:
+        page.locator(".tabs").get_by_role("link", name="Source", exact=True).click()
         if shots:
             shots.mkdir(parents=True, exist_ok=True)
         expect(page.locator(".handling-status")).to_have_text("Filter observed")
@@ -128,6 +129,7 @@ function showCaption($label) {
         expect(source.locator(".active")).to_contain_text("echo $label")
         page.go_back()
         expect(graph).to_have_count(10)
+        page.locator(".more summary").click()
         page.get_by_role("link", name="Security", exact=True).click()
         expect(page.locator(".control-row")).to_have_count(2)
         expect(page.locator(".wrapper-link")).to_contain_text("Contact::clean")

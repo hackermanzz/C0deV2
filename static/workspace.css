@@ -1,0 +1,143 @@
+/* Studio chrome and reader use the same theme preference as the classic views. */
+html:root {
+    --ink:#1f2328; --muted:#59636e; --line:#d1d9e0; --teal:#0969da;
+    --panel:#f6f8fa; --wash:#eef4fb; --paper:#fff; --canvas:#fff; --field:#fff;
+    --rust:#b62324; --amber:#875800; --positive:#1a7f37; --action:#1f883d;
+    --depth:#1f232826; --shade:#1f23284d; --underline:#fd8c73;
+}
+html:root[data-theme="slate"] {
+    --ink:#e6edf3; --muted:#a0acba; --line:#343c46; --teal:#79b8ff;
+    --panel:#161b22; --wash:#182334; --paper:#0d1117; --canvas:#0d1117; --field:#0d1117;
+    --rust:#ff9994; --amber:#f2cc60; --positive:#57d878; --action:#238636;
+    --depth:#0008; --shade:#0104098c; --underline:#f78166;
+}
+body { font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif }
+h1 { font-size:24px }
+h2 { font-size:19px }
+button,select { border-radius:6px }
+button:hover { background:var(--wash) }
+button.primary { font-size:13px; padding:7px 12px; color:white; background:var(--action); gap:6px; white-space:nowrap; border:1px solid #1b1f2426 }
+button.primary:hover { background:#187334 }
+button.primary .ico,.studio-bar .ico { width:16px; height:16px }
+.work { width:100%; margin:0 }
+.studio-bar,.identity,.studio-logo,.switch-project,.bar-actions,.dialog-title,.note-save {
+    display:flex; align-items:center; gap:8px; min-width:0;
+}
+.studio-bar {
+    position:relative; z-index:4; flex:none; justify-content:space-between; background:var(--panel);
+    border-bottom:1px solid var(--line); min-height:62px; padding:0 clamp(14px,2vw,36px);
+}
+.studio-logo { color:var(--ink); font-size:16px; letter-spacing:-.4px; flex:none }
+.studio-logo .ico { color:var(--paper); background:var(--ink); width:31px; height:31px; padding:5px; border-radius:9px }
+.switch-project { font-weight:600; padding:7px; max-width:clamp(140px,21vw,340px) }
+.switch-project span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.switch-project:before { content:"/"; font-size:17px; color:var(--muted); font-weight:400; margin-right:5px }
+.bar-actions { flex:none }
+.bar-actions button:not(.primary),[data-close] { display:flex; padding:8px; color:var(--muted); border:0; background:none }
+.bar-actions button:hover:not(.primary),[data-close]:hover { background:var(--wash); color:var(--ink) }
+.bar-actions [data-panel=settings] .ico { width:19px; height:19px }
+.studio-bar .tabs { position:static; background:none; padding:0; flex:none; gap:2px; border:0; flex-wrap:nowrap; align-self:stretch }
+.tabs>a,.more>summary { display:flex; align-items:center; gap:7px; padding:0 11px; font-size:14px; height:100%; font-weight:500; color:var(--muted); border-bottom:3px solid transparent; padding-top:3px }
+.tabs>a[aria-current],.more:has([aria-current])>summary { color:var(--ink); border-color:var(--underline); font-weight:600 }
+.tabs a:hover,.more summary:hover,.more[open] summary { background:var(--wash); text-decoration:none }
+.more { position:relative; height:100% }
+.more summary::-webkit-details-marker { display:none }
+.more-links { position:absolute; top:calc(100% + 4px); right:0; background:var(--paper); border:1px solid var(--line); box-shadow:0 6px 18px var(--depth); border-radius:9px; padding:6px; width:194px }
+.more-links a,#project-picker a { display:flex; align-items:center; gap:10px; padding:8px 10px; border:0; font-weight:500; font-size:14px; border-radius:6px; color:var(--ink) }
+.more-links a[aria-current],#project-picker a:hover { background:var(--wash); text-decoration:none }
+.more-links a:last-child,#project-picker a:last-child { margin-top:4px; border-top:1px solid var(--line); border-radius:0 }
+.work .desk { border:0; border-radius:0; box-shadow:none }
+.work .inspector[hidden] { display:none }
+.home,.notebook { width:min(960px,92%); margin:32px auto; overflow-wrap:anywhere }
+.projects { padding:18px 22px; border-radius:8px; margin:20px 0 }
+.projects .project { padding:16px 0 }
+.project>a { color:var(--ink); font-size:15px }
+.project nav a { color:var(--muted) }
+.projects .project:last-child { padding-bottom:0 }
+.notebook form { display:grid; gap:10px; margin:24px auto }
+.notebook label { font-weight:600 }
+.notebook textarea { resize:vertical; padding:13px; border:1px solid var(--line); border-radius:7px; font:inherit; width:100% }
+.note-save { justify-content:flex-end }
+.notebook article { padding:14px 0; border-top:1px solid var(--line) }
+.notebook article p { white-space:pre-wrap; margin:7px 0; color:var(--ink) }
+.notebook .tool { margin-top:12px }
+dialog { color:var(--ink); background:var(--paper); border:1px solid var(--line); box-shadow:0 8px 32px var(--depth); overscroll-behavior:contain }
+dialog::backdrop { background:var(--shade) }
+body:has(dialog[open]) { overflow:hidden }
+.studio-dialog { padding:22px; border-radius:12px; width:min(450px,94%); max-width:94%; max-height:92dvh; overflow-wrap:anywhere }
+.dialog-title { justify-content:space-between; margin-bottom:16px }
+.studio-dialog .upload { padding:0; border:0; box-shadow:none }
+.studio-dialog .drop { min-height:132px; border-color:var(--muted) }
+.studio-dialog .upload .primary { margin-top:16px; min-height:36px }
+#settings { width:min(660px,94%) }
+#settings .connect { padding:15px 0 0; border:0; border-top:1px solid var(--line); border-radius:0; box-shadow:none }
+#settings .intro { font-size:14px }
+#settings #palette { margin-left:16px; padding:6px 12px; border:1px solid var(--line); color:var(--ink); background:var(--field) }
+.sample-link { text-align:center; margin-top:10px }
+#open-sample { color:var(--teal); font-weight:600; padding:6px 12px }
+#new-review #progress { position:static; margin:14px 0 0; padding:10px; background:var(--panel); color:var(--ink); border-radius:6px }
+.work[data-mode=findings] .desk { grid-template-columns:clamp(200px,19vw,300px) minmax(0,1fr) }
+.work.tree-collapsed[data-mode=findings] .desk { grid-template-columns:minmax(0,1fr) }
+.guide.findings { width:min(100%,1240px); margin:auto; padding:26px clamp(16px,3.5vw,50px); background:var(--paper); border:0 }
+.findings-head h2 { font-size:24px }
+.findings-head .count { vertical-align:middle; font:600 13px/1.5 "Segoe UI",sans-serif; padding:2px 7px; border-radius:12px; background:var(--panel) }
+.findings-head { align-items:baseline }
+.report-actions { margin-left:auto; max-width:100% }
+.report-actions summary { display:flex; align-items:center; gap:6px; font-weight:600; width:fit-content; margin-left:auto; padding:6px 10px; background:var(--panel); border:1px solid var(--line); border-radius:6px; font-size:13px }
+.report-actions[open] { flex-basis:100% }
+.report-actions .findings-toolbar { margin-top:10px }
+.report-extra,.findings .filters { border:0; margin:6px 12px 6px 0; padding:0; color:var(--muted) }
+.report-extra:not([open]),.filters:not([open]) { display:inline-block }
+.report-extra summary,.findings .filters summary { padding:6px; color:var(--muted); font-weight:500 }
+.findings-summary,.check-first { margin:8px 0; border:1px solid var(--line); color:var(--ink); background:var(--panel) }
+#finding-list { border:1px solid var(--line); border-radius:8px; overflow:hidden; margin-top:6px }
+#finding-list>p { padding:8px 16px; color:var(--muted) }
+.finding-group { padding:12px 18px; margin:0; background:var(--panel); color:var(--muted); font-size:13px }
+#finding-list .finding-row { border:0; margin:0; border-top:1px solid var(--line); background:var(--paper); border-radius:0; padding:15px 18px; grid-template-columns:18px minmax(0,1fr); gap:12px }
+#finding-list .finding-row:before { content:""; border:2px solid var(--positive); width:12px; height:12px; border-radius:50%; margin-top:4px; background:radial-gradient(var(--positive) 2px,transparent 2.5px) }
+#finding-list .finding-row.viewed:before { border-color:var(--muted); background:none }
+#finding-list .finding-row:hover,#finding-list .finding-row[aria-current] { background:var(--wash); box-shadow:none }
+#finding-list .priority { display:none }
+#finding-list .finding-body { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px 12px; align-items:start }
+#finding-list .finding-title { color:var(--ink); font-size:15px }
+#finding-list .finding-row:hover .finding-title { color:var(--teal) }
+#finding-list .row-meta { justify-content:flex-end; max-width:30vw; font-size:12px }
+#finding-list .row-path { grid-column:1/-1 }
+#finding-list .row-path a { color:var(--muted); font-weight:400 }
+#finding-list .sev { border-radius:24px; font:600 12px/1.5 "Segoe UI",sans-serif; text-transform:capitalize; padding:1px 8px; background:color-mix(in srgb,currentColor 8%,var(--paper)); border-color:color-mix(in srgb,currentColor 28%,var(--paper)) }
+.detail-sheet { position:fixed; margin:0 0 0 auto; height:100dvh; width:min(100%,clamp(445px,40vw,640px)); max-width:100%; max-height:none; padding:0; overflow:hidden; border:0; border-left:1px solid var(--line) }
+.work[data-mode=findings] .detail-sheet .inspector { display:block; height:100%; max-height:none; padding:0; border:0; overflow:auto; overscroll-behavior:contain }
+.detail-sheet .finding-detail { padding:0 20px 28px; border:0; border-radius:0; background:var(--paper) }
+.detail-sheet .finding-nav { top:0; background:var(--paper); padding:14px 0; border-bottom:1px solid var(--line); margin-bottom:16px }
+.detail-sheet .finding-detail h3 { font-size:19px }
+@media(prefers-reduced-motion:no-preference) {
+    .detail-sheet[open] { animation:slide-in .18s ease-out }
+    @keyframes slide-in { from { transform:translateX(100%) } }
+}
+@media(max-width:1050px) {
+    .studio-logo span,.switch-project:before { display:none }
+    .tabs>a,.more>summary { padding-inline:8px }
+}
+@media(max-width:850px) {
+    .studio-bar { flex-wrap:wrap; padding:10px 12px 0; gap:5px }
+    .studio-bar:not(:has(.tabs)) { padding-bottom:10px }
+    .studio-bar .tabs { order:3; flex:1 0 100%; height:45px; justify-content:space-around }
+    .switch-project { max-width:calc(100vw - 266px) }
+    .work[data-mode=findings] .desk { grid-template-columns:minmax(0,1fr) }
+    #finding-list .finding-body { display:flex; flex-direction:column; min-width:0 }
+    #finding-list .row-meta { justify-content:flex-start; max-width:100% }
+    #finding-list .row-path { max-width:100% }
+}
+@media(max-width:560px) {
+    .studio-bar { padding-inline:8px }
+    .bar-actions,.identity { gap:2px }
+    .bar-actions button.primary { padding:7px }
+    .switch-project { max-width:calc(100vw - 218px); padding:5px }
+    .studio-bar button.primary .ico { display:none }
+    .tabs>a,.more>summary { font-size:13px; padding-inline:6px }
+    .guide.findings { padding:18px 10px }
+    #finding-list .finding-row { padding:13px 10px; gap:8px }
+    .studio-dialog { padding:16px }
+    .notebook,.home { margin:18px auto }
+    .projects { padding:14px }
+}

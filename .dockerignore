@@ -3,6 +3,10 @@
 !requirements.txt
 !docker/
 !docker/*.sh
+!docker/confirm/
+!docker/confirm/**
+!Dockerfile.confirm-wp
+!Dockerfile.confirm-runner
 !static/
 !static/**
 !templates/

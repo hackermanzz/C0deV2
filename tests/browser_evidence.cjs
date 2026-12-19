@@ -13,15 +13,18 @@ async function check(browser) {
     await owner.route("**/*", route => new URL(route.request().url()).origin === base.origin
         ? route.continue() : route.abort());
     async function sample() {
-        await page.goto(base.href);
+        await page.goto(base.href + "#new-review");
         await page.locator("#open-sample").click();
         await page.waitForURL("**/studio/*");
-        return page.url();
+        return page.url().split("?")[0];
     }
     const earlier = await sample();
     const other = await sample();
     assert.notEqual(earlier, other);
     await page.goto(earlier + "?view=findings");
+    await page.getByRole("button", {name: "Settings"}).click();
+    await page.locator("#palette").selectOption("slate");
+    await page.locator("#settings [data-close]").click();
     await page.locator("#finding-list .finding-title").first().click();
     const panel = page.locator("#finding-evidence");
     const form = panel.locator("form");
@@ -38,7 +41,7 @@ async function check(browser) {
     await panel.locator(".observation").waitFor();
     assert.match(await panel.innerText(), /Under review[\s\S]*Passed · Layout QA 5/);
     await page.setViewportSize({width: 390, height: 844});
-    await page.locator("#palette").selectOption("slate");
+    assert.equal(await page.locator("html").getAttribute("data-theme"), "slate");
     await panel.locator(".add-evidence summary").click();
     await form.locator("[name=decision]").selectOption("fixed");
     await form.locator("[name=revision]").selectOption({index: 1});

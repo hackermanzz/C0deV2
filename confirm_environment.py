@@ -1,11 +1,13 @@
-"""Version resolution and image preparation for dynamic confirmation (stdlib only, host side).
+"""Version resolution and image preparation for dynamic confirmation (stdlib only).
 
 Builds and pulls happen here, before any sandbox exists: the sandbox itself has no network.
 """
 
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -13,7 +15,21 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 NEWEST_LINE = "7.2"
 RECOMMENDED_PHP = "8.3"
 MARIADB_IMAGE = "mariadb:11.4"
-RUNNER_TAG = "codevisor-confirm-runner:local"
+
+
+def _runner_tag():
+    """The runner image is tagged by its script's and Dockerfile's content, so a changed runner is rebuilt."""
+    digest = hashlib.sha256()
+    try:
+        for name in ("confirm_runner.py", "Dockerfile.confirm-runner"):
+            with open(os.path.join(ROOT, name), "rb") as handle:
+                digest.update(handle.read())
+    except OSError:
+        return "codevisor-confirm-runner:local"
+    return "codevisor-confirm-runner:" + digest.hexdigest()[:12]
+
+
+RUNNER_TAG = _runner_tag()
 WP_TAG = "codevisor-confirm-wp:%s-php%s"
 WP_DOCKERFILE = os.path.join(ROOT, "Dockerfile.confirm-wp")
 RUNNER_DOCKERFILE = os.path.join(ROOT, "Dockerfile.confirm-runner")
@@ -134,7 +150,10 @@ def build_wp_image(line, php, runner=run_docker, rebuild=False):
 def build_runner_image(runner=run_docker, rebuild=False):
     if not rebuild and image_id(RUNNER_TAG, runner):
         return RUNNER_TAG
-    code, _, err = runner(["build", "-f", RUNNER_DOCKERFILE, "-t", RUNNER_TAG, ROOT], timeout=900)
+    # Only the runner script is sent, never the project folder (it holds the evidence of earlier runs).
+    with tempfile.TemporaryDirectory(prefix="codevisor-confirm-ctx-") as context:
+        shutil.copyfile(os.path.join(ROOT, "confirm_runner.py"), os.path.join(context, "confirm_runner.py"))
+        code, _, err = runner(["build", "-f", RUNNER_DOCKERFILE, "-t", RUNNER_TAG, context], timeout=900)
     if code != 0:
         raise BuildError("Runner image build failed: " + err.strip()[-300:])
     return RUNNER_TAG

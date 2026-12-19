@@ -21,9 +21,10 @@ from redis import RedisError
 
 from automatic_review import UnixModelConnection
 from confirm_protocol import (LIMITS, ARCHIVE_NAME, AUTO_LIMIT, CONFIRM_MAX_RESPONSE, CONFIRM_NAME, CONFIRM_TIMEOUT,
-                              SHA256, SPEC_ATTEMPTS, SPEC_MAX_RESPONSE, SPEC_TIMEOUT, UPLOAD_NAME, finding_digest,
-                              is_testable, make_result, oracles_for, spec_request, testable_entries,
-                              validate_run_request, validate_result, validate_spec)
+                              SANDBOXES_NAME, SHA256, SPEC_ATTEMPTS, SPEC_MAX_RESPONSE, SPEC_TIMEOUT,
+                              TRANSCRIPT_FILE_LIMIT, TRANSCRIPT_NAME, UPLOAD_NAME, finding_digest, is_testable,
+                              make_result, oracles_for, spec_request, testable_entries, validate_run_request,
+                              validate_result, validate_spec)
 from explorer_artifacts import FINDINGS_NAME
 from finding_triage import read_triage
 from review_protocol import CLAUDE_CODE_PROVIDERS
@@ -34,6 +35,9 @@ CONFIRM_PROVIDERS = CLAUDE_CODE_PROVIDERS
 AUTO_VERDICTS = ("likely_true_positive", "needs_human")
 PER_FINDING_SECONDS = SPEC_ATTEMPTS * (SPEC_TIMEOUT + CONFIRM_TIMEOUT + 120)
 RETRY_DELAY = 3.0
+# Studio's button asks the workstation connector to start the sandbox helper; give it time to link up.
+HELPER_WAIT = 90.0
+HELPER_POLL = 3.0
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 ACTIVE_JOBS = {"queued", "started", "deferred", "scheduled"}
 log = logging.getLogger(__name__)
@@ -118,6 +122,37 @@ class _Run:
         self.job = {"state": "running", "provider": provider, "model": model, "job": job, "started": time.time(),
                     "finished": None, "requested": 0, "done": 0, "failed": 0, "trigger": trigger}
         self.helper = {"connected": False}
+        self.keep = False
+        self.previous_sandbox = {}
+
+    def record_transcript(self, ident, attempt, run_id, model, outcome):
+        """Save what this attempt ran (plan, scripts, payloads, requests) for the owner to check."""
+        transcript = outcome.get("transcript")
+        entry = {"attempt": attempt, "run_id": run_id, "model": model, "result": outcome["result"],
+                 "reason": outcome["reason"], "detail": str(outcome.get("rejection") or outcome.get("detail") or "")[:500],
+                 "evidence_path": outcome.get("evidence_path"),
+                 "transcript": transcript if isinstance(transcript, dict) else None}
+
+        def build(path):
+            found = read_transcripts(path.parent)
+            previous = found.get(ident) if isinstance(found.get(ident), dict) else {}
+            attempts = [item for item in previous.get("attempts", []) if isinstance(item, dict)] \
+                if attempt > 1 else []
+            found[ident] = {"updated": time.time(), "attempts": [*attempts, entry][-SPEC_ATTEMPTS:]}
+            document = {"schema": 1, "findings": found}
+            data = json.dumps(document, separators=(",", ":")).encode("utf-8")
+            # Oldest findings' transcripts go first when the file grows too large.
+            for oldest in sorted((key for key in found if key != ident), key=lambda key: found[key].get("updated", 0)):
+                if len(data) <= TRANSCRIPT_FILE_LIMIT:
+                    break
+                del found[oldest]
+                data = json.dumps(document, separators=(",", ":")).encode("utf-8")
+            return data if len(data) <= TRANSCRIPT_FILE_LIMIT else None
+
+        try:
+            self.store.update_private_artifact(self.folder.name, self.owner, TRANSCRIPT_NAME, build)
+        except (OSError, ValueError, PermissionError) as error:
+            log.warning("Could not save the test transcript (%s)", type(error).__name__)
 
     def persist(self):
         document = {"schema": 1, "report_digest": self.digest, "job": self.job, "helper": self.helper,
@@ -142,6 +177,7 @@ class _Run:
         self.findings[ident] = {"state": state, "result": None, "reason": None, "detail": "", "attempts": 0,
                                 "rejections": [], "spec": None, "environment": None, "observations": [],
                                 "evidence_path": None, "run_id": None, "duration_ms": None,
+                                "sandbox": None,
                                 "model": self.job["model"], "updated": time.time(), **fields}
 
     def finish(self, ident, result, reason, detail="", **fields):
@@ -169,6 +205,12 @@ def confirm_findings(folder, owner, provider, model, finding_ids=None, trigger="
     if not selected:
         return "done"
     run.job["requested"] = len(selected)
+    run.keep = trigger == "manual" and finding_ids is not None and len(selected) == 1
+    closed = read_closed_sandboxes(folder)
+    for ident in selected:
+        sandbox = (run.findings.get(ident) or {}).get("sandbox")
+        if isinstance(sandbox, dict) and sandbox.get("state") == "open" and sandbox.get("run_id") not in closed:
+            run.previous_sandbox[ident] = sandbox["run_id"]
     for ident in selected:
         run.mark(ident, "queued")
     final = _execute(run, selected, socket_path, provider, model)
@@ -180,6 +222,16 @@ def confirm_findings(folder, owner, provider, model, finding_ids=None, trigger="
     return final
 
 
+def _wait_for_helper(socket_path, seconds):
+    deadline = time.monotonic() + seconds
+    while True:
+        if helper_connected(socket_path):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(HELPER_POLL, max(0.0, deadline - time.monotonic())))
+
+
 def _execute(run, selected, socket_path, provider, model):
     if not socket_path:
         for ident in selected:
@@ -189,6 +241,7 @@ def _execute(run, selected, socket_path, provider, model):
     if not run.save():
         return "stale"
     make = None
+    waited = False
     for index, ident in enumerate(selected):
         if not run.store.can_prepare_explorer(run.folder.name, run.owner):
             return "stale"
@@ -206,6 +259,10 @@ def _execute(run, selected, socket_path, provider, model):
                 return "stale"
             continue
         run.helper = {"connected": helper_connected(socket_path)}
+        if not run.helper["connected"] and not waited:
+            # Studio may have just asked the connector to start the helper: give it one chance to link.
+            waited = True
+            run.helper = {"connected": _wait_for_helper(socket_path, HELPER_WAIT)}
         if not run.helper["connected"]:
             for rest in selected[index:]:
                 other = next(item for item in run.report["findings"] if item["id"] == rest)
@@ -278,6 +335,14 @@ def _one(run, make, finding, upload, socket_path, provider, model):
         run.finish(ident, "harness_error", "invalid_response", "The finding's source bundle could not be built.")
         return "failed"
     digest = finding_digest(finding)
+    previous = run.previous_sandbox.pop(ident, None)
+    if previous:
+        # A new test replaces this finding's record, and with it the only link to the earlier open sandbox.
+        if close_sandbox(socket_path, previous) == "closed":
+            try:
+                mark_sandbox_closed(run.store, run.folder.name, run.owner, previous)
+            except (OSError, ValueError, PermissionError):
+                pass
     rejections, spec, spec_model = [], None, None
     for attempt in range(1, SPEC_ATTEMPTS + 1):
         status, payload = _call(socket_path, "POST", f"/spec/{provider}",
@@ -297,25 +362,42 @@ def _one(run, make, finding, upload, socket_path, provider, model):
         if problem is None:
             request = {"run_id": uuid.uuid4().hex, "revision": run.folder.name, "archive": upload["file"],
                        "archive_sha256": upload["sha256"], "finding": digest, "spec": spec}
+            if run.keep:
+                # The owner pressed Run dynamic test on this one finding: keep the sandbox open until End.
+                request["keep"] = True
             problem = validate_run_request(request)
         if problem is not None:
             rejections.append(str(problem)[:200] if isinstance(problem, str) else "The spec was rejected.")
+            # Nothing ran, but the owner can still see what Claude proposed and why it was refused.
+            written = payload.get("spec")
+            shown = written if len(json.dumps(written, default=str)) <= 64 * 1024 else "(too large to keep)"
+            run.record_transcript(ident, attempt, None, spec_model, {
+                "result": "not_testable", "reason": "spec_rejected", "rejection": rejections[-1],
+                "transcript": {"spec": shown}})
             spec = None
             continue
         outcome = _run(socket_path, request)
         retry = (outcome["result"], outcome["reason"]) in {("not_testable", "spec_rejected"),
                                                            ("not_reproduced", "compare_silent")}
+        run.record_transcript(ident, attempt, request["run_id"], spec_model, outcome)
         if retry and attempt < SPEC_ATTEMPTS:
+            if (outcome.get("sandbox") or {}).get("state") == "open":
+                # A retried attempt's kept sandbox is not the one the owner will look at: end it at once.
+                close_sandbox(socket_path, request["run_id"])
             rejections.append(outcome["detail"][:LIMITS["reason"]] or "The helper rejected the spec.")
             continue
+        sandbox = outcome.get("sandbox")
+        if isinstance(sandbox, dict) and sandbox.get("state") == "open":
+            sandbox = {**sandbox, "run_id": request["run_id"]}
         run.finish(ident, outcome["result"], outcome["reason"], outcome["detail"], attempts=attempt,
                    rejections=rejections, spec=spec, environment=outcome["environment"],
                    observations=outcome["observations"], evidence_path=outcome["evidence_path"],
-                   run_id=request["run_id"], model=spec_model,
+                   run_id=request["run_id"], model=spec_model, sandbox=sandbox,
                    duration_ms=outcome["duration_ms"] if outcome["duration_ms"] is not None else _elapsed(started))
         return "done"
     run.finish(ident, "not_testable", "spec_rejected", rejections[-1] if rejections else "",
-               attempts=SPEC_ATTEMPTS, rejections=rejections, model=spec_model, duration_ms=_elapsed(started))
+               attempts=SPEC_ATTEMPTS, rejections=rejections, model=spec_model,
+               duration_ms=_elapsed(started))
     return "failed"
 
 
@@ -341,7 +423,7 @@ def _call(socket_path, method, route, body, headers, limit, timeout, retry_busy=
 
 def _failure(result, reason, detail):
     return {"result": result, "reason": reason, "detail": detail, "environment": None, "observations": [],
-            "evidence_path": None, "duration_ms": None}
+            "evidence_path": None, "duration_ms": None, "transcript": None, "sandbox": None}
 
 
 def _run(socket_path, request):
@@ -364,8 +446,62 @@ def _run(socket_path, request):
 
 
 def make_result_dict(result):
-    return {key: result[key] for key in ("result", "reason", "detail", "environment", "observations",
-                                          "evidence_path", "duration_ms")}
+    value = {key: result[key] for key in ("result", "reason", "detail", "environment", "observations",
+                                           "evidence_path", "duration_ms")}
+    value["transcript"] = result.get("transcript")
+    value["sandbox"] = result.get("sandbox")
+    return value
+
+
+def close_sandbox(socket_path, run_id):
+    """Ask the workstation helper to remove a kept sandbox: "closed", "busy", "unavailable" or "failed"."""
+    if not socket_path:
+        return "unavailable"
+    status, payload = _call(socket_path, "POST", "/confirm/close", {"run_id": run_id}, {}, 1024, 240)
+    if status == 200 and isinstance(payload, dict) and payload.get("closed") is True:
+        return "closed"
+    if status == 503:
+        return "busy"
+    if status in (0, 404):
+        return "unavailable"
+    return "failed"
+
+
+def read_transcripts(folder):
+    """{finding id: {"run_id", "attempts": [...]}} or {}."""
+    try:
+        path = Path(folder) / TRANSCRIPT_NAME
+        if path.is_symlink():
+            return {}
+        document = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(document, dict) or document.get("schema") != 1 or not isinstance(document.get("findings"), dict):
+        return {}
+    return document["findings"]
+
+
+def read_closed_sandboxes(folder):
+    """Run ids whose kept sandbox the owner ended."""
+    try:
+        path = Path(folder) / SANDBOXES_NAME
+        if path.is_symlink():
+            return set()
+        document = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return set()
+    closed = document.get("closed") if isinstance(document, dict) else None
+    return {item for item in closed if isinstance(item, str)} if isinstance(closed, list) else set()
+
+
+def mark_sandbox_closed(store, name, owner, run_id):
+    def build(path):
+        closed = read_closed_sandboxes(path.parent)
+        if run_id in closed:
+            return None
+        ordered = sorted(closed | {run_id})[-500:]
+        return json.dumps({"schema": 1, "closed": ordered}, separators=(",", ":")).encode("utf-8")
+    store.update_private_artifact(name, owner, SANDBOXES_NAME, build)
 
 
 def confirmation_active(connection, name):

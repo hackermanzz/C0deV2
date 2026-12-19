@@ -1,8 +1,8 @@
 """Shared contract for per-finding model triage (stdlib only).
 
-The worker builds a bounded bundle for one finding, the broker relays it to a
-host helper, and the helper asks a signed-in Claude Code CLI for a verdict
-through read-only tools scoped to that bundle.  Every party validates the
+The worker builds a bounded bundle for one finding, the broker relays it to the
+Compose accounts service, which asks a signed-in Claude Code CLI for a
+verdict through read-only tools scoped to that bundle.  Every party validates the
 bundle before use and the verdict before it is stored or shown.
 """
 
@@ -85,7 +85,7 @@ def verdict_schema():
 
 
 def validate_bundle(bundle):
-    """Shape checks shared by the broker, host helper and worker."""
+    """Shape checks shared by the broker, accounts service and worker."""
     try:
         if not isinstance(bundle, dict) or bundle.get("schema") != 1:
             return False
@@ -196,7 +196,7 @@ def parse_verdict(bundle, payload):
 
 
 def parse_triage_result(bundle, result):
-    """Validate the broker/helper envelope {"verdict", "model", "duration_ms", "tool_calls"}."""
+    """Validate the broker/accounts-service envelope {"verdict", "model", "duration_ms", "tool_calls"}."""
     if not isinstance(result, dict) or set(result) != {"verdict", "model", "duration_ms", "tool_calls"}:
         raise ValueError("Malformed triage result")
     if not isinstance(result["model"], str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", result["model"]):

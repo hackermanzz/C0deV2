@@ -1,4 +1,4 @@
-"""Host helper behaviour against a fake `claude` executable (no real credentials, no network)."""
+"""Accounts-service Claude Code calls against a fake `claude` executable (no real credentials, no network)."""
 
 import json
 import os
@@ -13,6 +13,7 @@ from unittest.mock import patch
 import connect_claude as cc
 from review_protocol import SYSTEM, response_schema
 from summary_protocol import SUMMARY_SYSTEM, build_summary_input, summary_schema
+import confirm_protocol as cp
 from confirm_protocol import SPEC_SYSTEM, spec_prompt, spec_schema
 from triage_protocol import ALLOWED_TOOLS, TRIAGE_SYSTEM, verdict_schema
 
@@ -306,34 +307,6 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(cc.OPUS_MODEL, "claude-opus-5-5")
         self.assertEqual(cc.DEFAULT_MODEL, "claude-sonnet-5-5")
 
-    def test_serve_names_the_channel_for_opus_only(self):
-        seen = []
-
-        class Proc:
-            stdout = type("S", (), {"readline": staticmethod(lambda n: b"")})()
-            stdin = None
-
-            def __init__(self, command, **kwargs):
-                seen.append(command)
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-            def wait(self, timeout=None):
-                return 0
-
-            def poll(self):
-                return 0
-
-        with patch("connect_claude.subprocess.Popen", Proc):
-            cc.serve(["claude"], "m", "c")
-            cc.serve(["claude"], "m", "c", provider="claude_code_opus")
-        self.assertEqual(seen[0][-2:], ["claude_link", "m"])
-        self.assertEqual(seen[1][-3:], ["claude_link", "m", "claude_code_opus"])
-
 
 CFINDING = {"id": FID, "class": "sqli", "rule": "sqli.wpdb", "title": "SQL injection",
             "entries": [{"id": "E1", "kind": "wp_ajax_nopriv", "hook": "wp_ajax_nopriv_x", "route": None,
@@ -343,7 +316,8 @@ CSPEC = {"template": "wp_ajax", "entry_id": "E1", "role": "anonymous", "action":
          "method": "GET", "shortcode": None, "nonce": None,
          "params": [{"name": "t", "value": "{{MARKER_SQL}}", "location": "query"}], "fixtures": [],
          "oracle": {"kind": "query_log", "compare_role": None, "observe": None},
-         "rationale": "Send the marker into the query."}
+         "rationale": "Send the marker into the query.",
+         "manual": {"setup": [], "steps": ["Open {{SITE_URL}}.", "Send the request."], "vulnerable_if": "The marker appears.", "safe_if": "It does not."}, "screenshots": []}
 SPEC_REQUEST = {"finding": CFINDING, "bundle": BUNDLE, "rejections": []}
 
 
@@ -406,7 +380,7 @@ class SpecTests(unittest.TestCase):
                 cc.handle(fake.cli, "m", bad)
 
 
-class HandleAndFindingTests(unittest.TestCase):
+class HandleTests(unittest.TestCase):
     def test_request_dispatch(self):
         fake = FakeClaude(self, output=envelope(REVIEWS))
         self.assertEqual(cc.handle(fake.cli, "m", {"kind": "facts", "facts": FACTS}), REVIEWS)
@@ -417,18 +391,6 @@ class HandleAndFindingTests(unittest.TestCase):
         fake.set(output=envelope(VERDICT))
         result = cc.handle(fake.cli, "m", {"kind": "triage", "model": "m", "bundle": BUNDLE})
         self.assertEqual(result["verdict"]["finding_id"], FID)
-
-    def test_find_claude_checks_the_default_install_directory(self):
-        with TemporaryDirectory() as home:
-            name = "claude.exe" if os.name == "nt" else "claude"
-            target = Path(home) / ".local" / "bin" / name
-            target.parent.mkdir(parents=True)
-            target.write_bytes(b"")
-            with patch("connect_claude.shutil.which", return_value=None), \
-                    patch.dict(os.environ, {"USERPROFILE": home}):
-                self.assertEqual(cc.find_claude(), str(target))
-            with patch("connect_claude.shutil.which", return_value="/x/claude"):
-                self.assertEqual(cc.find_claude(), "/x/claude")
 
 
 if __name__ == "__main__":

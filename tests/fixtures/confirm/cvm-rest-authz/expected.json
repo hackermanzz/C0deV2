@@ -48,10 +48,21 @@
       "observe": {
         "type": "option",
         "name": "cvm_rest_flag",
-        "key": null
+        "key": null,
+        "expect": "changed"
       }
     },
-    "rationale": "Reproduce the finding with an inert marker."
+    "rationale": "Reproduce the finding with an inert marker.",
+    "manual": {
+      "setup": [],
+      "steps": [
+        "Open {{SITE_URL}} in a browser.",
+        "Send the request the test plan describes."
+      ],
+      "vulnerable_if": "The marker shows the effect the finding describes.",
+      "safe_if": "The effect does not appear."
+    },
+    "screenshots": []
   },
   "variants": {
     "vulnerable": {

@@ -17,7 +17,7 @@ def verify(browser, base, screenshots):
         token = page.locator('meta[name="codevisor-request-token"]').get_attribute("content")
         for attempt in range(2):
             if attempt:
-                page.goto(base + "/")
+                page.goto(base + "/#projects")
                 page.get_by_role("link", name="Resubmit", exact=True).click()
             picker = page.locator("#studio-model")
             assert picker.input_value() in ("local", "off")
@@ -36,7 +36,8 @@ def verify(browser, base, screenshots):
             page.wait_for_url("**/studio/*", timeout=30000)
             revision = urlsplit(page.url).path.split("/")[-1]
             revisions.append(revision)
-            status = page.url + "/model"
+            status = base + urlsplit(page.url).path + "/model"
+            page.locator(".tabs").get_by_role("link", name="Source", exact=True).click()
             assert stranger.request.get(status).status == 403
             expect(page.locator("mark")).to_have_text("$_SERVER['HTTP_X_CAPTION']")
             pending = page.locator("[data-model-status]").count()

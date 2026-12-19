@@ -1,6 +1,9 @@
 """Small, digest-backed display windows for the optional Studio reader."""
 
+import json
 import re
+
+from confirm_protocol import PLACEHOLDER, SANDBOX_URL
 
 RADIUS = 10
 LINE_BYTES = 720
@@ -120,8 +123,8 @@ CONFIRM_REASON_TEXT = {
                      "so this is not a safety verdict.",
     "compare_silent": "Even the more privileged comparison role saw no effect, so the test did not reach the code. "
                       "Claude retried with that feedback. This is not a safety verdict.",
-    "control_matched": "The control request without the marker gave the same result, so the effect could not be "
-                       "attributed to the marker. This is not a safety verdict.",
+    "control_matched": "A control request, or the plugin's ordinary use of the same request, gave the same result, "
+                       "so the effect is not evidence of the finding. This is not a safety verdict.",
     "no_template": "No test template exists for how this code is reached.",
     "no_oracle": "No automatic check exists for this kind of finding.",
     "incomplete_plugin": "The plugin could not be activated, usually because files are missing from the upload.",
@@ -179,10 +182,107 @@ def confirm_environment(environment):
     return rows
 
 
+def confirm_sandbox_view(record, closed):
+    """The kept sandbox of one finding's latest test: {"state": "open"|"ended"|"not_kept", ...} or None."""
+    sandbox = (record or {}).get("sandbox") if isinstance(record, dict) else None
+    if not isinstance(sandbox, dict):
+        return None
+    if sandbox.get("state") == "not_kept":
+        return {"state": "not_kept", "reason": str(sandbox.get("reason") or "")[:300]}
+    url = sandbox.get("url")
+    if sandbox.get("state") != "open" or not isinstance(url, str) or not SANDBOX_URL.fullmatch(url):
+        return None
+    if sandbox.get("run_id") in closed:
+        return {"state": "ended"}
+    logins = [item for item in sandbox.get("logins") or [] if isinstance(item, dict)
+              and all(isinstance(item.get(key), str) for key in ("role", "user", "password"))]
+    return {"state": "open", "url": url, "admin": url + "wp-admin/", "login": url + "wp-login.php", "logins": logins}
+
+
+def _pretty(value, limit=200_000):
+    text = value if isinstance(value, str) else json.dumps(value, indent=2, sort_keys=False, default=str)
+    return text if len(text) <= limit else text[:limit] + "\n… (cut here)"
+
+
+def confirm_attempts_view(entry):
+    """What each attempt of a finding's latest test used, as display text. Nothing here is executed."""
+    attempts = (entry or {}).get("attempts") if isinstance(entry, dict) else None
+    shown = []
+    for item in attempts if isinstance(attempts, list) else []:
+        if not isinstance(item, dict):
+            continue
+        transcript = item.get("transcript") if isinstance(item.get("transcript"), dict) else {}
+        steps = []
+        for step in transcript.get("steps") or []:
+            if isinstance(step, dict):
+                steps.append({"script": str(step.get("script", ""))[:40], "purpose": str(step.get("purpose", ""))[:200],
+                              "payload": _pretty(step.get("payload")), "result": _pretty(step.get("result"))})
+        requests = []
+        for exchange in transcript.get("requests") or []:
+            if not isinstance(exchange, dict):
+                continue
+            sent = exchange.get("request") if isinstance(exchange.get("request"), dict) else {}
+            got = exchange.get("response") if isinstance(exchange.get("response"), dict) else {}
+            line = "%s %s" % (str(sent.get("method") or "GET").upper()[:10], str(sent.get("path") or "/")[:300])
+            requests.append({"label": str(exchange.get("label", ""))[:40], "title": str(exchange.get("title", ""))[:200],
+                             "role": str(exchange.get("role", ""))[:40], "line": line, "request": _pretty(sent),
+                             "status": got.get("status"), "error": got.get("error"),
+                             "headers": _pretty(got.get("headers") or {}),
+                             "body": str(got.get("body") or ""), "body_length": got.get("body_length"),
+                             "body_shown": got.get("body_shown", len(str(got.get("body") or ""))),
+                             "elapsed_ms": got.get("elapsed_ms")})
+        scripts = transcript.get("scripts") if isinstance(transcript.get("scripts"), dict) else {}
+        screenshots = []
+        for number, shot in enumerate(transcript.get("screenshots") or [], 1):
+            if isinstance(shot, dict):
+                screenshots.append({"number": number, "label": str(shot.get("label") or "")[:60],
+                                    "role": str(shot.get("role") or "")[:20], "when": str(shot.get("when") or "")[:10],
+                                    "path": str(shot.get("path") or "")[:300], "status": shot.get("status"),
+                                    "error": str(shot.get("error") or "")[:200],
+                                    "image": isinstance(shot.get("file"), str) and bool(item.get("evidence_path"))})
+        shown.append({
+            "attempt": item.get("attempt"), "result": item.get("result"), "reason": item.get("reason"),
+            "detail": str(item.get("detail") or "")[:500], "model": item.get("model"), "ran": bool(item.get("run_id")),
+            "spec": _pretty(transcript["spec"]) if "spec" in transcript else None,
+            "values_text": _pretty(transcript["values"]) if transcript.get("values") else None,
+            "fixtures": _pretty(transcript["fixtures"]) if transcript.get("fixtures") else None,
+            "scripts": [(str(name)[:40], _pretty(text)) for name, text in scripts.items()],
+            "steps": steps, "requests": requests, "screenshots": screenshots,
+            "run_values": transcript["values"] if isinstance(transcript.get("values"), dict) else {},
+            "oracle": _pretty(transcript["oracle"]) if transcript.get("oracle") is not None else None,
+            "setup_log": str(transcript.get("setup_log") or "")})
+    return shown
+
+
+def confirm_manual_view(spec, attempts, sandbox):
+    """The model's steps for repeating the test by hand, with this run's values in place of the placeholders.
+
+    `attempts` is confirm_attempts_view(); the latest attempt that ran supplies the values. {{SITE_URL}} becomes
+    the open sandbox's address, or a stand-in when no sandbox is open. Shown as text; nothing here is followed.
+    """
+    manual = spec.get("manual") if isinstance(spec, dict) else None
+    if not isinstance(manual, dict):
+        return None
+    ran = [item for item in attempts or [] if item.get("ran") and item.get("run_values")]
+    values = {key: str(value) for key, value in (ran[-1]["run_values"] if ran else {}).items()}
+    values["SITE_URL"] = sandbox["url"] if (sandbox or {}).get("state") == "open" else "<sandbox site>/"
+    fill = lambda text: PLACEHOLDER.sub(lambda match: values.get(match.group(1), match.group(0)), str(text))
+    lists = {key: [fill(text) for text in manual.get(key) or [] if isinstance(text, str)][:20]
+             for key in ("setup", "steps")}
+    return {**lists, "vulnerable_if": fill(manual.get("vulnerable_if") or ""), "safe_if": fill(manual.get("safe_if") or ""),
+            "filled": bool(ran)}
+
+
 def confirm_spec_summary(spec):
     if not isinstance(spec, dict):
         return None
     oracle = spec.get("oracle") if isinstance(spec.get("oracle"), dict) else {}
     fixtures = spec.get("fixtures") if isinstance(spec.get("fixtures"), list) else []
+    observe = oracle.get("observe") if isinstance(oracle.get("observe"), dict) else {}
+    watches = None
+    if observe.get("type"):
+        parts = [observe.get("type"), observe.get("name"), observe.get("key"), observe.get("expect")]
+        watches = " ".join(str(part)[:60] for part in parts if isinstance(part, str) and part)
     return {"template": spec.get("template"), "role": spec.get("role"), "oracle": oracle.get("kind"),
-            "fixtures": len(fixtures), "rationale": spec.get("rationale")}
+            "fixtures": len(fixtures), "rationale": spec.get("rationale"), "watches": watches,
+            "baseline": isinstance(oracle.get("baseline"), list)}

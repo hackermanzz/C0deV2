@@ -1,4 +1,4 @@
-# Legacy Claude support requires explicit opt-in after compose.providers.yaml.
+# Optional legacy Claude API adapter. Apply after compose.yaml.
 services:
   review-broker:
     network_mode: bridge

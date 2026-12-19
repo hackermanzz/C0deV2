@@ -43,6 +43,9 @@ class ReviewNoteLimitExceeded(ValueError):
 MAX_REVIEW_NOTES = 128
 MAX_REVIEW_NOTE_BYTES = 128 * 1024
 FINDING_EVIDENCE_NAME = ".finding-evidence.json"
+# Owner-side state kept beside the worker's records: Ended sandboxes (web) and test transcripts (worker).
+NOTEBOOK_NAME = ".studio-notebook.txt"
+PRIVATE_UPDATABLE = (FINDING_EVIDENCE_NAME, ".findings-sandboxes.json", ".findings-transcripts.json", NOTEBOOK_NAME)
 
 
 def _read_review_notes(path):
@@ -364,11 +367,19 @@ class RevisionStore:
 
     def update_finding_evidence(self, name, owner, build):
         """Serialize the report check and history append with publication and deletion."""
+        self.update_private_artifact(name, owner, FINDING_EVIDENCE_NAME, build)
+
+    def update_private_artifact(self, name, owner, artifact, build):
+        """Locked read-modify-write of one private revision file. `build(path)` returns the new bytes or None."""
+        if artifact not in PRIVATE_UPDATABLE:
+            raise ValueError("This artifact cannot be updated in place.")
         directory = self.root / name
         with self._locked_index() as db:
             if directory.is_symlink() or _published_owner(directory) != owner:
                 raise PermissionError("This revision is unavailable.")
-            path = directory / FINDING_EVIDENCE_NAME
+            path = directory / artifact
+            if path.is_symlink():
+                raise PermissionError("This revision is unavailable.")
             data = build(path)
             if data is not None:
                 self._write_private(db, owner, path, path.with_suffix(".pending"), data)

@@ -2,6 +2,7 @@
 
 from http.client import HTTPSConnection, HTTPException
 from http.server import BaseHTTPRequestHandler
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -12,11 +13,9 @@ from threading import BoundedSemaphore
 from claude_link import (ADDRESSES as CLAUDE_ADDRESSES, parse_spec_result, send_request as send_claude_request,
                          validate_spec_request)
 from confirm_link import HELPER as CONFIRM_HELPER, send_request as send_confirm_request
-from confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_TIMEOUT, SPEC_TIMEOUT, validate_result,
+from confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_TIMEOUT, RUN_ID, SPEC_TIMEOUT, validate_result,
                               validate_run_request)
 from codex_link import send_request
-from connector_link import send_request as send_connector_request
-from connector_protocol import ACCOUNTS, OPERATIONS, validate_status
 from review_protocol import (CLAUDE_CODE_PROVIDERS, CLAUDE_CODE_TIMEOUT, CODEX_TIMEOUT, MAX_BYTES, MODEL_TIMEOUT, SYSTEM, parse_reviews,
                              response_schema, validate_facts)
 from summary_protocol import (SUMMARY_MAX_REQUEST, SUMMARY_TIMEOUT, parse_summary_result,
@@ -25,6 +24,11 @@ from triage_protocol import TRIAGE_MAX_REQUEST, TRIAGE_TIMEOUT, parse_triage_res
 
 
 SOCKET_PATH = "/run/codevisor-cloud/review.sock"
+# Compose routes model requests to the bundled CLIs. Never switch accounts on an outage.
+if models_dir := os.environ.get("CODEVISOR_ACCOUNT_MODELS"):
+    send_request = partial(send_request, address=os.path.join(models_dir, "codex.sock"))
+    CLAUDE_ADDRESSES = {key: os.path.join(models_dir, key + ".sock") for key in CLAUDE_CODE_PROVIDERS}
+
 MODEL_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 CONFIG = {
     "claude": ("ANTHROPIC_API_KEY", "CODEVISOR_CLAUDE_MODEL"),
@@ -113,21 +117,6 @@ def ask_spec(provider, model, request):
     return parse_spec_result(request, result)
 
 
-def connector_status():
-    try:
-        return validate_status(send_connector_request("status", timeout=1))
-    except (OSError, ValueError, RecursionError):
-        return {"connector": False}
-
-
-def connector_command(op, account):
-    """Queue one Connect or Disconnect for the host connector. True when the host link accepted it."""
-    try:
-        return send_connector_request({"op": op, "account": account}, timeout=1) == {"accepted": True}
-    except (OSError, ValueError, RecursionError):
-        return False
-
-
 def confirm_connected():
     try:
         return send_confirm_request("status", timeout=1) == CONFIRM_HELPER
@@ -159,8 +148,6 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.reply(200, {key: model for key, (_, model) in configured_providers().items()})
         elif self.path == "/confirm/status":
             self.reply(200, {"connected": confirm_connected()})
-        elif self.path == "/connector":
-            self.reply(200, connector_status())
         else:
             self.reply(404, {})
 
@@ -295,21 +282,47 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.server.confirm.release()
         self.reply(200, result)
 
-    def do_connector(self):
-        _, _, op, account = (self.path.split("/") + ["", "", "", ""])[:4]
-        if self.path != f"/connector/{op}/{account}" or op not in OPERATIONS or account not in ACCOUNTS:
+    def do_confirm_close(self):
+        """End a kept sandbox: 200 {"closed","removed"}, 503 while a test runs, 404 with no helper."""
+        try:
+            self.request.settimeout(240)
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 1 <= size <= 256:
+                raise ValueError("Invalid request size")
+            body = json.loads(self.rfile.read(size))
+            if not isinstance(body, dict) or body.keys() != {"run_id"} or not isinstance(body["run_id"], str) \
+                    or not RUN_ID.fullmatch(body["run_id"]):
+                raise ValueError("Invalid close request")
+        except (OSError, ValueError, RecursionError):
+            self.reply(400, {})
+            return
+        if not confirm_connected():
             self.reply(404, {})
-        elif connector_command(op, account):
-            self.reply(202, {"accepted": True})
-        else:
-            self.reply(503, {"accepted": False})
+            return
+        if not self.server.confirm.acquire(blocking=False):
+            self.reply(503, {})
+            return
+        try:
+            result = send_confirm_request({"kind": "close", "run_id": body["run_id"]}, timeout=200)
+            if isinstance(result, dict) and result.get("busy") is True and len(result) == 1:
+                self.reply(503, {})
+                return
+            if not (isinstance(result, dict) and result.keys() == {"closed", "removed"}
+                    and isinstance(result["closed"], bool) and isinstance(result["removed"], int)):
+                raise ValueError("Malformed close reply")
+        except (OSError, HTTPException, ValueError, KeyError, TypeError, RecursionError):
+            self.reply(502, {})
+            return
+        finally:
+            self.server.confirm.release()
+        self.reply(200, result)
 
     def do_POST(self):
-        if self.path.startswith("/connector/"):
-            self.do_connector()
-            return
         if self.path == "/confirm/run":
             self.do_confirm()
+            return
+        if self.path == "/confirm/close":
+            self.do_confirm_close()
             return
         if self.path.startswith("/spec/"):
             self.do_spec()

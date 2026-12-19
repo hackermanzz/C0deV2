@@ -1,14 +1,29 @@
 {% extends 'studio_base.html' %}
 {% block content %}
-<main class="home">
-    <p class="kicker">PHP workspace</p>
-    <h1>{{ 'Submit a new revision' if prior else 'Start a review' }}</h1>
-    {% if prior %}
-    <p class="intro">The original {{ prior|studio_name }} stays available. <a href="{{ url_for('index') }}">Cancel</a></p>
-    {% else %}
-    <p class="intro">Start with an input, follow its path through the code or explore how directories connect.</p>
-    {% endif %}
-    <div class="start-grid">
+{% include 'studio_bar.html' %}
+<main class="home" data-resume="{{ 'yes' if request.endpoint in ('index','studio_home') and not prior else 'no' }}">
+    <h1>Projects</h1>
+    <section class="projects" id="projects"><h2>Saved revisions <span class="count">{{ projects|length }}</span></h2>
+        {% for name in projects %}
+        <div class="project">{{ icon('file') }}<a data-project href="{{ url_for('studio_revision', filename=name, view='findings') }}" title="{{ name }}">{{ name|studio_name }}</a>
+            <nav><a href="{{ url_for('explore_revision', filename=name) }}">Explore</a>
+                <a href="{{ url_for('index', resubmit=name) }}">Resubmit</a>
+                <a href="{{ url_for('compare_revision_review',filename=name) }}">Compare</a>
+                <form class="remove" action="{{ url_for('delete_file', filename=name) }}" method="post">
+                    <input type="hidden" name="request_token" value="{{ request_token() }}">
+                    <button type="submit" data-name="{{ name|studio_name }}">Delete</button>
+                </form>
+            </nav></div>
+        {% else %}<p>Your completed revisions will appear here in this browser session.</p>{% endfor %}
+    </section>
+    <noscript>Enable JavaScript to start a review or change settings.</noscript>
+    {% set overview = connect_overview() %}
+    <div id="studio-panels">
+    <dialog id="new-review" class="studio-dialog" aria-labelledby="review-title"{% if prior %} data-resubmit{% endif %}>
+        <div class="dialog-title"><h2 id="review-title">{{ 'Submit a new revision' if prior else 'New review' }}</h2>
+            <button type="button" data-close aria-label="Close">{{ icon('cross') }}</button>
+        </div>
+        {% if prior %}<p>The original {{ prior|studio_name }} stays available.</p>{% endif %}
         <form id="submit-project" action="{{ url_for('resubmit',del_filename=prior) if prior else url_for('upload_file') }}" method="post" enctype="multipart/form-data" class="paper upload">
             <label class="drop">
                 <input id="project-file" type="file" name="file" accept=".php,.zip" required>
@@ -20,12 +35,9 @@
             <small>Studio draws only the selected view. Classic adds prebuilt route, scope and project graphs where supported.</small>
             <button class="primary" type="submit">Analyze project {{ icon('arrow') }}</button>
         </form>
-        <section class="sample">
-            <div class="sample-title"><span class="kicker">Try the workspace</span><span class="chip">Static only</span></div>
-            <h2>Explore a sample</h2>
-            <p>Inspect a header and follow a query parameter through a greeting. The sample creates a private revision.</p>
-            <div class="mini">{{ icon('file') }} Greeting.php</div>
-            <pre id="sample-code">&lt;?php
+        <p id="progress" role="status" hidden></p>
+        <div class="sample-link">
+            <pre hidden id="sample-code">&lt;?php
 function greeting() {
     $name = $_SERVER['HTTP_X_NAME'];
     if ($name) {
@@ -44,23 +56,25 @@ function home() {
     return greeting();
 }</pre>
             <button type="button" id="open-sample" data-upload="{{ url_for('upload_file') }}">Open sample {{ icon('arrow') }}</button>
-        </section>
-    </div>
-    {% if not prior %}{% include 'connect_accounts.html' %}{% endif %}
-    <p id="progress" role="status" hidden></p>
-    <noscript>Enable JavaScript to submit a file or use the sample.</noscript>
-    <section class="projects" id="projects"><h2>Saved revisions <span class="count">{{ projects|length }}</span></h2>
+        </div>
+    </dialog>
+    <dialog id="settings" class="studio-dialog" aria-labelledby="settings-title">
+        <div class="dialog-title"><h2 id="settings-title">Settings</h2>
+            <button type="button" data-close aria-label="Close">{{ icon('cross') }}</button>
+        </div>
+        <label for="palette">Color theme</label>
+        <select id="palette"><option value="sage">Light</option><option value="slate">Dark</option></select>
+        {% include 'connect_accounts.html' %}
+    </dialog>
+    <dialog id="project-picker" class="studio-dialog" aria-labelledby="projects-title">
+        <div class="dialog-title"><h2 id="projects-title">Switch project</h2>
+            <button type="button" data-close aria-label="Close">{{ icon('cross') }}</button>
+        </div>
         {% for name in projects %}
-        <div class="project">{{ icon('file') }}<a href="{{ url_for('studio_revision', filename=name) }}" title="{{ name }}">{{ name|studio_name }}</a>
-            <nav><a href="{{ url_for('explore_revision', filename=name) }}">Explore</a>
-                <a href="{{ url_for('index', resubmit=name) }}">Resubmit</a>
-                <a href="{{ url_for('compare_revision_review',filename=name) }}">Compare</a>
-                <form class="remove" action="{{ url_for('delete_file', filename=name) }}" method="post">
-                    <input type="hidden" name="request_token" value="{{ request_token() }}">
-                    <button type="submit" data-name="{{ name|studio_name }}">Delete</button>
-                </form>
-            </nav></div>
-        {% else %}<p>Your completed revisions will appear here in this browser session.</p>{% endfor %}
-    </section>
+        <a data-project href="{{ url_for('studio_revision',filename=name,view='findings') }}">{{ icon('file') }}{{ name|studio_name }}</a>
+        {% endfor %}
+        <a href="{{ url_for('index',_anchor='projects') }}">Manage projects {{ icon('arrow') }}</a>
+    </dialog>
+    </div>
 </main>
 {% endblock %}

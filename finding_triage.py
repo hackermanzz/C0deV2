@@ -1,9 +1,9 @@
 """Worker job that asks the connected Claude Code provider to triage saved findings, one at a time.
 
 Each finding gets a bounded bundle built from digest-verified project files. The broker relays it to the
-host helper. Every verdict is validated again here before it is stored. Results are installed after each
-finding through the revision store, so the owner sees them progressively. Nothing from the bundle or the
-verdict is logged.
+Compose accounts service. Every verdict is validated again here before it is stored. Results are
+installed after each finding through the revision store, so the owner sees them progressively. Nothing
+from the bundle or the verdict is logged.
 """
 
 from hashlib import sha256

@@ -115,11 +115,57 @@ def redirect(obs):
     return SILENT + ("No redirect to the marker URL (HTTP %s, Location %r)." % (status, location[:80]),)
 
 
+def _count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _gone(value):
+    """Absent, or a post moved to the trash."""
+    return value is None or (isinstance(value, dict) and value.get("status") == "trash")
+
+
+def made_change(before, after, expect):
+    """True when before -> after is the change the finding claims."""
+    if expect == "changed":
+        return before != after
+    if expect == "removed":
+        return not _gone(before) and _gone(after)
+    if expect in ("increased", "decreased"):
+        a, b = _count(before), _count(after)
+        if a is None or b is None:
+            return False
+        return b > a if expect == "increased" else b < a
+    return False
+
+
+def _shown(value):
+    if isinstance(value, dict) and "status" in value:
+        return "status %s" % value.get("status")
+    text = json.dumps(value, default=str)
+    return text if len(text) <= 60 else text[:59] + "…"
+
+
 def state_change(obs):
+    """Confirmed only for the claimed change (`expect`) on the watched state, and only when the plugin's
+    ordinary use of the same request (the baseline, when given) did not already make that change."""
+    expect = obs.get("expect") or "changed"
+    what = obs.get("observed") or "The observed state"
     before, after = obs.get("before"), obs.get("after")
+    status = _status(obs.get("marker_response"))
+    if "baseline_after" in obs:
+        normal = obs["baseline_after"]
+        if made_change(before, normal, expect):
+            return CONTROL + (("%s. The ordinary request (baseline) made the same change (%s to %s), so it is "
+                               "the feature's normal behaviour, not the finding." % (what, _shown(before),
+                                                                                   _shown(normal)))[:500],)
+        before = normal
+    if made_change(before, after, expect):
+        return CONFIRMED + (("%s. It went from %s to %s after the request (HTTP %s)."
+                             % (what, _shown(before), _shown(after), status))[:500],)
     if before != after:
-        return CONFIRMED + ("The observed state changed after the request.",)
-    return SILENT + ("The observed state was unchanged after the request (HTTP %s)." % _status(obs.get("marker_response")),)
+        return SILENT + (("%s. It changed from %s to %s, which is not the claimed change (HTTP %s)."
+                          % (what, _shown(before), _shown(after), status))[:500],)
+    return SILENT + (("%s. It was unchanged after the request (HTTP %s)." % (what, status))[:500],)
 
 
 # --- SQL query log -------------------------------------------------------------------------
@@ -253,6 +299,8 @@ def summarize(kind, obs, decision):
             "marker": obs.get("marker"), "control_token": obs.get("control_token"),
             "values": obs.get("values"), "control": short(obs.get("control")),
             "marker_response": short(obs.get("marker_response")), "compare": short(obs.get("compare")),
+            "observed": obs.get("observed"), "expect": obs.get("expect"),
+            "baseline": short(obs.get("baseline_response")), "baseline_after": obs.get("baseline_after"),
             "before": obs.get("before"), "after": obs.get("after"), "write_exists": obs.get("write_exists"),
             "listener_hits": len(obs.get("hits") or ()) if "hits" in obs else None,
             "json": json.loads(json.dumps(obs.get("extra") or {}, default=str))}

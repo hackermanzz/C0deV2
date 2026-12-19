@@ -148,6 +148,40 @@ class StudioTests(TestCase):
         (folder / "source/Views/Title.php").write_bytes(b"<?php")
         self.assertEqual(self.client.get(links[-1]).status_code, 409)
 
+    def test_workspace_navigation_and_project_notebook(self):
+        self.publish()
+        self.publish("second")
+        home = self.page("/")
+        self.assertEqual(home.xpath("string(//a[@data-project and @title='badge']/@href)"),
+                         "/studio/badge?view=findings")
+        self.assertTrue(home.xpath("//dialog[@id='new-review']//form[@id='submit-project']"))
+        self.assertTrue(home.xpath("//dialog[@id='settings']//*[@id='connect-accounts']"))
+        page = self.page("/studio/badge?view=findings")
+        tabs = page.xpath("//nav[@class='tabs']/a")
+        self.assertEqual([a.text_content().strip() for a in tabs], ["Findings", "Source", "Notes"])
+        self.assertTrue(page.xpath("//aside[@class='inspector' and @hidden]"))
+        path = tabs[-1].get("href")
+        version = self.page(path).xpath("string(//input[@name='version']/@value)")
+        text = "Check punctuation.\n</textarea><b>literal</b>"
+        form = {"version": version, "notebook": text}
+        stranger = app.test_client()
+        self.assertEqual(stranger.get(path).status_code, 403)
+        self.assertEqual(stranger.post(path, data=form, headers=request_headers(stranger)).status_code, 403)
+        self.assertEqual(self.client.post(path, data=form).status_code, 403)
+        for _ in range(2):
+            saved = self.client.post(path, data=form, headers=self.headers)
+            self.assertEqual(saved.status_code, 303)
+        book = self.page(saved.location)
+        self.assertEqual(book.xpath("string(//textarea)").lstrip("\n"), text)
+        self.assertFalse(book.xpath("//b[text()='literal']"))
+        self.assertFalse(self.page("/studio/second/notes").xpath("string(//textarea)").strip())
+        self.assertEqual(self.client.get("/uploads/user_upload/badge/.studio-notebook.txt").status_code, 403)
+        form["notebook"] = "Another tab"
+        self.assertEqual(self.client.post(path, data=form, headers=self.headers).status_code, 409)
+        form["notebook"] = "x" * 4001
+        self.assertEqual(self.client.post(path, data=form, headers=self.headers).status_code, 413)
+        self.assertEqual(self.page(path).xpath("string(//textarea)").lstrip("\n"), text)
+
     def test_home_and_saved_input_notes(self):
         folder = self.publish()
         self.assertTrue(self.page("/").xpath("//form[@id='submit-project']"))
@@ -163,6 +197,7 @@ class StudioTests(TestCase):
         page = self.page(reply.location)
         self.assertEqual(page.text_content().count(fields["note"]), 1)
         url = page.xpath("//div[@class='saved-notes']//a/@href")[0]
+        self.assertEqual(self.page("/studio/badge/notes").xpath("//article/a/@href"), [url])
         self.assertEqual(self.page(url).xpath("string(//*[@id='source-excerpt'])"), "$_SERVER['HTTP_X_BADGE']")
         self.assertEqual(app.test_client().get(url).status_code, 403)
         (folder / "Badge.php").write_bytes(b"<?php")

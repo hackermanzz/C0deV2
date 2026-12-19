@@ -9,7 +9,11 @@
         </option>
         {% endfor %}
     </select>
-    <small id="{{ picker_id }}-note">Every upload gets a local input map. Codex uses the workstation’s ChatGPT sign-in and counts toward its usage limits. Only categories, rules, handling labels, call patterns and operation summaries leave the workstation.</small>
+    {% if overview is defined and overview.managed %}
+    <small id="{{ picker_id }}-note"><a href="#connect-accounts">Connect ChatGPT or Claude</a> to enable more models. Codex sends categories, rules, handling labels, call patterns and operation summaries to OpenAI.</small>
+    <small class="cloud-disclosure" data-claude-disclosure>Claude reads code from this upload through read-only tools to check findings. What it reads is sent to Anthropic under your Claude plan.</small>
+    {% else %}
+    <small id="{{ picker_id }}-note">Every upload gets a local input map. Codex uses your ChatGPT sign-in and counts toward its usage limits. Only categories, rules, handling labels, call patterns and operation summaries leave the workstation.</small>
     {% if options|selectattr('id', 'equalto', 'codex')|rejectattr('model')|list %}
     <details data-codex-status="{{ url_for('codex_availability') }}">
         <summary>Waiting for Codex · connection help</summary>
@@ -41,5 +45,6 @@
     {% endif %}
     {% if options|selectattr('id', 'in', ('codex', 'claude_code', 'claude_code_opus'))|rejectattr('model')|list %}
     <script type="module" src="{{ url_for('static', filename='codex_status.js') }}"></script>
+    {% endif %}
     {% endif %}
 </div>

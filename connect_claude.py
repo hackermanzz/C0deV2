@@ -1,41 +1,32 @@
-"""Connect a workstation's signed-in Claude Code CLI to the Code Visualizer review broker.
+"""Claude Code CLI calls for the Compose accounts service: review, triage, spec and summary.
 
 Authentication is only the CLI's claude.ai login: API keys and cloud-provider
 selectors in the environment are removed, and nothing falls back to them.
 """
 
-import argparse
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
 
-from confirm_protocol import (validate_spec_request, SPEC_MAX_RESPONSE, SPEC_SYSTEM, SPEC_TIMEOUT, parse_spec, spec_prompt,
-                              spec_schema)
-from review_protocol import (CLAUDE_CODE_TIMEOUT, MAX_BYTES, SYSTEM, parse_reviews, response_schema,
-                             validate_facts)
-from summary_protocol import (SUMMARY_MAX_RESPONSE, SUMMARY_SYSTEM, SUMMARY_TIMEOUT, parse_summary,
-                              summary_prompt, summary_schema, validate_summary_input)
-from triage_protocol import (ALLOWED_TOOLS, SERVER_NAME, TRIAGE_MAX_REQUEST, TRIAGE_MAX_RESPONSE,
-                             TRIAGE_SYSTEM, TRIAGE_TIMEOUT, parse_verdict, triage_prompt, validate_bundle,
-                             verdict_schema)
+from confirm_protocol import validate_spec_request, SPEC_SYSTEM, SPEC_TIMEOUT, parse_spec, spec_prompt, spec_schema
+from review_protocol import CLAUDE_CODE_TIMEOUT, SYSTEM, parse_reviews, response_schema, validate_facts
+from summary_protocol import (SUMMARY_SYSTEM, SUMMARY_TIMEOUT, parse_summary, summary_prompt, summary_schema,
+                              validate_summary_input)
+from triage_protocol import (ALLOWED_TOOLS, SERVER_NAME, TRIAGE_SYSTEM, TRIAGE_TIMEOUT, parse_verdict, triage_prompt,
+                             validate_bundle, verdict_schema)
 
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 OPUS_MODEL = "claude-opus-5-5"
-DEFAULT_CONTAINER = "code-visualizer-review-broker-1"
 TOOLS_SERVER = Path(__file__).resolve().with_name("triage_tools.py")
-ENVELOPE = 4096
 MAX_CLI_OUTPUT = 4 * 1024 * 1024
 STATUS_TIMEOUT = 20
-MODEL_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
-PROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.stdout is None else 0
 SCRUBBED_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_", "CLAUDE_AGENT_", "CLAUDE_PREVIEW_", "CODEVISOR_")
 SCRUBBED_NAMES = {"CLAUDECODE", "CLAUDE_EFFORT", "CLAUDE_PID", "AWS_BEARER_TOKEN_BEDROCK", "CLOUD_ML_REGION"}
 # Flags shared by every run.  The empty setting-source list keeps the user's
@@ -50,20 +41,6 @@ def _argv(cli):
     return [cli] if isinstance(cli, (str, os.PathLike)) else list(cli)
 
 
-def find_claude():
-    names = ("claude.exe", "claude") if os.name == "nt" else ("claude",)
-    for name in names:
-        found = shutil.which(name)
-        if found:
-            return found
-    home = os.environ.get("USERPROFILE") or str(Path.home())
-    for name in names:
-        candidate = Path(home) / ".local" / "bin" / name
-        if candidate.is_file():
-            return str(candidate)
-    return None
-
-
 def cli_environment(environ=None):
     # Only the stored claude.ai login may authenticate. Drop API keys, base URLs, token overrides,
     # Bedrock/Vertex selectors, desktop-session variables and this project's own settings.
@@ -75,12 +52,8 @@ def cli_environment(environ=None):
 
 def kill_tree(proc):
     try:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=15,
-                           creationflags=PROCESS_FLAGS)
-        else:
-            os.killpg(proc.pid, signal.SIGKILL)
-    except (OSError, subprocess.SubprocessError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
         pass
     try:
         proc.kill()
@@ -90,10 +63,8 @@ def kill_tree(proc):
 
 def run_cli(command, *, cwd=None, data=None, timeout=60):
     """Run a command with the scrubbed environment; kill its whole process tree on timeout."""
-    options = {"creationflags": PROCESS_FLAGS | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" \
-        else {"start_new_session": True}
     with subprocess.Popen(command, cwd=cwd, env=cli_environment(), stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **options) as proc:
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as proc:
         try:
             output, _ = proc.communicate(data, timeout=timeout)
         except BaseException:
@@ -221,52 +192,6 @@ def summarize(cli, model, data, *, timeout=SUMMARY_TIMEOUT):
             "duration_ms": meta["duration_ms"] or int((time.monotonic() - started) * 1000)}
 
 
-def serve(cli, model, container, docker=("docker",), provider="claude_code", started=None):
-    command = [*docker, "exec", "-i", container, "python", "-m", "claude_link", model,
-               *([] if provider == "claude_code" else [provider])]
-    limit = TRIAGE_MAX_REQUEST + ENVELOPE
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          creationflags=PROCESS_FLAGS) as proc:
-        if started:
-            started(proc)  # lets the workstation connector end this stream on Disconnect
-        next_login_check = 0
-        try:
-            while line := proc.stdout.readline(limit + 1):
-                if len(line) > limit or not line.endswith(b"\n"):
-                    raise ValueError("Invalid request")
-                request = json.loads(line)
-                if request == "status":
-                    if time.monotonic() >= next_login_check:
-                        if not claude_login(cli):
-                            return 4
-                        if not next_login_check:
-                            print(f"Connected to Claude Code ({model}) with claude.ai. Keep this window open.",
-                                  flush=True)
-                        next_login_check = time.monotonic() + 60
-                    result = model
-                else:
-                    try:
-                        result = handle(cli, model, request)
-                    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
-                        print("Request unavailable. Check Claude Code sign-in, model access and usage limits.",
-                              flush=True)
-                        result = None
-                    next_login_check = 0
-                encoded = json.dumps(result, separators=(",", ":")).encode()
-                limit_for = (TRIAGE_MAX_RESPONSE if isinstance(result, dict) and "verdict" in result
-                             else SPEC_MAX_RESPONSE if isinstance(result, dict) and "spec" in result
-                             else SUMMARY_MAX_RESPONSE if isinstance(result, dict) and "summary" in result
-                             else MAX_BYTES)
-                if len(encoded) > limit_for:
-                    encoded = b"null"
-                proc.stdin.write(encoded + b"\n")
-                proc.stdin.flush()
-            return proc.wait(timeout=5)
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-
-
 def handle(cli, model, request):
     if isinstance(request, dict) and request.keys() == {"kind", "facts"} and request["kind"] == "facts":
         return classify(cli, model, request["facts"])
@@ -281,52 +206,3 @@ def handle(cli, model, request):
         return spec(cli, model, request["request"])
     raise ValueError("Unknown request")
 
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", help="Claude model available to your claude.ai plan")
-    parser.add_argument("--opus", action="store_true",
-                        help="Serve the separate Claude Opus choice (default model %s)" % OPUS_MODEL)
-    parser.add_argument("--container", default=DEFAULT_CONTAINER, help="Compose review-broker container")
-    parser.add_argument("--login", action="store_true", help="Open the Claude Code sign-in flow if needed")
-    parser.add_argument("--status", action="store_true", help="Print the CLI path and sign-in state, then exit")
-    parser.add_argument("--triage-file", help="Triage one bundle JSON file locally and print the verdict")
-    args = parser.parse_args()
-    args.model = args.model or (OPUS_MODEL if args.opus else DEFAULT_MODEL)
-    provider = "claude_code_opus" if args.opus else "claude_code"
-    if not all(re.fullmatch(MODEL_PATTERN, value) for value in (args.model, args.container)):
-        parser.error("Invalid model or broker name")
-    cli = find_claude()
-    if not cli:
-        parser.error("Install Claude Code, then run claude auth login.")
-    if args.login and not claude_login(cli):
-        subprocess.run([cli, "auth", "login", "--claudeai"], env=cli_environment())
-    if args.status:
-        print(json.dumps({"cli": cli, "logged_in": claude_login(cli), "model": args.model}))
-        return
-    if not claude_login(cli):
-        parser.error("Run claude auth login and sign in with your Claude account, then restart this helper.")
-    if args.triage_file:
-        bundle = json.loads(Path(args.triage_file).read_text(encoding="utf-8"))
-        print(json.dumps(triage(cli, args.model, bundle), indent=2))
-        return
-    if not shutil.which("docker"):
-        parser.error("Install Docker.")
-    print("Waiting for the Code Visualizer review broker. Ctrl+C disconnects.", flush=True)
-    while True:
-        try:
-            status = serve(cli, args.model, args.container, provider=provider)
-            if status == 3:
-                sys.exit("A Claude helper is already connected.")
-            if status == 4:
-                sys.exit("Sign in again using claude auth login.")
-        except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
-            pass
-        time.sleep(5)
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        pass

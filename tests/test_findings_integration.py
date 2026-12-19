@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
 
 from lxml import html
@@ -98,9 +99,10 @@ class FindingsIntegrationTests(TestCase):
         base = "/studio/wp"
         page = self.page(base + "?view=findings")
         self.assertIn("SQL injection", page.text_content())
-        self.assertTrue(page.xpath("//nav[@class='tabs']//a[contains(.,'Findings')]//span[@class='count']"))
+        self.assertTrue(page.xpath("//nav[@class='tabs']/a[@aria-current='page' and contains(.,'Findings')]"))
         self.assertIn("sqli", page.xpath("string(//ul[@aria-label='Class'])"))
         total = len(self.report(folder)["findings"])
+        self.assertEqual(page.xpath("string(//header[@class='findings-head']/h2/span[@class='count'])"), str(total))
         self.assertEqual(len(page.xpath("//*[@id='finding-list']/article")), min(total, 24))
         sqli = self.page(base + "?view=findings&class=sqli&severity=high&exposure=unauthenticated")
         self.assertEqual(len(sqli.xpath("//*[@id='finding-list']/article")), 1)
@@ -122,7 +124,9 @@ class FindingsIntegrationTests(TestCase):
         detail = self.page(f"{base}?view=findings&finding={finding['id']}")
         self.assertIn(finding["title"], detail.xpath("string(//*[@id='finding-detail']/h3)"))
         links = detail.xpath("//*[@id='finding-detail']//a[contains(@href,'view=source')]/@href")
-        self.assertEqual(len(links), 2 + len(finding["steps"]))
+        # The toolbar and the scanner steps can link the same span more than once.
+        ats = {parse_qs(urlsplit(url).query)["at"][0] for url in links}
+        self.assertEqual(ats, {"sink", "source", *(f"s{index}" for index in range(len(finding["steps"])))})
         data = {name: (folder / name).read_bytes() for name in self.report(folder)["sources"]}
         for url in links:
             self.assertEqual(self.client.get(url).status_code, 200)
@@ -186,7 +190,7 @@ class FindingsIntegrationTests(TestCase):
         (folder / FINDINGS_NAME).unlink()
         page = self.page("/studio/wp?view=findings")
         self.assertIn("Run review for this revision", page.text_content())
-        self.assertFalse(page.xpath("//nav[@class='tabs']//a[contains(.,'Findings')]//span"))
+        self.assertFalse(page.xpath("//header[@class='findings-head']/h2/span[@class='count']"))
         self.assertEqual(self.client.get("/studio/wp/findings.json").status_code, 404)
         self.assertEqual(self.client.get("/studio/wp/findings.sarif").status_code, 404)
         self.assertEqual(self.client.get("/studio/wp?view=findings&finding=abc").status_code, 404)

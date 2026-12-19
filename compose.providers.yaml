@@ -1,2 +1,0 @@
-# Compatibility for older start commands. The private broker now starts with compose.yaml.
-services: {}

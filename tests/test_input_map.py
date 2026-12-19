@@ -138,7 +138,7 @@ $callable = filter_var(...);
         page = html.fromstring(self.client.get(row.xpath(".//a/@href")[0]).data)
         self.assertIn("FILTER_VALIDATE_INT", page.xpath("string(//div[@class='code'])"))
         self.assertIn("FILTER_SANITIZE_EMAIL", page.xpath("string(//div[@class='code'])"))
-        self.assertEqual(page.xpath("string(//header[@class='revision']//a[1]/@href)"), filtered)
+        self.assertEqual(page.xpath("string(//details[@class='more']//a[contains(.,'Back to input map')]/@href)"), filtered)
         source.write_bytes(data + b"\n")
         self.assertEqual(self.client.get(links[0]).status_code, 409)
 

@@ -62,6 +62,8 @@ REQUEST_READ = re.compile(rb"\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b")
 DIRECT_ACCESS = re.compile(
     rb"defined\s*\(\s*['\"](?:ABSPATH|WPINC)['\"]\s*\)|function_exists\s*\(\s*['\"]add_action['\"]")
 EXIT_WORD = re.compile(rb"\b(?:exit|die)\b", re.I)
+JSON_RESPONSE_FUNCTIONS = frozenset({"wp_send_json", "wp_send_json_success", "wp_send_json_error"})
+SECRET_NAME = re.compile(r"['\"$]\w*(?:api_?key|secret|password|access_?token|private_?key)\b", re.I)
 CURRENT_USER_ID = re.compile(r"^\s*get_current_user_id\s*\(\s*\)\s*$", re.I)
 
 SEVERITY_POINTS = {"high": 50, "medium": 30, "low": 15}
@@ -78,7 +80,9 @@ LIMITATIONS = [
     "Method calls on arbitrary receivers resolve only when the method name is unique in the project.",
     "Guards are collected from the handler and project callees up to 3 hops; ordering and branching are not modelled.",
     "A capability guard anywhere on that call tree suppresses authorization findings for the entry.",
-    "Inheritance, imports and dynamic dispatch beyond the rules above are not resolved.",
+    "Inheritance, imports and dynamic dispatch beyond the rules above are not resolved; $this->$name() with "
+    "$name read from the request is expanded to the class's public methods, and $this->prop->m() resolves "
+    "through a single $this->prop = new C() assignment.",
     "Files with parse errors contribute registrations on a best-effort basis but no call graph.",
 ]
 
@@ -209,6 +213,7 @@ class _Project:
         self._callees: dict[tuple, list] = {}
         self._unit_calls: dict[tuple, list] = {}
         self._values = None
+        self._property_classes = None
 
     @property
     def values(self) -> Evaluator:
@@ -272,6 +277,28 @@ class _Project:
         units = self.methods_name.get(_fold(method))
         return self._unique(units) if units else None
 
+    def property_class(self, cls: str, prop: str) -> tuple[str, str] | None:
+        """(class spelling, namespace) when ``$this->prop = new C(...)`` assigns one class in ``cls``."""
+        if self._property_classes is None:
+            found = defaultdict(set)
+            for f in self.files.values():
+                for node in _walk(f.root) if f.valid else ():
+                    if node.type != "assignment_expression":
+                        continue
+                    left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+                    if (left is None or right is None or left.type != "member_access_expression"
+                            or right.type != "object_creation_expression"
+                            or f.text(left.child_by_field_name("object")) != "$this"):
+                        continue
+                    name = left.child_by_field_name("name")
+                    created = [c for c in right.named_children if c.type in {"name", "qualified_name"}]
+                    if name is not None and created:
+                        found[(_fold(f.class_at(node)), f.text(name))].add(
+                            (f.text(created[0]), f.namespace_at(node.start_byte)))
+            self._property_classes = found
+        classes = self._property_classes.get((_fold(cls), prop), ())
+        return next(iter(classes)) if len(classes) == 1 else None
+
     def resolve_call(self, f: _File, call):
         if call.mode == "function":
             return self.lookup_function(call.candidates)
@@ -286,6 +313,12 @@ class _Project:
             return found or self.method_by_name(method)
         if folded.endswith("wpdb") or folded == "parent":
             return None
+        property_match = re.fullmatch(r"\$this->(\w+)", receiver)
+        created = self.property_class(f.enclosing_class(call.span), property_match[1]) if property_match else None
+        if created:
+            found = self.lookup_method(self.class_candidates(*created), method)
+            if found:
+                return found
         return self.method_by_name(method)
 
     def callees(self, unit) -> list[tuple[tuple, object]]:
@@ -590,13 +623,43 @@ def _collect_guards(project: _Project, reach: dict) -> dict:
     return {key: [value for _, value in sorted(items.items())] for key, items in found.items()}
 
 
+def _request_dispatch(project: _Project, unit) -> tuple[str, list[tuple]] | None:
+    """(call spelling, units) when a method runs ``$this->$name()`` with ``$name`` read from the request.
+
+    The units are every public, non-static, non-magic method of the handler's class except the handler.
+    """
+    node = project.values.unit_node(unit)
+    f = project.files[unit[0]]
+    cls = f.enclosing_class(project.unit_span(unit))
+    if node is None or not cls:
+        return None
+    from_request = set()
+    for n in _walk(node):
+        left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
+        if (n.type == "assignment_expression" and left is not None and right is not None
+                and REQUEST_READ.search(f.data, right.start_byte, right.end_byte)):
+            from_request.add(f.text(left))
+    for call in _walk(node):
+        if call.type != "member_call_expression":
+            continue
+        name = call.child_by_field_name("name")
+        if (name is not None and name.type == "variable_name" and f.text(name) in from_request
+                and _fold(f.text(call.child_by_field_name("object"))) in {"$this", "self", "static"}):
+            methods = [(path, index) for path, file in project.files.items() if file.valid
+                       for index, d in enumerate(file.decls) if index and d.kind == "method"
+                       and d.name.rsplit("::", 1)[0] == cls and d.public and not d.static
+                       and not d.name.rsplit("::", 1)[1].startswith("__") and (path, index) != unit]
+            return f"{f.text(call.child_by_field_name('object'))}->{f.text(name)}()", methods
+    return None
+
+
 def discover_entry_points(sources: list[tuple[str, bytes]]) -> dict:
     project = _Project(sources)
     entries: list[dict] = []
     unresolved = 0
 
     def make_entry(f, *, kind, hook, route, methods, unauthenticated, permission, registration_span,
-                   spelling, unit, id_extra="", inference=None):
+                   spelling, unit, id_extra="", inference=None, dispatcher=None):
         nonlocal unresolved
         if unit is not None:
             decl = project.decl(unit)
@@ -607,10 +670,11 @@ def discover_entry_points(sources: list[tuple[str, bytes]]) -> dict:
             handler = {"spelling": spelling, "path": None, "span": None, "name": None}
             reach = {}
             unresolved += 1
-        guards = _collect_guards(project, reach)
+        guards = _collect_guards(project, {**project.reach(dispatcher), **reach} if dispatcher else reach)
         reach_items = sorted(({"path": u[0], "span": dict(project.unit_span(u)), "hops": hops}
                               for u, (hops, _, _) in reach.items()),
                              key=lambda item: (item["hops"], item["path"], item["span"]["start_byte"]))
+        dispatch = _request_dispatch(project, unit) if unit is not None and dispatcher is None else None
         entries.append({
             "id": _stable_id("E", 12, kind, f.path, registration_span["start_byte"],
                              registration_span["end_byte"], hook, route, spelling, id_extra),
@@ -620,6 +684,14 @@ def discover_entry_points(sources: list[tuple[str, bytes]]) -> dict:
             "handler": handler, "guards": guards, "reach": reach_items,
             **({"inference": inference} if inference else {}),
         })
+        if dispatch:
+            # One entry per method the request can select, so guards of one method do not cover the others.
+            for method_unit in dispatch[1]:
+                make_entry(f, kind=kind, hook=hook, route=route, methods=methods, unauthenticated=unauthenticated,
+                           permission=permission, registration_span=registration_span,
+                           spelling=project.decl(method_unit).name, unit=method_unit,
+                           id_extra=f"{id_extra}{project.decl(method_unit).name}",
+                           inference={**(inference or {}), "dispatch": dispatch[0]}, dispatcher=unit)
 
     for path, f in project.files.items():
         for node in _walk(f.root):
@@ -811,6 +883,14 @@ def _state_change_name(call) -> str | None:
     return None
 
 
+def _discloses_secret(project: _Project, f: _File, call) -> bool:
+    """A wp_send_json* call whose argument names an API key, secret, password or token."""
+    if call.mode != "function" or _function_name(call.spelling) not in JSON_RESPONSE_FUNCTIONS:
+        return False
+    argument = project.first_argument_text(f, call.span)
+    return argument is not None and bool(SECRET_NAME.search(argument))
+
+
 def _reads_request(project: _Project, reach: dict) -> bool:
     for unit in reach:
         f = project.files[unit[0]]
@@ -889,24 +969,27 @@ def authorization_findings(sources: list[tuple[str, bytes]], entries: dict) -> l
             tf = project.files[target[0]]
             for call in project.unit_calls(target):
                 name = _state_change_name(call)
+                if name is None and _discloses_secret(project, tf, call):
+                    changes.append((target, call, call.spelling, hops, True))
+                    continue
                 if name is None:
                     continue
                 if name in USER_META_FUNCTIONS:
                     first = project.first_argument_text(tf, call.span)
                     if first is not None and CURRENT_USER_ID.match(first.split(",")[0]):
                         continue
-                changes.append((target, call, name, hops))
+                changes.append((target, call, name, hops, False))
         changes.sort(key=lambda item: (item[0][0], item[1].span["start_byte"]))
         scope = _scope_of(entry, project)
         label = _registration_label(project, entry)
-        for target, call, name, hops in changes:
+        for target, call, name, hops, discloses in changes:
             chain = _chain(reach, target)
             for rule_class, applies in (("missing_authorization", wants_authz and not has_capability),
-                                        ("csrf", wants_csrf and not has_nonce)):
+                                        ("csrf", wants_csrf and not has_nonce and not discloses)):
                 if not applies:
                     continue
                 finding = _authz_finding(project, entry, rule_class, scope, label, target, call, name,
-                                         hops, chain)
+                                         hops, chain, discloses)
                 findings.setdefault(finding["id"], finding)
     return sorted(findings.values(), key=lambda x: (x["sink"]["path"], x["sink"]["span"]["start_byte"],
                                                     x["rule"], x["source"]["span"]["start_byte"]))
@@ -936,13 +1019,16 @@ def _registration_label(project: _Project, entry: dict) -> str:
     if inference and head:
         source = inference.get("hook_expression")
         detail = f" (hook name evaluated from {source})" if source else " (callback evaluated)"
+        if inference.get("dispatch"):
+            detail = f" (method selected by the request through {inference['dispatch']})"
         return f"{head.group(1)}('{entry['hook']}', …){detail}"
     if head:
         return f"{head.group(1)}({head.group(2)}, …)"
     return snippet[:60]
 
 
-def _authz_finding(project, entry, rule_class, scope, label, target, call, name, hops, chain) -> dict:
+def _authz_finding(project, entry, rule_class, scope, label, target, call, name, hops, chain,
+                   discloses=False) -> dict:
     rule = f"php.{'authz' if rule_class == 'missing_authorization' else 'csrf'}.{entry['kind']}"
     unauth = entry["unauthenticated"]
     registration = entry["registration"]
@@ -950,6 +1036,8 @@ def _authz_finding(project, entry, rule_class, scope, label, target, call, name,
         severity = "high" if unauth is True else "medium"
         cwe = "CWE-862"
         title = f"{name} reachable from {_entry_label(entry)} handler without a capability check"
+        if discloses:
+            title = f"Secret returned by {name} from {_entry_label(entry)} handler without a capability check"
     else:
         severity = "medium"
         cwe = "CWE-352"
@@ -970,7 +1058,7 @@ def _authz_finding(project, entry, rule_class, scope, label, target, call, name,
     for parent, via, child in chain:
         steps.append({"path": parent[0], "span": dict(via.span),
                       "reason": f"Calls {via.spelling}"})
-    steps.append({"path": target[0], "span": dict(call.span), "reason": f"State change {call.spelling}"})
+    steps.append({"path": target[0], "span": dict(call.span), "reason": f"{'Secret returned by' if discloses else 'State change'} {call.spelling}"})
     sink_path = target[0]
     finding = {
         "id": _stable_id("F", 16, rule, sink_path, call.span["start_byte"], registration["path"],

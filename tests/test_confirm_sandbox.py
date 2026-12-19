@@ -120,9 +120,36 @@ class SandboxTests(unittest.TestCase):
         fake = FakeDocker()
         removed = cs.sweep(fake)
         self.assertEqual(removed, 4)
-        self.assertIn(["ps", "-aq", "--filter", "label=codevisor.confirm"], fake.calls)
+        self.assertIn(["ps", "-a", "--filter", "label=codevisor.confirm", "--format",
+                       '{{.ID}} {{.Label "codevisor.confirm"}}'], fake.calls)
         self.assertIn(["network", "rm", "n1"], fake.calls)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_screenshot_runs_in_the_runner_with_room_for_chromium(self):
+        fake = FakeDocker()
+        with make(fake) as box:
+            fake.calls.clear()
+            original = box._docker
+            box._docker = lambda args, input=None, timeout=60: (
+                fake.calls.append([*args, input]) or (0, b'{"label": "x", "png": null}', b""))
+            self.assertEqual(box.screenshot({"label": "x", "html": "<p>"}), {"label": "x", "png": None})
+            box._docker = original
+        call = fake.calls[0]
+        self.assertEqual(call[:4], ["exec", "-i", "cvm-aaaaaaaa-runner", "python"])
+        self.assertIn("screenshot", call)
+        self.assertEqual(json.loads(call[-1]), {"label": "x", "html": "<p>"})
+        runner = next(c for c in self.runs(make_and_run()) if "cvm-aaaaaaaa-runner" in c)
+        self.assertEqual(runner[runner.index("--memory") + 1], "768m")
+        self.assertIn("/tmp:rw,nosuid,size=256m", runner)
+        self.assertEqual(runner[runner.index("--cap-drop") + 1], "ALL")
+
+
+def make_and_run():
+    fake = FakeDocker()
+    with make(fake):
+        pass
+    return fake
+

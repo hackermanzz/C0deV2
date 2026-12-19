@@ -1,5 +1,90 @@
 # Engineering status
 
+## 2026-12-19 · Studio navigation and notebooks
+
+New reviews open on Findings with the detail panel closed. Select a row to open the panel and press Escape to close it. Source and Notes sit beside Findings. More contains the other reader views. The project name opens the switcher. The Studio logo opens project management. Settings holds the theme and account controls. New review opens the file picker.
+
+Studio resumes the last available revision and view in this browser. Notes combines a private notebook for this revision with its existing code notes. The live web service was rebuilt on port 6969. All 717 image tests passed with zero skips. [Verification and limits](TESTING.md#studio-workspace-and-notebook) · [Design](ARCHITECTURE.md#studio-navigation-and-notebooks)
+
+## 2026-12-19 · Host-only model serving removed
+
+`connect_codex.py` and `connect_claude.py` now hold only what the `accounts` service calls: the sign-in checks and the review, triage, spec and summary CLI runs. Removed: the `docker exec … codex_link/claude_link` serve loops, the command-line entry points, Windows CLI discovery (`find_codex`, `find_claude`) and the `CREATE_NO_WINDOW`/`taskkill` process handling. `tests/test_host_imports.py`, which checked that these modules import under Windows Python, is deleted, along with the serve and CLI-discovery tests. Docstrings in the triage and summary contracts now name the accounts service instead of a host helper.
+
+## 2026-12-19 · Dynamic tests run in Docker, no Windows launchers
+
+The sandbox helper now runs as the Compose `sandbox` service, the same way account sign-in moved into `accounts`. **Run dynamic test** works once the stack is up. Nothing is installed or started on Windows. `Connect-Confirm.cmd`, `Install-Connector.cmd`, `Connector-Setup.ps1`, `connector_host.py` and `connector_link.py` are removed, so the project has no `.cmd` or `.ps1` files. The broker's `/connector` routes and Studio's host-connector fallback are gone too.
+
+The service is the only one with the Docker socket. It runs as uid 10001 with only the root group, all capabilities dropped, a read-only root and no network. It reads uploads from the `revisions` volume read-only and writes evidence to `./confirmations` as before. The broker reaches it over a private socket volume. A kept sandbox is now checked from inside its relay container, because the host's loopback port is not reachable from the service.
+
+Live, the `sandbox` image ran as Compose configures it on the `cvm-sqli` fixture with a kept sandbox. The result was **Confirmed** and the evidence was written to the host folder. The kept site answered HTTP 200 on this computer, and End removed all 5 resources. All 719 image tests passed with zero skips. The running stack was not rebuilt. To use the change, run `docker compose up -d --build`. Windows users can delete the old scheduled task named `Code Visualizer - Connector (<SID>)` from Task Scheduler. [Evidence and limits](TESTING.md#sandbox-service-in-docker) · [Design](ARCHITECTURE.md#dynamic-confirmation)
+
+## 2026-12-19 · Standalone site removed
+
+Removed the separate WordPress site, panel and loopback relay. Account connections remain in Studio. The original confirmation workflow and its host launchers are unchanged.
+
+## 2026-12-18 · Connect accounts from the browser
+
+Removed the three manual model launchers, the old Codex setup shortcut and the empty providers overlay. Omit `-f compose.providers.yaml` from older start commands. The remaining Windows launchers support the optional sandbox.
+
+Open [Connect accounts](http://127.0.0.1:6969/#connect-accounts) in Studio and choose ChatGPT (Codex), Claude or both. Follow the provider link and the instructions in that row. Standard Docker Compose includes both CLIs. It needs no Windows helper for account connections. Existing Windows users sign in once in the new Docker environment. A saved CLI login is shared by users of this workstation and remains after Disconnect.
+
+Chrome reached both sign-in prompts on a fresh stack with no host connector. Final authentication and model calls were simulated. All 86 account and provider tests passed. The full suite passed 744 tests with the missing test fixture mounted read-only. [Evidence and limits](TESTING.md#browser-sign-in-in-docker) · [Design](ARCHITECTURE.md#browser-sign-in-in-docker)
+
+## 2026-12-18 · No console windows during dynamic tests
+
+A dynamic test no longer flashes command-prompt windows or takes focus from Studio. The connector runs under `pythonw.exe`, which has no console, and it started the sandbox helper the same way. Each `docker` call the helper made (dozens per test) therefore opened a console window of its own. The connector now starts the helper with the `python.exe` beside it and `CREATE_NO_WINDOW`, so the helper owns one hidden console that every `docker` call shares. Live, during a full kept-sandbox test, a sampler that checked every 100 ms saw 0 new visible console windows, and the test was still **Confirmed**. `test_connector_host` covers the interpreter choice. To use it, run `Install-Connector.cmd` again. A helper that is already running keeps the old behaviour until it exits.
+
+## 2026-12-17 · Kept sandboxes and test transcripts
+
+**Run dynamic test** on one finding now keeps its WordPress sandbox (core and the uploaded plugin, set up as the test left it) open after the test, until the owner presses **End** in the finding panel. The panel shows:
+- **Open site**, **Log in** and **wp-admin** links to `http://cvm-<run>.localhost:<port>/`, which works only from this computer.
+- The throwaway account for each role.
+- **What the test used**, for each attempt:
+  - Claude's test plan, including plans the validator refused before anything ran.
+  - Placeholder values and fixtures.
+  - Every HTTP request and response, with cookies redacted and bodies cut to 16 KB.
+  - Each fixed harness PHP script and the JSON input it was given.
+  - The oracle's decision and the setup log.
+
+Only single-finding manual runs keep their sandbox. **Test likely-real**, automatic runs and earlier attempts that Claude retried are removed as before. At most 3 sandboxes stay open; past that the test runs and is removed, and the panel says why. Running a finding again ends its earlier sandbox.
+
+WordPress stays on its `--internal` network. A relay container, which runs only `confirm_runner.py relay`, publishes one port on 127.0.0.1 and forwards it to WordPress. Live, from the kept sandbox: `fsockopen 1.1.1.1:443` and DNS were blocked, the login page loaded through the relay with links that follow its address, and End removed all 5 resources. 752 image tests ran with zero skips. The one failure is the pre-existing `test_mu_plugin_dir`.
+
+To use it:
+- Rebuild the Compose stack.
+- Run `Install-Connector.cmd` again. Until the helper runs the new code, it refuses run requests that carry the keep flag.
+
+[Evidence and limits](TESTING.md#kept-sandboxes-and-transcripts) · [Design](ARCHITECTURE.md#kept-sandboxes-and-test-transcripts)
+
+## 2026-12-17 · State-change tests measure what the finding claims
+
+The dynamic test on pickybooking 1.0.36 reported **Confirmed** for "anonymous visitors can trash posts" (`wp_trash_post` in `Frontend::send_book`). That result was wrong. The test counted every post on the site. The anonymous booking it sent saved one more booking, which is what the form is for, and the count went from 4 to 5. The plugin only trashes the booking that same request created, and only when payment setup fails.
+
+What changed:
+- A state-change test now states the change it expects: changed, increased, decreased or removed. It is confirmed only by that change.
+- Post counts are limited to one post type and leave out trashed posts.
+- A test can watch one specific post that the harness creates and the administrator owns. The request names that post through `{{POST_ID}}`.
+- The finding's sink decides what may be watched. A `wp_trash_post` finding must watch a post being removed, or a count falling.
+- When a missing-authorization test watches a count rise, it must also send the plugin's ordinary request first. If the ordinary request makes the same change, the result is **Not reproduced**.
+
+The new owned fixture `cvm-public-form` mirrors the pickybooking pattern. Live in the sandbox, the vulnerable variant was **confirmed** (the administrator's post went to trash). The sanitized variant was **not reproduced**, even though it saved a booking. The pickybooking-style count spec was **not reproduced** on both variants, because the ordinary request added the same booking. 679 image tests ran with zero skips. The one failure is the pre-existing `test_mu_plugin_dir`.
+
+To use the fix:
+- Rebuild the Compose stack.
+- Run `Install-Connector.cmd` again, so Claude gets the new test-plan schema.
+- Restart `Connect-Confirm.cmd` if it is running.
+- Press **Run dynamic test** on the pickybooking finding to replace its old **Confirmed** record.
+
+[Evidence and limits](TESTING.md#state-change-checks) · [Design](ARCHITECTURE.md#state-change-checks-watch-the-sinks-own-effect)
+
+## 2026-12-17 · Tidier Findings and a Run test button
+
+**Findings** now opens with the Inputs and Scopes tree folded away. A panel button beside the tabs shows it again, and the browser remembers the choice. The header holds the actions as buttons: **Check top 20**, **Test likely-real N**, JSON and SARIF. Filters fold into one control, and each row is one meta line plus `hook → sink file:line`.
+
+A selected finding has a toolbar with **Sink**, **Source**, **Re-check with Claude** and **Run dynamic test**. A finding no template can test, such as command injection or a `wp_hook` entry, shows no test button and says why.
+
+Why dynamic testing did not run: on the pickybooking 1.0.36 revision, Claude rated all 21 findings likely false positives. Automatic selection therefore picked none. The manual button also stayed disabled because `Connect-Confirm.cmd` was not running. The installed connector now starts that helper when **Run dynamic test** is pressed, after one more run of `Install-Connector.cmd`. Only one helper sweeps leftover sandboxes, and only after it owns the broker link. 657 of 658 image tests passed. The one failure, `test_mu_plugin_dir`, already failed before this change because the image leaves out `docker/confirm/`. [Evidence and limits](TESTING.md#findings-sidebar-and-test-button) · [Design](ARCHITECTURE.md#findings-test-button)
+
 ## 2026-12-17 · Connect ChatGPT or Claude with one click
 
 **Connect accounts** on the Studio home page now has a **Connect** button for ChatGPT (Codex) and for Claude (Claude Code, Sonnet and Opus together). Nobody types a command. If the CLI is signed in, the model comes up in about a second. If not, the provider's own sign-in opens. **Disconnect** stops serving and keeps the CLI signed in. The panel and the upload form's model choices update by themselves. Each workstation needs one setup step: double-click `Install-Connector.cmd`. It installs a per-user task that replaces the Codex-only auto-connect and serves both providers. At sign-in it reconnects earlier choices without opening a sign-in. The browser can send only an account name and connect or disconnect. A sign-in window opens only after a click, and a missing CLI shows a link to its installation guide.

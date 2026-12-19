@@ -1,5 +1,6 @@
 """Studio's Connect accounts panel: one-click Connect for ChatGPT and Claude, no host commands."""
 
+import os
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -11,15 +12,16 @@ def options(**models):
     return [{"id": key, "label": key, "model": models.get(key)} for key in ids]
 
 
-MISSING = {"connector": False}
-READY = {"connector": True, "accounts": {"codex": "off", "claude": "signing_in"}}
+READY = {"codex": {"state": "off"}, "claude": {"state": "signing_in"}}
 
 
 class ConnectPanelTests(TestCase):
     def setUp(self):
+        # The accounts service is configured; each test chooses whether it answers.
         self.patches = [patch("app.provider_options", return_value=options()),
-                        patch("app.connector_report", return_value=MISSING)]
-        self.provider_options, self.report = (p.start() for p in self.patches)
+                        patch("app.account_request", return_value=None),
+                        patch.dict(os.environ, CODEVISOR_ACCOUNT_SOCKET="/run/account-control/login.sock")]
+        self.provider_options, self.report, _ = (p.start() for p in self.patches)
         for item in self.patches:
             self.addCleanup(item.stop)
 
@@ -33,9 +35,10 @@ class ConnectPanelTests(TestCase):
         with client.session_transaction() as session:
             return session["request_token"]
 
-    def test_missing_connector_offers_one_time_double_click_setup(self):
+    def test_missing_service_explains_recovery_without_host_scripts(self):
         section = self.page()
-        self.assertIn("Install-Connector.cmd", section)
+        self.assertNotIn(".cmd", section)
+        self.assertIn("accounts service", section)
         self.assertIn('data-connector="missing"', section)
         self.assertEqual(section.count("data-connect-action disabled"), 2)
         for command in ("codex login", "claude auth login", "Connect-Claude.cmd", "Codex-Autoconnect.ps1", "data-copy"):
@@ -57,42 +60,41 @@ class ConnectPanelTests(TestCase):
         self.assertIn("Connected · claude-sonnet-5-5, claude-opus-5-5", section)
         self.assertIn(">Disconnect</button>", section)
 
-    def test_panel_has_no_credential_fields(self):
-        section = self.page()
-        self.assertNotIn("<input", section)
-        self.assertNotIn("<form", section)
-
     def test_status_reports_states_and_models(self):
         self.report.return_value = READY
         self.provider_options.return_value = options(codex="gpt-test")
         with flask_app.app.test_client() as client:
             data = client.get("/connect/status").get_json()
-        self.assertEqual(data, {"connector": True, "accounts": {
+        self.assertEqual(data, {"connector": True, "managed": True, "accounts": {
             "codex": {"state": "off", "models": ["gpt-test"], "providers": {"codex": "gpt-test"}},
             "claude": {"state": "signing_in", "models": [],
                        "providers": {"claude_code": None, "claude_code_opus": None}}}})
 
     def test_connect_needs_the_page_request_token(self):
-        with patch("app.connector_command") as command, flask_app.app.test_client() as client:
+        with flask_app.app.test_client() as client:
             client.get("/")
+            self.report.reset_mock()
             self.assertEqual(client.post("/connect/claude/connect").status_code, 403)
             self.assertEqual(client.post("/connect/claude/connect",
                                          headers={"X-Codevisor-Request-Token": "x" * 64}).status_code, 403)
-            command.assert_not_called()
+            self.report.assert_not_called()
 
     def test_connect_forwards_only_fixed_accounts_and_operations(self):
-        with patch("app.connector_command", return_value=True) as command, flask_app.app.test_client() as client:
+        self.report.return_value = READY
+        with flask_app.app.test_client() as client:
             headers = {"X-Codevisor-Request-Token": self.token(client)}
+            self.report.reset_mock()
             response = client.post("/connect/claude/connect", headers=headers)
             self.assertEqual(response.status_code, 202)
             self.assertIn("accounts", response.get_json())
             self.assertEqual(client.post("/connect/codex/disconnect", headers=headers).status_code, 202)
             for path in ("/connect/gemini/connect", "/connect/claude/login", "/connect/claude/connect/now"):
                 self.assertEqual(client.post(path, headers=headers).status_code, 404, path)
-            self.assertEqual([c.args for c in command.call_args_list], [("connect", "claude"), ("disconnect", "codex")])
+            self.assertEqual([(c.args[1], c.kwargs) for c in self.report.call_args_list],
+                             [("connect", {"account": "claude"}), ("disconnect", {"account": "codex"})])
 
-    def test_connect_without_connector_returns_503(self):
-        with patch("app.connector_command", return_value=False), flask_app.app.test_client() as client:
+    def test_connect_without_accounts_service_returns_503(self):
+        with flask_app.app.test_client() as client:
             response = client.post("/connect/codex/connect", headers={"X-Codevisor-Request-Token": self.token(client)})
             self.assertEqual(response.status_code, 503)
 

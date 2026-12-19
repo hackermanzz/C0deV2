@@ -1,27 +1,28 @@
-"""Private Linux socket to the host's dynamic confirmation helper (runs via `docker exec -i`)."""
+"""Private Unix socket between the review broker and the Docker sandbox service (connect_confirm.py).
 
-import errno
+The sandbox service owns the socket on a volume that only it and the broker mount. Each connection carries one
+JSON line: "status", {"kind": "run", "request": ...} or {"kind": "close", "run_id": ...}, and one JSON line back.
+"""
+
 import json
-import select
 import socket
-import sys
+import subprocess
 import threading
 from socketserver import StreamRequestHandler, ThreadingUnixStreamServer
 
-from confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_MAX_RESPONSE, CONFIRM_TIMEOUT, validate_result,
+from confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_MAX_RESPONSE, RUN_ID, validate_result,
                               validate_run_request)
 
-# Abstract Unix sockets are local to this container's network namespace.
-ADDRESS = "\0codevisor-confirm"
+ADDRESS = "/run/codevisor-confirm/confirm.sock"
 ENVELOPE = 4096
 STATUS_LIMIT = 1024
-POLL_SECONDS = 10
 HELPER = {"helper": "connect_confirm", "version": 1}
 BUSY = {"busy": True}
 
 
 def send_request(payload, timeout=0.35, address=ADDRESS):
-    """Ask the link: "status" or {"kind": "run", "request": ...}; the answer is bounded by the kind."""
+    """Ask the sandbox service: "status", {"kind": "run", "request": ...} or {"kind": "close", "run_id": ...}.
+    The answer is bounded by the kind."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout)
         client.connect(address)
@@ -46,7 +47,7 @@ class LinkHandler(StreamRequestHandler):
             server = self.server
             result = None
             if request == "status":
-                result = server.helper
+                result = HELPER
             elif isinstance(request, dict) and request.keys() == {"kind", "request"} and request["kind"] == "run" \
                     and validate_run_request(request["request"]) is None:
                 run = request["request"]
@@ -54,9 +55,20 @@ class LinkHandler(StreamRequestHandler):
                     result = BUSY
                 else:
                     try:
-                        result = server.exchange({"kind": "run", "request": run}, CONFIRM_TIMEOUT + 10,
-                                                 CONFIRM_MAX_RESPONSE)
+                        result = server.helper.handle(run)
                         validate_result(result, run["run_id"])
+                    finally:
+                        server.running.release()
+            elif isinstance(request, dict) and request.keys() == {"kind", "run_id"} and request["kind"] == "close" \
+                    and isinstance(request["run_id"], str) and RUN_ID.fullmatch(request["run_id"]):
+                # One sandbox operation at a time: while a test runs, End answers busy instead of waiting.
+                if not server.running.acquire(blocking=False):
+                    result = BUSY
+                else:
+                    try:
+                        result = {"closed": True, "removed": server.helper.close(request["run_id"])}
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        result = {"closed": False, "removed": 0}
                     finally:
                         server.running.release()
             self.wfile.write(json.dumps(result, separators=(",", ":")).encode() + b"\n")
@@ -65,51 +77,11 @@ class LinkHandler(StreamRequestHandler):
 
 
 class ConfirmLink(ThreadingUnixStreamServer):
+    """Serves the broker's requests with `helper` (connect_confirm.Helper: handle(request), close(run_id))."""
+
     daemon_threads = True
 
-    def __init__(self, address=ADDRESS):
-        self.helper = None
-        self.lock = threading.Lock()
+    def __init__(self, helper, address=ADDRESS):
+        self.helper = helper
         self.running = threading.Lock()
-        self.disconnected = threading.Event()
         super().__init__(address, LinkHandler)
-
-    def exchange(self, request, timeout=20, limit=STATUS_LIMIT):
-        with self.lock:
-            if self.disconnected.is_set():
-                raise ValueError("Host disconnected")
-            try:
-                print(json.dumps(request, separators=(",", ":")), flush=True)
-                if not select.select([sys.stdin.buffer], [], [], timeout)[0]:
-                    raise ValueError("Host timed out")
-                return read_message(sys.stdin.buffer, limit)
-            except (OSError, ValueError, RecursionError):
-                self.disconnected.set()
-                raise
-
-
-def main():
-    try:
-        with ConfirmLink() as link:
-            threading.Thread(target=link.serve_forever, daemon=True).start()
-            try:
-                while True:
-                    reply = link.exchange("status")
-                    if reply != HELPER:
-                        break
-                    link.helper = reply
-                    if link.disconnected.wait(POLL_SECONDS):
-                        break
-            finally:
-                link.helper = None
-                link.shutdown()
-    except OSError as exc:
-        if exc.errno == errno.EADDRINUSE:
-            sys.exit(3)
-        sys.exit(1)
-    except (ValueError, RecursionError):
-        sys.exit(1)
-
-
-if __name__ == "__main__":
-    main()

@@ -1,4 +1,4 @@
-// A user can open the upload form before a host connector attaches.
+// A user can open the upload form before a model account is connected in the accounts service.
 const providers = [
     {attribute: "codexStatus", value: "codex", label: "Codex (ChatGPT)", message: "Codex connected through ChatGPT. Select it above to use it for this revision.", name: "Codex"},
     {attribute: "claudeOpusStatus", value: "claude_code_opus", label: "Claude Opus (Claude Code)", message: "Claude Opus connected through Claude Code. Select it above to use it for this revision.", name: "Claude Opus"},

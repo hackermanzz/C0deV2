@@ -1,7 +1,7 @@
-"""Host helper for dynamic confirmation: runs one validated spec in a disposable offline WordPress sandbox.
+"""Sandbox service for dynamic confirmation: runs one validated spec in a disposable offline WordPress sandbox.
 
-The helper is the only component that drives Docker. It links to the review broker with
-`docker exec -i <broker> python -m confirm_link` and speaks JSON lines: "status" and {"kind": "run", ...}.
+Runs as the Compose `sandbox` service, the only component that drives Docker (through the mounted Docker socket).
+It reads the retained upload from the revisions volume and answers the review broker on confirm_link's socket.
 """
 
 import argparse
@@ -13,29 +13,24 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
-import sys
-import tempfile
 import time
 
 import confirm_environment as environment
 import confirm_plugin as plugin
 import confirm_sandbox as sandbox_module
-from confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_TIMEOUT, LIMITS, MAX_OBSERVATIONS, REVISION_NAME,
-                              make_result, validate_run_request)
+from confirm_link import ADDRESS, ConfirmLink
+from confirm_protocol import (CONFIRM_TIMEOUT, LIMITS, MAX_OBSERVATIONS, MAX_OPEN_SANDBOXES, RUN_ID, make_result,
+                              validate_run_request, validate_sandbox, validate_transcript)
 
 ROOT = Path(__file__).resolve().parent
 EVIDENCE_DIR = "confirmations"
 DEPENDENCY_DIR = ROOT / "inputs" / "dependencies"
-DEFAULT_BROKER = "code-visualizer-review-broker-1"
-DEFAULT_WORKER = "code-visualizer-worker-1"
-HELPER = {"helper": "connect_confirm", "version": 1}
-ENVELOPE = 4096
+UPLOAD_DIR = ROOT / "uploads" / "user_upload"
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_EVIDENCE_FILE = 8 * 1024 * 1024
 MAX_EVIDENCE_FILES = 200
 SANDBOX_SECONDS = CONFIRM_TIMEOUT - 240
 PROBLEM_CODES = {"keys", "identity", "finding", "size", "malformed"}
-PROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.stdout is None else 0
 
 
 class Outcome(Exception):
@@ -50,17 +45,18 @@ def utc_stamp(now=None):
     return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
 
 
-def fetch_from_worker(worker, request, docker=("docker",)):
-    """Read the retained upload from the worker container (interface 5), capped at 64 MiB."""
-    path = "/app/uploads/user_upload/%s/%s" % (request["revision"], request["archive"])
-    with subprocess.Popen([*docker, "exec", worker, "cat", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          creationflags=PROCESS_FLAGS) as proc:
-        data = proc.stdout.read(MAX_ARCHIVE + 1)
-        if len(data) > MAX_ARCHIVE:
-            proc.kill()
-            raise Outcome("harness_error", "sandbox_failed", "Archive exceeds the size limit")
-        if proc.wait() != 0 or not data:
-            raise Outcome("harness_error", "sandbox_failed", "The retained upload could not be read")
+def read_upload(request, folder=UPLOAD_DIR):
+    """The retained upload from the revisions volume, capped at 64 MiB. Revision and archive names are validated
+    by validate_run_request, so the path stays inside the folder."""
+    try:
+        with open(Path(folder) / request["revision"] / request["archive"], "rb") as handle:
+            data = handle.read(MAX_ARCHIVE + 1)
+    except OSError:
+        raise Outcome("harness_error", "sandbox_failed", "The retained upload could not be read")
+    if len(data) > MAX_ARCHIVE:
+        raise Outcome("harness_error", "sandbox_failed", "Archive exceeds the size limit")
+    if not data:
+        raise Outcome("harness_error", "sandbox_failed", "The retained upload could not be read")
     return data
 
 
@@ -154,7 +150,9 @@ class Helper:
             if problem in PROBLEM_CODES:
                 return make_result(run_id, "harness_error", "invalid_response", "Malformed run request")
             return make_result(run_id, "not_testable", "spec_rejected", problem)
-        state = {"evidence": None, "environment": None, "files": {}, "info": {}}
+        state = {"evidence": None, "environment": None, "files": {}, "info": {}, "sandbox": None}
+        if request.get("keep") is True:
+            state["sandbox"] = {"state": "not_kept", "reason": "The test did not finish, so no sandbox was kept."}
         try:
             result = self._run(request, state)
         except Outcome as outcome:
@@ -206,19 +204,37 @@ class Helper:
             harness = self.harness_loader()
         except ImportError:
             raise Outcome("harness_error", "sandbox_failed", "harness unavailable")
+        keep = request.get("keep") is True
+        if keep and len(sandbox_module.list_kept(self.runner)) >= MAX_OPEN_SANDBOXES:
+            keep = False
+            state["sandbox"] = {"state": "not_kept",
+                                "reason": "%d sandboxes are already open. End one in Studio to keep the next."
+                                          % MAX_OPEN_SANDBOXES}
+        options = {"keep": True} if keep else {}
         box = self.sandbox_factory(
             request["run_id"], wp_image=env["images"]["wordpress"]["tag"], db_image=env["images"]["mariadb"]["tag"],
             runner_image=env["images"]["runner"]["tag"], plugin_zip=package, plugin_slug=root["slug"],
             php_only=inspected["php_only"], dependencies=dependencies, runner=self.runner,
-            mu_plugin_dir=getattr(harness, "MU_PLUGIN_DIR", None), max_seconds=SANDBOX_SECONDS)
+            mu_plugin_dir=getattr(harness, "MU_PLUGIN_DIR", None), max_seconds=SANDBOX_SECONDS, **options)
         try:
             with box as live:
                 state["info"]["sandbox"] = live.setup_info
                 outcome = harness.run_test(live, request["spec"], request["finding"], request["run_id"])
+                if keep:
+                    try:
+                        state["sandbox"] = live.open_for_owner()
+                    except sandbox_module.SandboxError as error:
+                        state["sandbox"] = {"state": "not_kept", "reason": (
+                            "The sandbox could not be opened on this computer, so it was removed: %s"
+                            % " ".join(str(error).split()))[:LIMITS["reason"]]}
         finally:
             state["files"]["logs/setup.log"] = box.setup_log()
             state["info"]["sandbox"] = getattr(box, "setup_info", {})
         return outcome
+
+    def close(self, run_id):
+        """Remove a kept sandbox (or whatever is left of the run). Idempotent."""
+        return sandbox_module.close_kept(run_id, self.runner)
 
     def _dependencies(self, headers, state):
         found, record = [], []
@@ -279,8 +295,25 @@ class Helper:
                 path = evidence.relative
             except OSError:
                 self.log("evidence could not be written")
-        return make_result(run_id, result["result"], result["reason"], detail, environment=compact,
-                           observations=observations, evidence_path=path, duration_ms=duration)
+        transcript = result.get("transcript") if isinstance(result.get("transcript"), dict) else None
+        if transcript is not None:
+            transcript = dict(transcript, setup_log=state["files"].get("logs/setup.log", "")[-16000:])
+            try:
+                validate_transcript(transcript)
+            except (ValueError, TypeError):
+                transcript = None
+        sandbox = state.get("sandbox")
+        try:
+            validate_sandbox(sandbox) if sandbox is not None else None
+        except (ValueError, TypeError):
+            sandbox = {"state": "not_kept", "reason": "The kept sandbox's details were unusable."}
+        try:
+            return make_result(run_id, result["result"], result["reason"], detail, environment=compact,
+                               observations=observations, evidence_path=path, duration_ms=duration,
+                               transcript=transcript, sandbox=sandbox)
+        except ValueError:
+            return make_result(run_id, result["result"], result["reason"], detail, environment=compact,
+                               observations=observations, evidence_path=path, duration_ms=duration, sandbox=sandbox)
 
     @staticmethod
     def _compact_environment(env, info):
@@ -294,37 +327,6 @@ class Helper:
                 "dependencies": [item["slug"] for item in info.get("dependencies", [])]}
 
 
-# Link ----------------------------------------------------------------------------------------------------
-
-
-def serve(helper, container, docker=("docker",), out=print):
-    command = [*docker, "exec", "-i", container, "python", "-m", "confirm_link"]
-    limit = CONFIRM_MAX_REQUEST + ENVELOPE
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          creationflags=PROCESS_FLAGS) as proc:
-        announced = False
-        try:
-            while line := proc.stdout.readline(limit + 1):
-                if len(line) > limit or not line.endswith(b"\n"):
-                    raise ValueError("Invalid request")
-                request = json.loads(line)
-                if request == "status":
-                    if not announced:
-                        out("Connected to the review broker. Keep this window open.")
-                        announced = True
-                    reply = HELPER
-                elif isinstance(request, dict) and request.get("kind") == "run":
-                    reply = helper.handle(request.get("request"))
-                else:
-                    reply = None
-                proc.stdin.write(json.dumps(reply, separators=(",", ":")).encode() + b"\n")
-                proc.stdin.flush()
-            return proc.wait(timeout=5)
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-
-
 def status():
     docker = shutil.which("docker")
     code = environment.run_docker(["version", "--format", "{{.Server.Version}}"], timeout=30) if docker else None
@@ -336,16 +338,25 @@ def status():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--container", default=DEFAULT_BROKER, help="Compose review-broker container")
-    parser.add_argument("--worker", default=DEFAULT_WORKER, help="Compose worker container holding the uploads")
     parser.add_argument("--status", action="store_true", help="Print Docker and image state, then exit")
     parser.add_argument("--rebuild", action="store_true", help="Rebuild images instead of reusing local tags")
     parser.add_argument("--run-file", help="Run one request JSON file locally (needs --archive)")
     parser.add_argument("--archive", help="Local archive for --run-file")
+    parser.add_argument("--keep", action="store_true", help="With --run-file, keep the sandbox open afterwards")
+    parser.add_argument("--list-open", action="store_true", help="Print the run ids of kept sandboxes, then exit")
+    parser.add_argument("--close", metavar="RUN_ID", help="Remove one kept sandbox, then exit")
+    parser.add_argument("--close-all", action="store_true", help="Remove every kept sandbox, then exit")
     args = parser.parse_args()
-    pattern = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
-    if not all(re.fullmatch(pattern, value) for value in (args.container, args.worker)):
-        parser.error("Invalid container name")
+    if args.list_open or args.close or args.close_all:
+        if args.close and not RUN_ID.fullmatch(args.close):
+            parser.error("--close needs a 32-character run id")
+        runs = sandbox_module.list_kept() if (args.list_open or args.close_all) else [args.close]
+        if args.list_open:
+            print(json.dumps(runs))
+            return
+        for run in runs:
+            print("Removed %d resources of %s." % (sandbox_module.close_kept(run), run))
+        return
     if not shutil.which("docker"):
         parser.error("Install Docker.")
     if args.status:
@@ -355,23 +366,22 @@ def main():
         if not args.archive:
             parser.error("--run-file needs --archive")
         request = json.loads(Path(args.run_file).read_text(encoding="utf-8"))
+        if args.keep:
+            request["keep"] = True
         local = Path(args.archive).read_bytes()
         helper = Helper(fetch=lambda _request: local, rebuild=args.rebuild, log=print)
         sandbox_module.sweep()
         print(json.dumps(helper.handle(request), indent=2))
         return
-    helper = Helper(fetch=lambda request: fetch_from_worker(args.worker, request), rebuild=args.rebuild)
+    # Only this service drives sandboxes, so leftovers of a run cut short by a restart are removed first.
     removed = sandbox_module.sweep()
     if removed:
-        print("Removed %d stale sandbox resources." % removed)
-    print("Waiting for the Code Visualizer review broker. Ctrl+C disconnects.", flush=True)
-    while True:
-        try:
-            if serve(helper, args.container) == 3:
-                sys.exit("A confirmation helper is already connected.")
-        except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
-            pass
-        time.sleep(5)
+        print("Removed %d stale sandbox resources." % removed, flush=True)
+    os.umask(0o077)
+    Path(ADDRESS).unlink(missing_ok=True)
+    with ConfirmLink(Helper(fetch=read_upload, rebuild=args.rebuild)) as link:
+        print("Sandbox service ready.", flush=True)
+        link.serve_forever()
 
 
 if __name__ == "__main__":

@@ -52,6 +52,7 @@ def verify(browser, base, local=False):
     page.wait_for_url("**/studio/*", timeout=30000)
     name = urlsplit(page.url).path.split("/")[-1]
     try:
+        page.locator(".tabs").get_by_role("link", name="Source", exact=True).click()
         if local:
             verify_live_map(owner, base, name)
         page.evaluate("window.sameReader = true")
@@ -100,7 +101,8 @@ def verify(browser, base, local=False):
         assert offset > 0 and tree.evaluate("el => el.scrollTop") == offset
         expect(search).to_have_value("caption")
         assert not page.locator(".locations").evaluate("el => el.open")
-        page.locator(".revision a").first.click()
+        page.locator(".more summary").click()
+        page.get_by_role("link", name="Input map", exact=True).click()
         page.get_by_role("link", name="Query parameters · 48").click()
         page.get_by_role("link", name="Next markers").click()
         link = page.get_by_role("link", name="Reader.php:163", exact=True)
@@ -113,11 +115,13 @@ def verify(browser, base, local=False):
         expect(code.locator(".active")).to_be_in_viewport()
         expect(page.locator("#wrap")).to_have_attribute("aria-pressed", "true")
         expect(search).to_have_value("caption")
+        page.locator(".more summary").click()
         page.get_by_role("link", name="Security", exact=True).click()
         page.get_by_text("Next calls").click()
         page.locator(".control-row").filter(has_text="Reader.php:164").click()
         expect(page.locator("mark")).to_have_text("htmlspecialchars")
         expect(code.locator(".active .number")).to_have_text("164")
+        page.locator(".more summary").click()
         page.get_by_role("link", name="Back to input map").click()
         expect(page.locator(".input-filters [aria-current]")).to_have_text("Query parameters · 48")
         expect(link).to_be_in_viewport()

@@ -1,4 +1,4 @@
-"""Exercise host authentication, process arguments and result validation without real credentials."""
+"""Exercise Codex sign-in checks, process arguments and result validation without real credentials."""
 
 import json
 from subprocess import CompletedProcess, TimeoutExpired

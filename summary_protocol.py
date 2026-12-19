@@ -1,10 +1,10 @@
 """Shared contract for the model-written findings summary (stdlib only).
 
 The worker builds a compact, source-free digest of the saved findings report. The broker relays it to
-a host helper that asks a signed-in Claude Code CLI, with every tool disabled, for a short plain-language
-summary. Counts are computed here from the report and shown by the application itself; the model only
-writes the prose and groups findings by id. Every party validates the request, and the reply is
-validated against the digest before it is stored or shown.
+the Compose accounts service, which asks a signed-in Claude Code CLI, with every tool disabled,
+for a short plain-language summary. Counts are computed here from the report and shown by the
+application itself; the model only writes the prose and groups findings by id. Every party validates
+the request, and the reply is validated against the digest before it is stored or shown.
 """
 
 import json
@@ -139,7 +139,7 @@ def parse_summary(data, payload):
 
 
 def parse_summary_result(data, result):
-    """Validate the broker/helper envelope {"summary", "model", "duration_ms"}."""
+    """Validate the broker/accounts-service envelope {"summary", "model", "duration_ms"}."""
     if not isinstance(result, dict) or set(result) != {"summary", "model", "duration_ms"}:
         raise ValueError("Malformed summary result")
     model, duration = result["model"], result["duration_ms"]

@@ -44,8 +44,10 @@ def spec_for(finding):
             "params": [{"name": "t", "value": "{{MARKER}}", "location": "query"}], "fixtures": [],
             "oracle": {"kind": ORACLES[kind], "compare_role": "administrator" if kind == "missing_authorization"
                        else None,
-                       "observe": {"type": "option", "name": "cv_opt", "key": None} if kind == "csrf" else None},
-            "rationale": "Send the marker through the handler."}
+                       "observe": {"type": "option", "name": "cv_opt", "key": None, "expect": "changed"}
+                       if kind == "csrf" else None},
+            "rationale": "Send the marker through the handler.",
+         "manual": {"setup": [], "steps": ["Open {{SITE_URL}}.", "Send the request."], "vulnerable_if": "The marker appears.", "safe_if": "It does not."}, "screenshots": []}
 
 
 def result_for(run_id, result="confirmed", reason="oracle_observed", detail=""):
@@ -131,7 +133,7 @@ class ConfirmJobTests(TestCase):
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(lambda: (self.server.shutdown(), self.server.server_close()))
-        for name in ("RETRY_DELAY",):
+        for name in ("RETRY_DELAY", "HELPER_WAIT"):
             patcher = patch.object(finding_confirm, name, 0)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -327,7 +329,7 @@ class ConfirmJobTests(TestCase):
 
     def test_helper_unavailable_records_all_and_stops(self):
         self.server.connected = False
-        self.assertEqual(self.run_job(self.ids[:3]), "done")
+        self.assertEqual(self.run_job(self.ids[:3], trigger="auto"), "done")
         self.assertEqual((self.server.spec_calls, self.server.run_calls), ([], []))
         document = self.saved()
         self.assertEqual(document["helper"], {"connected": False})
@@ -336,6 +338,14 @@ class ConfirmJobTests(TestCase):
             self.assertEqual((record["state"], record["result"], record["reason"]),
                              ("failed", "harness_error", "helper_unavailable"))
         self.assertEqual(document["job"]["failed"], 3)
+
+    def test_helper_that_links_while_waiting_is_used(self):
+        answers = iter([False, False, True])
+        with patch.object(finding_confirm, "helper_connected", side_effect=lambda path: next(answers, True)), \
+                patch.object(finding_confirm, "HELPER_WAIT", 5), patch.object(finding_confirm, "HELPER_POLL", 0):
+            self.assertEqual(self.run_job(self.ids[:1]), "done")
+        self.assertEqual(len(self.server.run_calls), 1)
+        self.assertEqual(self.saved()["findings"][self.ids[0]]["result"], "confirmed")
 
     def test_run_failures_map_to_reasons(self):
         outcomes = {404: "helper_unavailable", 503: "busy", 400: "invalid_response", 502: "sandbox_failed"}
