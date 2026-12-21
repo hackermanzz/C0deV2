@@ -299,7 +299,7 @@ class Engine:
         self.deep_files = set()
         self.props = {}               # (class_key, prop) -> tainted facts written anywhere in the class
         self.prop_readers = {}        # (class_key, prop) -> decl ids that read it
-        self.hook_params = {}         # decl id -> {hook: source parameter positions}
+        self.hook_params = {}         # decl id -> {hook: {source position: core sanitizer or None}}
         self.queue = deque()
         self.queued = set()
         self.counts = {}
@@ -310,9 +310,9 @@ class Engine:
             self.queued.add(did)
 
     def add_hook_source(self, decl, hook, positions):
-        hooks = self.hook_params.setdefault(decl.id, {})
-        if hooks.get(hook) != positions:
-            hooks[hook] = positions
+        known = self.hook_params.setdefault(decl.id, {}).setdefault(hook, {})
+        if any(p not in known for p in positions):
+            known.update(positions)
             self.enqueue(decl.id)
 
     def add_prop_facts(self, key, facts):
@@ -936,17 +936,33 @@ class Scope:
             if index in positions:
                 name = self.vname(nm)
                 label = "$%s (%s hook argument %d)" % (name, hook, index + 1)
-                st[name] = t_join(st.get(name, ()), self.source(nm, "wp_hook_param", label, "medium"))
+                fact = self.source(nm, "wp_hook_param", label, "medium")
+                if positions[index]:
+                    fact = t_sanitize(fact, positions[index], self.path, span_of(nm),
+                                      *vr.SANITIZERS[positions[index]])
+                st[name] = t_join(st.get(name, ()), fact)
             index += 1
 
     def register_hook(self, args, st):
         """add_action/add_filter: seed the callback's visitor-controlled parameters."""
         hook = self.lit(args[0].node)
-        positions = vr.WP_HOOK_SOURCE_PARAMS.get(hook) if hook else None
+        table = vr.WP_HOOK_SOURCE_PARAMS.get(hook) if hook else None
         callback = args[1].node
         while callback is not None and callback.type == "parenthesized_expression":
             callback = self.first_named(callback)
-        if not positions or callback is None:
+        if not table or callback is None:
+            return
+        # WordPress passes the callback only accepted_args arguments (default 1).
+        accepted = 1
+        given = next((a.node for a in args if a.name == "accepted_args"),
+                     args[3].node if len(args) > 3 and not args[3].name else None)
+        if given is not None:
+            digits = self.text(given).replace("_", "").lower()
+            if given.type != "integer" or not digits.isdigit():
+                return  # not a plain decimal literal: the argument count is unknown
+            accepted = int(digits)
+        positions = {p: s for p, s in table.items() if p < accepted}
+        if not positions:
             return
         if callback.type in ("anonymous_function", "arrow_function"):
             seeds = ((hook, positions),)

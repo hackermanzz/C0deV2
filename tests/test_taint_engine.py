@@ -964,6 +964,39 @@ class HookParameterSourceTests(unittest.TestCase):
         report, _ = scan(code)
         self.assertEqual(report["findings"], [])
 
+    @staticmethod
+    def auth_plugin(registration):
+        return ("<?php\n" + registration + "\nfunction auth($user, $name, $pass){ global $wpdb;\n"
+                "  $wpdb->query(\"SELECT 1 FROM t WHERE n = '$name'\"); return $user; }\n")
+
+    def test_accepted_args_limits_seeded_positions(self):
+        for registration, expected in (
+                ("add_filter('authenticate', 'auth');", 0),
+                ("add_filter('authenticate', 'auth', 10, 1);", 0),
+                ("add_filter('authenticate', 'auth', 10, 2);", 1),
+                ("add_filter('authenticate', 'auth', 10, 3);", 1),
+                ("add_filter('authenticate', 'auth', accepted_args: 3);", 1),
+                ("add_filter('authenticate', 'auth', 10, $n);", 0)):
+            report, _ = scan(self.auth_plugin(registration))
+            self.assertEqual(len(by_class(report, "sqli")), expected, registration)
+
+    def test_core_sanitize_user_lowers_xss_confidence(self):
+        code = ("<?php\nadd_action('wp_login_failed', 'failed');\n"
+                "function failed($username){ echo $username; }\n")
+        report, _ = scan(code)
+        found = by_class(report, "xss")
+        self.assertEqual(len(found), 1, rules(report))
+        self.assertEqual(found[0]["confidence"], "low")
+        self.assertIn(("sanitize_user", "weak"),
+                      [(s["name"], s["effect"]) for s in found[0]["sanitizers"]])
+        report, _ = scan(self.LOGINIZER)
+        self.assertEqual(by_class(report, "sqli")[0]["confidence"], "medium")
+
+    def test_plugin_sanitize_user_is_weak_for_xss(self):
+        report, _ = scan("<?php\necho sanitize_user($_GET['u']);\n")
+        found = by_class(report, "xss")
+        self.assertEqual([f["confidence"] for f in found], ["low"])
+
 
 if __name__ == "__main__":
     unittest.main()
