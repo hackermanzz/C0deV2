@@ -175,6 +175,13 @@ class _Builder:
                 add(unit, hop)
             for hop, unit in self.hop_units(scope_unit, "callees"):
                 add(unit, hop)
+        # functions that transform the value between the source and the sink
+        flow_units = [self.unit_at(source["path"], source["span"])] if source.get("path") and source.get("span") else []
+        flow_units += [self.unit_at(step.get("path"), step.get("span")) for step in finding.get("steps") or []]
+        for flow_unit in flow_units:
+            if flow_unit is not None and flow_unit[0] in self.project.files:
+                for hop, unit in self.hop_units(flow_unit, "callees", depth=1):
+                    add(unit, hop)
         ordered = ordered[:MAX_FUNCTIONS]
         return ordered, scope_unit
 

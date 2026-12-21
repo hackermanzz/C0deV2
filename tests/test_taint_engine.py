@@ -117,8 +117,11 @@ class ClassCoverageTests(unittest.TestCase):
             report, _ = scan("<?php\n" + code + "\n")
             self.assertEqual(by_class(report, "path_traversal"), [], code)
         for code in ("file_get_contents('https://api.example.test' . $_GET['v']);",
-                     "file_get_contents('https://' . $_GET['v'] . '/x');",
-                     "file_get_contents('/var/data/' . $_GET['v']);",
+                     "file_get_contents('https://' . $_GET['v'] . '/x');"):
+            report, _ = scan("<?php\n" + code + "\n")
+            self.assertEqual(len(by_class(report, "ssrf")), 1, code)
+            self.assertEqual(by_class(report, "path_traversal"), [], code)
+        for code in ("file_get_contents('/var/data/' . $_GET['v']);",
                      "copy('https://api.example.test/a', '/tmp/' . $_GET['v']);"):
             report, _ = scan("<?php\n" + code + "\n")
             self.assertEqual(len(by_class(report, "path_traversal")), 1, code)
@@ -798,6 +801,130 @@ class GlobalsKeyTests(unittest.TestCase):
             "$GLOBALS['a'] = $_GET['x'];\n$GLOBALS['a'] = 'safe';\ninclude $GLOBALS['a'];"), [])
         self.assertEqual(len(self.inclusions(
             "$GLOBALS['a']['b'] = $_GET['x'];\ninclude $GLOBALS['a']['c'];")), 1)
+
+
+class SqlEscapeContextTests(unittest.TestCase):
+    def classes(self, code):
+        report, _ = scan("<?php\n" + code + "\n")
+        return sorted((f["class"], f["source"]["label"]) for f in report["findings"])
+
+    def sqli_sources(self, code):
+        return [label for cls, label in self.classes(code) if cls == "sqli"]
+
+    def test_wp_statistics_unquoted_id_is_reported_and_quoted_type_is_not(self):
+        code = ("$wpdb->get_var(\"SELECT COUNT(*) FROM \" . DB::table('pages') . \" WHERE `id` = \" "
+                ". esc_sql($_GET['ID']) . \" AND `type` = '\" . esc_sql($_GET['type']) . \"'\");")
+        self.assertEqual(self.sqli_sources(code), ["$_GET['ID']"])
+
+    def test_quoted_positions_are_safe(self):
+        self.assertEqual(self.sqli_sources("$x = esc_sql($_GET['v']);\n"
+                                           "$wpdb->query(\"SELECT * FROM t WHERE a = '$x'\");"), [])
+        self.assertEqual(self.sqli_sources("$x = esc_sql($_GET['v']);\n"
+                                           "$wpdb->query('SELECT * FROM t WHERE a = \"' . $x . '\"');"), [])
+        self.assertEqual(self.sqli_sources("$x = esc_sql($_GET['v']);\n"
+                                           "$wpdb->query(\"SELECT * FROM t WHERE a = \\\"$x\\\"\");"), [])
+
+    def test_unquoted_positions_are_reported(self):
+        self.assertEqual(self.sqli_sources("$x = esc_sql($_GET['v']);\n"
+                                           "$wpdb->query(\"SELECT * FROM t WHERE a IN (\" . $x . \")\");"),
+                         ["$_GET['v']"])
+        self.assertEqual(self.sqli_sources("$wpdb->query('SELECT * FROM t ORDER BY ' . esc_sql($_GET['o']));"),
+                         ["$_GET['o']"])
+        self.assertEqual(self.sqli_sources("$x = esc_sql($_GET['v']);\n"
+                                           "$wpdb->query(\"SELECT * FROM t WHERE a = $x\");"),
+                         ["$_GET['v']"])
+
+    def test_closed_quote_and_backtick_do_not_count_as_open(self):
+        self.assertEqual(self.sqli_sources("$x = esc_sql($_GET['v']);\n"
+                                           "$wpdb->query(\"SELECT * FROM t WHERE a = 'k' AND b = \" . $x);"),
+                         ["$_GET['v']"])
+        self.assertEqual(self.sqli_sources("$x = esc_sql($_GET['v']);\n"
+                                           "$wpdb->query('SELECT * FROM `' . $x . '`');"), ["$_GET['v']"])
+        self.assertEqual(self.sqli_sources("$x = esc_sql($_GET['v']);\n"
+                                           "$wpdb->query('SELECT * FROM t WHERE a = \\'x\\\\' . $x);"), [])
+
+    def test_unknown_context_keeps_the_escape_effective(self):
+        self.assertEqual(self.sqli_sources("$q = 'SELECT 1';\n$q .= esc_sql($_GET['v']);\n$wpdb->query($q);"), [])
+        self.assertEqual(self.sqli_sources("$wpdb->query(esc_sql($_GET['v']));"), [])
+        self.assertEqual(self.sqli_sources("$wpdb->query(esc_sql($_GET['v']) . ' LIMIT 1');"), [])
+
+    def test_all_class_sanitizers_still_neutralize_after_escape(self):
+        self.assertEqual(self.sqli_sources("$x = intval(esc_sql($_GET['v']));\n"
+                                           "$wpdb->query(\"SELECT * FROM t WHERE a = \" . $x);"), [])
+        self.assertEqual(self.sqli_sources("$wpdb->query('SELECT * FROM t WHERE a = ' . (int) esc_sql($_GET['v']));"), [])
+
+    def test_unescaped_value_stays_reported_in_quotes(self):
+        self.assertEqual(self.sqli_sources("$wpdb->query(\"SELECT * FROM t WHERE a = '\" . $_GET['v'] . \"'\");"),
+                         ["$_GET['v']"])
+
+    def test_escape_markers_are_not_reported_as_classes(self):
+        report, _ = scan("<?php\n$wpdb->query('SELECT * FROM t WHERE a = ' . esc_sql($_GET['v']));\n")
+        (f,) = report["findings"]
+        self.assertEqual(f["class"], "sqli")
+        self.assertNotIn("sqli_escaped", json.dumps(report))
+        self.assertNotIn("sqli_unquoted", json.dumps(report))
+
+    def test_callee_with_unquoted_parameter_reports_escaped_argument(self):
+        code = ("function find($v) { global $wpdb; return $wpdb->get_var('SELECT 1 WHERE id = ' . $v); }\n"
+                "find(esc_sql($_GET['v']));")
+        self.assertEqual(self.sqli_sources(code), ["$_GET['v']"])
+
+    def test_callee_with_quoted_parameter_accepts_escaped_argument(self):
+        code = ("function find($v) { global $wpdb; return $wpdb->get_var(\"SELECT 1 WHERE n = '\" . $v . \"'\"); }\n"
+                "find(esc_sql($_GET['v']));")
+        self.assertEqual(self.sqli_sources(code), [])
+        self.assertEqual(self.sqli_sources(code.replace("esc_sql($_GET['v'])", "$_GET['v']")), ["$_GET['v']"])
+
+
+class HostAndRemoteFetchTests(unittest.TestCase):
+    def found(self, code):
+        report, _ = scan("<?php\n" + code + "\n")
+        return sorted(f["rule"] for f in report["findings"])
+
+    def test_http_host_cannot_traverse_a_local_path(self):
+        self.assertEqual(self.found(
+            "$p = file_get_contents(WP_CONTENT_DIR . '/cache/' . $_SERVER['HTTP_HOST'] . '/index.html');"), [])
+
+    def test_http_host_is_still_a_source_for_other_classes(self):
+        self.assertEqual(self.found("echo $_SERVER['HTTP_HOST'];"), ["php.xss.echo"])
+        self.assertEqual(self.found("system('ping ' . $_SERVER['HTTP_HOST']);"), ["php.cmdi.system"])
+
+    def test_other_server_keys_still_traverse(self):
+        self.assertEqual(self.found("readfile('/srv/' . $_SERVER['HTTP_X_FILE']);"),
+                         ["php.path_traversal.readfile"])
+
+    def test_http_host_in_remote_url_is_ssrf(self):
+        self.assertEqual(self.found("file_get_contents('http://' . $_SERVER['HTTP_HOST'] . '/x');"),
+                         ["php.ssrf.file_get_contents"])
+        self.assertEqual(self.found("file_get_contents('HTTPS://' . $_GET['h']);"),
+                         ["php.ssrf.file_get_contents"])
+
+    def test_fixed_remote_host_is_skipped_and_get_path_still_traverses(self):
+        self.assertEqual(self.found("file_get_contents('https://example.com/' . $_GET['p']);"), [])
+        self.assertEqual(self.found("file_get_contents($_GET['p']);"), ["php.path_traversal.file_get_contents"])
+
+
+class FetchedContentTests(unittest.TestCase):
+    def found(self, code):
+        report, _ = scan("<?php\n" + code + "\n")
+        return sorted(f["rule"] for f in report["findings"])
+
+    def test_social_warfare_fetched_options_reach_eval(self):
+        code = ("$options = file_get_contents($_GET['swp_url'] . '?swp_debug=get_user_options');\n"
+                "$array = 'return ' . $options . ';';\neval($array);")
+        self.assertEqual(self.found(code), ["php.code_injection.eval", "php.path_traversal.file_get_contents"])
+
+    def test_local_file_content_is_not_tainted(self):
+        self.assertEqual(self.found("echo file_get_contents(__DIR__ . '/tpl/' . $_GET['f']);"),
+                         ["php.path_traversal.file_get_contents"])
+
+    def test_variable_url_content_is_tainted(self):
+        self.assertEqual(self.found("$u = $_POST['u'];\necho file_get_contents($u);"),
+                         ["php.path_traversal.file_get_contents", "php.xss.echo"])
+
+    def test_call_in_leading_position_is_not_evaluated_for_content(self):
+        self.assertEqual(self.found("echo file_get_contents(trim($_GET['f']) . '/x');"),
+                         ["php.path_traversal.file_get_contents"])
 
 
 if __name__ == "__main__":

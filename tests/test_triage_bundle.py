@@ -158,6 +158,49 @@ class ContentTests(BundleFixture):
         self.assertEqual(first, second)
 
 
+class SourceCalleeTests(unittest.TestCase):
+    FILES = {
+        "plugin/page.php": b"""<?php
+add_action('admin_menu', 'demo_page');
+function demo_page() {
+    $args = array('ip' => $_GET['ip']);
+    $sql = Helper::build_where($args);
+    Store::fetch($sql);
+}
+""",
+        "plugin/helper.php": b"""<?php
+class Helper {
+    public static function build_where($args) {
+        return "WHERE ip = '" . $args['ip'] . "'";
+    }
+}
+""",
+        "plugin/store.php": b"""<?php
+class Store {
+    public static function fetch($where) {
+        global $wpdb;
+        return $wpdb->get_results("SELECT * FROM t " . $where);
+    }
+}
+""",
+    }
+
+    def test_callee_of_source_function_is_in_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for path, data in self.FILES.items():
+                target = Path(tmp) / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+            report = vuln_scan.run_scan(list(self.FILES.items()))
+            report["sources"] = {path: digest(data) for path, data in self.FILES.items()}
+            finding = next(f for f in report["findings"]
+                           if f["class"] == "sqli" and f["sink"]["path"] == "plugin/store.php")
+            self.assertEqual(finding["source"]["path"], "plugin/page.php")
+            bundle = triage_bundle.build_bundle(Path(tmp), report, finding["id"])
+        self.assertIn("plugin/helper.php::Helper::build_where", {f["key"] for f in bundle["functions"]})
+        self.assertIn("plugin/helper.php", bundle["files"])
+
+
 class SizeCapTests(unittest.TestCase):
     def test_partial_windows_keep_real_line_numbers(self):
         filler = b"".join(b"// filler line %d with padding text to add weight\n" % i for i in range(1, 400))

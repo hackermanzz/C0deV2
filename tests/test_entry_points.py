@@ -555,5 +555,71 @@ class AnnotationTests(unittest.TestCase):
         self.assertEqual(top["reachability"]["exposure"], "unauthenticated")
 
 
+def findings_for(php: str) -> list[dict]:
+    sources = [("a.php", php.encode())]
+    return entry_points.authorization_findings(sources, entry_points.discover_entry_points(sources))
+
+
+class HookRequestDependenceTests(unittest.TestCase):
+    def test_upgrade_routine_is_low(self):
+        (finding,) = findings_for(
+            "<?php\nfunction up() { if (get_option('v') < 2) { update_option('v', 2); }"
+            " $x = $_GET['a']; }\nadd_action('init', 'up');\n")
+        self.assertEqual((finding["severity"], finding["confidence"]), ("low", "low"))
+        self.assertTrue(any("does not depend on request data" in t for t in finding["limitations"]))
+
+    def test_condition_on_request_keeps_severity(self):
+        (finding,) = findings_for(
+            "<?php\nfunction up() { if (isset($_POST['x'])) update_option('a', 1); }\n"
+            "add_action('init', 'up');\n")
+        self.assertEqual((finding["severity"], finding["confidence"]), ("high", "medium"))
+
+    def test_argument_reads_request(self):
+        (finding,) = findings_for(
+            "<?php\nfunction up() { update_option('a', $_POST['v']); }\nadd_action('init', 'up');\n")
+        self.assertEqual(finding["severity"], "high")
+
+    def test_request_variable_condition_on_chain(self):
+        (finding,) = findings_for(
+            "<?php\nfunction up() { $a = $_GET['a']; if ($a === 'go') { helper(); } }\n"
+            "function helper() { unlink('x'); }\nadd_action('init', 'up');\n")
+        self.assertEqual(finding["severity"], "high")
+        self.assertEqual(finding["confidence"], "low")  # one hop: existing wp_hook rule
+
+    def test_ajax_entries_are_unchanged(self):
+        (finding,) = findings_for(
+            "<?php\nfunction h() { update_option('a', 1); $x = $_GET['a']; }\n"
+            "add_action('wp_ajax_nopriv_z', 'h');\n")
+        self.assertEqual(finding["severity"], "high")
+
+
+class WrapperGuardTests(unittest.TestCase):
+    NONCE = ("class A { function check_ajax_nonce() { check_ajax_referer('a', 'n'); } }\n"
+             "class B { function check_ajax_nonce() { check_ajax_referer('a', 'n'); } }\n")
+
+    def csrf(self, php: str) -> list[dict]:
+        return [f for f in findings_for("<?php\n" + php) if f["class"] == "csrf"]
+
+    def test_chained_receiver_nonce_wrapper_counts(self):
+        php = self.NONCE + ("function h() { UM()->admin()->check_ajax_nonce(); update_option('a', 1); }\n"
+                            "add_action('wp_ajax_x', 'h');\n")
+        self.assertEqual(self.csrf(php), [])
+
+    def test_one_method_without_check_keeps_finding(self):
+        php = ("class A { function check_ajax_nonce() { check_ajax_referer('a', 'n'); } }\n"
+               "class B { function check_ajax_nonce() { return true; } }\n"
+               "function h() { UM()->admin()->check_ajax_nonce(); update_option('a', 1); }\n"
+               "add_action('wp_ajax_x', 'h');\n")
+        self.assertEqual(len(self.csrf(php)), 1)
+
+    def test_capability_wrapper_counts(self):
+        php = ("class A { function check_caps() { current_user_can('manage_options'); } }\n"
+               "class B { function check_caps() { if (!current_user_can('x')) die(); } }\n"
+               "function h() { UM()->check_caps(); update_option('a', 1); }\n"
+               "add_action('wp_ajax_x', 'h');\n")
+        findings = findings_for("<?php\n" + php)
+        self.assertEqual([f for f in findings if f["class"] == "missing_authorization"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

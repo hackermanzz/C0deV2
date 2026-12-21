@@ -43,6 +43,11 @@ SERVER_CLIENT_KEYS = frozenset({
     "REQUEST_URI", "QUERY_STRING", "PHP_SELF", "PATH_INFO", "CONTENT_TYPE",
 })
 SERVER_CLIENT_PREFIXES = ("HTTP_",)
+# Classes a $_SERVER key cannot trigger.
+SERVER_KEY_NEUTRALIZED = {
+    # Web servers reject a Host header that contains "/", "\\" or "..".
+    "HTTP_HOST": frozenset({"path_traversal"}),
+}
 FILES_SERVER_KEYS = frozenset({"tmp_name", "size", "error"})  # not client-chosen paths
 
 HEADER_SOURCE_FUNCTIONS = frozenset({"getallheaders", "apache_request_headers"})
@@ -187,8 +192,11 @@ _register("sanitize_text_field", {"xss", "header_injection"})
 _register("esc_url", {"xss"})
 _register("urlencode rawurlencode", {"xss", "sqli", "cmdi", "header_injection",
                                       "open_redirect", "ssrf", "path_traversal"})
+# Escaping protects a value only inside SQL quotes; the engine decides per position.
+SQLI_ESCAPED = "sqli_escaped"
+SQLI_UNQUOTED = "sqli_unquoted"  # marks a value placed outside SQL quotes
 _register("esc_sql mysqli_real_escape_string mysql_real_escape_string "
-          "pg_escape_string sqlite_escape_string", {"sqli"})
+          "pg_escape_string sqlite_escape_string", {SQLI_ESCAPED})
 _register("addslashes", weak={"sqli"})
 _register("escapeshellarg", {"cmdi"})
 _register("escapeshellcmd", weak={"cmdi"})

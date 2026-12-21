@@ -80,6 +80,46 @@ def cap_steps(steps, limit=MAX_STEPS):
     return steps[:2] + steps[-(limit - 2):]
 
 
+def neutralized(cls, neut):
+    """True when a fact with these neutralized classes cannot reach a sink of class cls."""
+    if cls == "sqli" and vr.SQLI_ESCAPED in neut and vr.SQLI_UNQUOTED not in neut:
+        return True
+    return cls in neut
+
+
+def open_quote(sql):
+    """The SQL quote character still open at the end of the text, or None."""
+    quote = None
+    i = 0
+    while i < len(sql):
+        c = sql[i]
+        if c == "\\":
+            i += 1
+        elif c in "'\"":
+            if quote is None:
+                quote = c
+            elif quote == c:
+                quote = None
+        i += 1
+    return quote
+
+
+def mark_sql_position(t, sql_before):
+    """Record whether a value follows an open SQL quote (literal text unknown: no change)."""
+    if not t or not sql_before:
+        return t
+    quoted = open_quote(sql_before) is not None
+    out = []
+    for f in t:
+        if quoted:
+            if vr.SQLI_ESCAPED in f.neut:
+                f = f._replace(neut=f.neut | {"sqli"})
+        elif "sqli" not in f.neut and (f.origin.param is not None or vr.SQLI_ESCAPED in f.neut):
+            f = f._replace(neut=f.neut | {vr.SQLI_UNQUOTED})
+        out.append(f)
+    return tuple(out)
+
+
 def fact_key(f):
     o = f.origin
     return (o.path, o.span[0], o.span[1], o.param, f.neut, f.weak)
@@ -788,12 +828,40 @@ class Scope:
             return a + b if a is not None and b is not None else None
         return None
 
-    def lead_lit(self, node):
-        """Literal text at the start of a concatenation or interpolation."""
+    def sql_text(self, node):
+        """Literal SQL text of a PHP string node with PHP escapes decoded, or None."""
+        if node is None or node.type not in ("string", "encapsed_string"):
+            return None
+        if node.type == "encapsed_string" and any(
+                c.type not in ("string_content", "escape_sequence") for c in node.named_children):
+            return None
+        raw = self.data[node.start_byte + 1:node.end_byte - 1].decode("utf-8", "replace")
+        if node.type == "string":
+            return raw.replace("\\'", "'").replace("\\\\", "\\")
+        return self.decode_double(raw)
+
+    @staticmethod
+    def decode_double(raw):
+        """Decode the PHP escapes of a double-quoted string that matter for SQL quoting."""
+        out = []
+        i = 0
+        while i < len(raw):
+            c = raw[i]
+            if c == "\\" and i + 1 < len(raw):
+                nxt = raw[i + 1]
+                out.append(nxt if nxt in "\"\\$" else " ")
+                i += 2
+            else:
+                out.append(c)
+                i += 1
+        return "".join(out)
+
+    def lead_operand(self, node):
+        """Leftmost operand of a concatenation (the node itself when it is no concatenation)."""
         n = node
         for _ in range(500):
             if n is None:
-                return ""
+                return None
             ty = n.type
             if ty == "parenthesized_expression":
                 n = self.first_named(n)
@@ -801,6 +869,11 @@ class Scope:
                 n = n.child_by_field_name("left")
             else:
                 break
+        return n
+
+    def lead_lit(self, node):
+        """Literal text at the start of a concatenation or interpolation."""
+        n = self.lead_operand(node)
         if n is None:
             return ""
         if n.type == "string":
@@ -831,18 +904,18 @@ class Scope:
         return SinkInfo(rule or ("php.%s.%s" % (cls, name)), cls, self.path, span_of(node), name,
                         argument, label, base_conf, self.info, tuple(notes))
 
-    def source(self, node, kind, label, conf="high", upload=False):
+    def source(self, node, kind, label, conf="high", upload=False, neut=NONE):
         sp = span_of(node)
         self.eng.sources_seen.add((self.path, sp[0], sp[1], kind))
         shown = re.sub(r"\s+", " ", label)[:100]
         origin = Origin(self.path, sp, kind, shown, conf, None, upload)
-        return (Fact(origin, ((self.path, sp, "source " + shown),), NONE, NONE, (), False),)
+        return (Fact(origin, ((self.path, sp, "source " + shown),), neut, NONE, (), False),)
 
     def report(self, sink, taint):
         eng = self.eng
         eng.sinks_seen.add((sink.path, sink.span[0], sink.cls))
         for f in taint:
-            if sink.cls in f.neut:
+            if neutralized(sink.cls, f.neut):
                 continue
             if f.origin.param is not None:
                 if self.summary is not None:
@@ -1427,7 +1500,8 @@ class Scope:
                 keys = [self.lit(d) if d is not None else None for d in dims]
                 if name == "_SERVER":
                     if keys and keys[0] is not None and vr.is_client_server_key(keys[0]):
-                        return self.source(node, "request_global", self.text(node))
+                        return self.source(node, "request_global", self.text(node),
+                                           neut=vr.SERVER_KEY_NEUTRALIZED.get(keys[0], NONE))
                     return ()
                 upload = False
                 if name == "_FILES":
@@ -1483,8 +1557,14 @@ class Scope:
             chain.append((self.op_of(n), n.child_by_field_name("right")))
             n = n.child_by_field_name("left")
         acc = self.ev(n, st)
+        sql_before = self.sql_text(n) or ""
         for op, right in reversed(chain):
             value = self.ev(right, st)
+            if op == ".":
+                value = mark_sql_position(value, sql_before)
+                sql_before += self.sql_text(right) or ""
+            else:
+                sql_before = ""
             acc = t_join(acc, value) if op in KEEP_OPS else ()
         return acc
 
@@ -1555,20 +1635,28 @@ class Scope:
                 t = t_join(t, self.ev(arm.child_by_field_name("return_expression"), st))
         return t
 
-    def interpolated(self, node, st):
+    def interpolated(self, node, st, sql_before=None):
         t = ()
+        if sql_before is None:
+            sql_before = []
         for c in node.named_children:
             ty = c.type
-            if ty in ("string_content", "escape_sequence", "comment", "heredoc_start", "heredoc_end"):
+            if ty == "string_content":
+                sql_before.append(self.text(c))
+                continue
+            if ty == "escape_sequence":
+                sql_before.append(self.decode_double(self.text(c)))
+                continue
+            if ty in ("comment", "heredoc_start", "heredoc_end"):
                 continue
             if ty == "heredoc_body":
-                t = t_join(t, self.interpolated(c, st))
+                t = t_join(t, self.interpolated(c, st, sql_before))
             elif ty == "dynamic_variable_name":
                 inner = self.first_named(c)
                 if inner is not None and inner.type == "name":
                     t = t_join(t, st.get(self.text(inner), ()))
             else:
-                t = t_join(t, self.ev(c, st))
+                t = t_join(t, mark_sql_position(self.ev(c, st), "".join(sql_before)))
         return t
 
     def ev_encapsed(self, node, st):
@@ -1733,10 +1821,21 @@ class Scope:
                 if skip:
                     break
                 for i in vr.sink_positions(pos, n):
-                    if cls == "path_traversal" and vr.FIXED_REMOTE_URL.match(self.lead_lit(args[i].node)):
-                        continue
-                    self.report(self.mk_sink(cls, name, node, i, "%s() argument %d" % (name, i + 1),
+                    lead = self.lead_lit(args[i].node)
+                    kind = cls
+                    if cls == "path_traversal":
+                        if vr.FIXED_REMOTE_URL.match(lead):
+                            continue
+                        if lead.lower().startswith(("http://", "https://")):
+                            kind = "ssrf"  # the attacker chooses the host of a remote URL
+                    self.report(self.mk_sink(kind, name, node, i, "%s() argument %d" % (name, i + 1),
                                              conf, None, notes), ats[i])
+            if n and name == "file_get_contents":
+                # An attacker-chosen scheme or host also controls the returned content.
+                lead = self.lead_operand(args[0].node)
+                if lead is not None and lead.type in (
+                        "variable_name", "subscript_expression", "member_access_expression"):
+                    return (self.ev(lead, st),)
         if name in ("print_r", "var_export"):
             if n >= 2 and args[1].node is not None and args[1].node.type == "boolean" \
                     and self.text(args[1].node).lower() == "true":
@@ -1913,7 +2012,7 @@ class Scope:
                 call_step = (self.path, call_span, "argument %d passed to %s()" % (ai + 1, decl.display))
                 for f in taint:
                     for h in hits:
-                        if h.sink.cls in (f.neut | h.neut):
+                        if neutralized(h.sink.cls, f.neut | h.neut):
                             continue
                         merged = Fact(f.origin, cap_steps(f.steps + (call_step,) + h.steps[:-1]),
                                       f.neut | h.neut, f.weak | h.weak,

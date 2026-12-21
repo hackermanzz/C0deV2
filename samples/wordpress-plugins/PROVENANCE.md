@@ -37,3 +37,7 @@ Public plugin archives downloaded 2026-12-15 (and 2026-12-17 for the live confir
 | simple-file-list.4.2.2.zip | Live test 2026-12-20: CVE-2020-36847, unauthenticated upload and rename to PHP (< 4.2.3), lesser known | 639cb105978b36c681fbaec5b3414e96ecb7df97ec6149f6cf3c484a7d3e7b09 |
 | hash-form.1.1.0.zip | Live test 2026-12-20: CVE-2024-5084, unauthenticated arbitrary file upload (<= 1.1.0), lesser known | edfe75e058a33e84e3a52550f00ccbfbd2cb00ca41087b2096f6d6067252761c |
 | social-warfare.3.5.2.zip | Live test 2026-12-20: CVE-2019-9978, unauthenticated remote code execution via `swp_url` (<= 3.5.2) | 67f077bfe16c285e8ac6cc447647db35287925957ac41923faa77ec359aedac5 |
+| hash-form.1.5.2.zip | Current release (2026-12-20), variant analysis | b6371902f28bee04d86b461a6f7404600199642fdc24579cc4359ef95feb3f47 |
+| social-warfare.4.5.6.zip | Current release (2026-12-20), variant analysis | 17041993fd4533c1a48eb5c41c83d614e40ce23a9ab28a24047e794c7b631bb1 |
+| wp-statistics.14.17.3.zip | Current release (2026-12-20), variant analysis | 8989cbc2c78a8bcc3325b5ffaf882ed59c807f4d045c86e0a4ace9d3414dc2f5 |
+| ultimate-member.2.14.3.zip | Current release (2026-12-20), variant analysis | 2e133580a303333cd36103246cd54e3d61c11d47cb3a4b14667b8e66a2c2144e |

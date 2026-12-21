@@ -641,18 +641,30 @@ def _script_entry(f: _File):
     return None
 
 
+def _wrapper_guard_names(project: _Project, method: str) -> set[str]:
+    """Functions that every project method with this name calls directly (empty when there is none)."""
+    units = project.methods_name.get(_fold(method), [])
+    called = [{_function_name(c.spelling) for c in project.unit_calls(unit) if c.mode == "function"}
+              for unit in units]
+    return set.intersection(*called) if called else set()
+
+
 def _collect_guards(project: _Project, reach: dict, permission_unit=None) -> dict:
     """Guards in the reached units; a permission callback's own capability checks are what is being decided."""
     found = {"nonce": {}, "capability": {}, "logged_in": {}}
+    guard_sets = (("nonce", NONCE_FUNCTIONS), ("capability", CAPABILITY_FUNCTIONS),
+                  ("logged_in", LOGGED_IN_FUNCTIONS))
     for unit in reach:
         path = unit[0]
         for call in project.unit_calls(unit):
-            if call.mode != "function":
+            if call.mode == "function":
+                names_called = {_function_name(call.spelling)}
+            elif project.resolve_call(project.files[path], call) is None:
+                names_called = _wrapper_guard_names(project, _split_method(call.spelling)[1])
+            else:
                 continue
-            name = _function_name(call.spelling)
-            for key, names in (("nonce", NONCE_FUNCTIONS), ("capability", CAPABILITY_FUNCTIONS),
-                               ("logged_in", LOGGED_IN_FUNCTIONS)):
-                if name in names and not (unit == permission_unit and key != "nonce"):
+            for key, names in guard_sets:
+                if names_called & names and not (unit == permission_unit and key != "nonce"):
                     found[key][(path, call.span["start_byte"])] = {"path": path, "span": dict(call.span)}
     return {key: [value for _, value in sorted(items.items())] for key, items in found.items()}
 
@@ -963,6 +975,57 @@ def _reads_request(project: _Project, reach: dict) -> bool:
     return False
 
 
+CONDITION_NODES = frozenset({"if_statement", "else_if_clause", "switch_statement", "while_statement",
+                             "conditional_expression"})
+
+
+def _call_uses_request(project: _Project, unit, call) -> bool:
+    """True when the call's arguments, or a condition enclosing it in its function, read the request.
+
+    A condition that tests a local variable assigned from a request read counts as a request read.
+    """
+    scope = project.values.unit_node(unit)
+    if scope is None:
+        return False
+    f = project.files[unit[0]]
+    from_request = {f.text(n.child_by_field_name("left")) for n in _walk(scope)
+                    if n.type == "assignment_expression" and n.child_by_field_name("left") is not None
+                    and n.child_by_field_name("right") is not None
+                    and REQUEST_READ.search(f.data, n.child_by_field_name("right").start_byte,
+                                            n.child_by_field_name("right").end_byte)}
+    node = scope.descendant_for_byte_range(call.span["start_byte"], call.span["end_byte"])
+    while node is not None and node.type not in CALL_NODE_TYPES:
+        node = node.parent
+    if node is None:
+        return False
+    arguments = node.child_by_field_name("arguments")
+    if arguments is not None and REQUEST_READ.search(f.data, arguments.start_byte, arguments.end_byte):
+        return True
+    for parent in _ancestors(node, scope):
+        condition = parent.child_by_field_name("condition") if parent.type in CONDITION_NODES else None
+        if condition is None:
+            continue
+        if REQUEST_READ.search(f.data, condition.start_byte, condition.end_byte):
+            return True
+        text = f.text(condition)
+        if any(re.search(re.escape(name) + r"\b", text) for name in from_request):
+            return True
+    return False
+
+
+def _ancestors(node: Node, stop: Node):
+    parent = node.parent
+    while parent is not None and parent != stop:
+        yield parent
+        parent = parent.parent
+
+
+def _state_change_uses_request(project: _Project, target, call, chain: list[tuple]) -> bool:
+    """The state-change call, or any call site on the chain from the handler, depends on request data."""
+    return (_call_uses_request(project, target, call)
+            or any(_call_uses_request(project, parent, via) for parent, via, _ in chain))
+
+
 _PROJECT_CACHE: dict = {}
 
 
@@ -1048,7 +1111,8 @@ def authorization_findings(sources: list[tuple[str, bytes]], entries: dict) -> l
                 if not applies:
                     continue
                 finding = _authz_finding(project, entry, rule_class, scope, label, target, call, name,
-                                         hops, chain, discloses)
+                                         hops, chain, discloses,
+                                         kind != "wp_hook" or _state_change_uses_request(project, target, call, chain))
                 findings.setdefault(finding["id"], finding)
     return sorted(findings.values(), key=lambda x: (x["sink"]["path"], x["sink"]["span"]["start_byte"],
                                                     x["rule"], x["source"]["span"]["start_byte"]))
@@ -1087,7 +1151,7 @@ def _registration_label(project: _Project, entry: dict) -> str:
 
 
 def _authz_finding(project, entry, rule_class, scope, label, target, call, name, hops, chain,
-                   discloses=False) -> dict:
+                   discloses=False, request_dependent=True) -> dict:
     rule = f"php.{'authz' if rule_class == 'missing_authorization' else 'csrf'}.{entry['kind']}"
     unauth = entry["unauthenticated"]
     registration = entry["registration"]
@@ -1110,6 +1174,10 @@ def _authz_finding(project, entry, rule_class, scope, label, target, call, name,
         confidence = "low" if hops else "medium"
         limitations.append("The hook runs on many requests; conditions and custom validation guarding the "
                            "state change are not modelled, only a request-superglobal read is required.")
+        if not request_dependent:
+            severity = confidence = "low"
+            limitations.append("The state change does not depend on request data in its arguments "
+                               "or enclosing conditions.")
     if hops:
         limitations.append(f"The state change is {hops} call hop(s) from the handler in the project call graph.")
     steps = [{"path": registration["path"], "span": dict(registration["span"]),
