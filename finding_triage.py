@@ -210,7 +210,8 @@ def _one(run, make, ident, socket_path, provider, model):
         run.mark(ident, "skipped", error_code="bundle")
         return "skipped"
     status = None
-    for attempt in range(2):
+    deadline = started + TRIAGE_TIMEOUT
+    while True:
         try:
             status, payload = request_triage(socket_path, provider, model, bundle)
         except TimeoutError:
@@ -219,10 +220,9 @@ def _one(run, make, ident, socket_path, provider, model):
         except (OSError, HTTPException, ValueError, RecursionError):
             run.mark(ident, "failed", error_code="unreachable")
             return "failed"
-        if status == 503 and attempt == 0:
-            time.sleep(RETRY_DELAY)
-            continue
-        break
+        if status != 503 or time.monotonic() >= deadline:
+            break
+        time.sleep(RETRY_DELAY)
     elapsed = int((time.monotonic() - started) * 1000)
     if status == 409:
         return "model_changed"

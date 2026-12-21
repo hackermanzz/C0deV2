@@ -132,6 +132,8 @@ CONFIRM_REASON_TEXT = {
     "no_plugin_header": "The upload has no WordPress plugin header, so it cannot be installed.",
     "multiple_plugins": "The upload holds more than one plugin, so the one to test is unclear.",
     "unsupported_environment": "No WordPress and PHP combination the plugin supports is available.",
+    "plugin_crashed": "The plugin stopped with a PHP fatal error before the test could observe anything, so the "
+                      "code under test may never have run. A different PHP version may help; see the detail below.",
     "spec_rejected": "The test plan written by Claude did not pass validation.",
     "digest_mismatch": "The kept upload no longer matches the one that was analysed.",
     "provider_unavailable": "Claude was not available to write the test plan.",
@@ -141,7 +143,8 @@ CONFIRM_REASON_TEXT = {
     "busy": "Another confirmation was running. Try again shortly.",
     "invalid_response": "The helper returned an unusable answer. Try again.",
 }
-CONFIRM_ENVIRONMENT_KEYS = (("wordpress", "WordPress"), ("php", "PHP"), ("mariadb", "MariaDB"))
+CONFIRM_ENVIRONMENT_KEYS = (("wordpress", "WordPress"), ("php", "PHP"), ("php_source", "PHP chosen by"),
+                            ("mariadb", "MariaDB"))
 
 
 def confirm_key(record, active=True):

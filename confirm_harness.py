@@ -282,6 +282,7 @@ class Run:
         self.exchanges = []
         self.oracle_summary = None
         self.shots = []
+        self.marker_fatal = None
 
     def eval(self, name, purpose, payload, shown=None):
         """Run one fixed harness script with its JSON payload and record both for the transcript."""
@@ -427,11 +428,20 @@ class Run:
         self.observe("%s (%s)" % (title, role), _describe(response, self.marker))
         return response
 
+    def php_errors(self):
+        """The probe mu-plugin's log of PHP fatals: one message per fatal, ending ' in <file>:<line>'."""
+        return (self.sandbox.read_file(PHP_ERROR_LOG) or b"").decode("utf-8", "replace")
+
     def marker_request(self):
+        logged = len(self.php_errors())
         response = self.send("marker", self.marker_values, self.spec["role"], "Marker request")
         if response.get("error"):
             reason = "timeout" if "timeout" in response["error"].lower() else "sandbox_failed"
             raise HarnessFailure("harness_error", reason, "The marker request failed: %s" % response["error"][:200])
+        fatal = self.php_errors()[logged:].strip()
+        if fatal:
+            self.marker_fatal = " ".join(fatal.splitlines()[0].split())[:300]
+            self.observe("PHP fatal error", self.marker_fatal)
         return response
 
     def control_request(self):
@@ -582,6 +592,10 @@ class Run:
                 data = self.sandbox.read_file(PROBE_LOG)
                 obs["probe_log"] = (data or b"").decode("utf-8", "replace")
         decision = confirm_oracles.decide(kind, obs)
+        if decision[0] != "confirmed" and self.marker_fatal:
+            # Silence after a crash says nothing about the finding: the code under test may never have run.
+            decision = ("not_testable", "plugin_crashed",
+                        "The marker request stopped with a PHP fatal error: %s" % self.marker_fatal)
         self.oracle_summary = confirm_oracles.summarize(kind, obs, decision)
         self.evidence["oracle.json"] = json.dumps(self.oracle_summary, indent=2, default=str)
         self.observe("Oracle %s" % kind, decision[2])

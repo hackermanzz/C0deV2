@@ -13,8 +13,8 @@ from threading import BoundedSemaphore
 from claude_link import (ADDRESSES as CLAUDE_ADDRESSES, parse_spec_result, send_request as send_claude_request,
                          validate_spec_request)
 from confirm_link import HELPER as CONFIRM_HELPER, send_request as send_confirm_request
-from confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_TIMEOUT, RUN_ID, SPEC_TIMEOUT, validate_result,
-                              validate_run_request)
+from confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_TIMEOUT, QUERY_SEARCH_LIMIT, RUN_ID, SPEC_TIMEOUT,
+                              validate_result, validate_run_request)
 from codex_link import send_request
 from review_protocol import (CLAUDE_CODE_PROVIDERS, CLAUDE_CODE_TIMEOUT, CODEX_TIMEOUT, MAX_BYTES, MODEL_TIMEOUT, SYSTEM, parse_reviews,
                              response_schema, validate_facts)
@@ -317,12 +317,44 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.server.confirm.release()
         self.reply(200, result)
 
+    def do_confirm_query_log(self):
+        """A kept sandbox's query log: 200 {"found","log","matched","shown"}; 404 with no helper. Read-only, so it
+        does not wait for a running test."""
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 1 <= size <= 1024:
+                raise ValueError("Invalid request size")
+            body = json.loads(self.rfile.read(size))
+            if not isinstance(body, dict) or body.keys() != {"run_id", "search"} \
+                    or not isinstance(body["run_id"], str) or not RUN_ID.fullmatch(body["run_id"]) \
+                    or not isinstance(body["search"], str) or len(body["search"]) > QUERY_SEARCH_LIMIT:
+                raise ValueError("Invalid query log request")
+        except (OSError, ValueError, RecursionError):
+            self.reply(400, {})
+            return
+        if not confirm_connected():
+            self.reply(404, {})
+            return
+        try:
+            result = send_confirm_request({"kind": "query_log", **body}, timeout=90)
+            if not (isinstance(result, dict) and result.keys() == {"found", "log", "matched", "shown"}
+                    and isinstance(result["found"], bool) and isinstance(result["log"], str)
+                    and isinstance(result["matched"], int) and isinstance(result["shown"], int)):
+                raise ValueError("Malformed query log reply")
+        except (OSError, HTTPException, ValueError, KeyError, TypeError, RecursionError):
+            self.reply(502, {})
+            return
+        self.reply(200, result)
+
     def do_POST(self):
         if self.path == "/confirm/run":
             self.do_confirm()
             return
         if self.path == "/confirm/close":
             self.do_confirm_close()
+            return
+        if self.path == "/confirm/query-log":
+            self.do_confirm_query_log()
             return
         if self.path.startswith("/spec/"):
             self.do_spec()

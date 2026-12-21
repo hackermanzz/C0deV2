@@ -1,6 +1,7 @@
 """Safe, compile-only extraction of PHP opcodes through the VLD extension."""
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -15,6 +16,14 @@ _OUTPUT_CHUNK_BYTES = 64 * 1024
 
 class VldError(RuntimeError):
     """Raised when PHP/VLD cannot produce a usable opcode dump."""
+
+
+class VldCompileError(VldError):
+    """PHP itself rejected this one file (parse or fatal compile error)."""
+
+    def __init__(self, message, detail):
+        super().__init__(message)
+        self.detail = detail
 
 
 def _run_bounded(args):
@@ -103,9 +112,11 @@ def generate_vld(file_name):
 
         dump = result.stdout or ""
         if result.returncode != 0:
-            raise VldError(
-                f"PHP/VLD exited with status {result.returncode}: {dump[-2000:].strip()}"
-            )
+            message = f"PHP/VLD exited with status {result.returncode}: {dump[-2000:].strip()}"
+            compile_error = re.search(r"^(?:PHP )?(?:Parse|Fatal) error:.*$", dump, re.MULTILINE)
+            if compile_error:
+                raise VldCompileError(message, compile_error.group(0).strip())
+            raise VldError(message)
         if "Finding entry points" not in dump or "filename:" not in dump:
             raise VldError(
                 "PHP/VLD produced no recognized opcode dump; verify the VLD extension "

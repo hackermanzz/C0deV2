@@ -70,8 +70,8 @@ from studio import (CONFIRM_GROUPS, CONFIRM_LABELS, CONFIRM_REASON_TEXT, annotat
                     confirm_spec_summary, source_window)
 import confirm_protocol
 from finding_confirm import (close_sandbox, confirmation_active, enqueue_confirmation, helper_connected,
-                             mark_sandbox_closed, read_closed_sandboxes, read_confirmation, read_transcripts,
-                             select_candidates)
+                             mark_sandbox_closed, read_closed_sandboxes, read_confirmation, read_query_log,
+                             read_transcripts, select_candidates)
 import vuln_rules
 from vuln_scan import CONFIDENCES, EXPOSURES, SEVERITIES, TOOL_VERSION, ai_summary, to_sarif
 from finding_summary import enqueue_summary, read_summary, summary_active
@@ -693,6 +693,10 @@ def studio_confirm(filename):
         if not FINDING_ID.match(ident):
             abort(404)
         ids = [ident]
+    # Only a single finding's test takes the operator's PHP version; empty means Auto.
+    php = request.form.get("php", "") if ident else ""
+    if php and php not in confirm_protocol.PHP_CHOICES:
+        abort(400, description="Unknown PHP version.")
     findings = [item for item in report["findings"] if item["id"] in set(ids)]
     if not findings:
         abort(404)
@@ -707,7 +711,7 @@ def studio_confirm(filename):
                                "then try again.")
     try:
         queued = enqueue_confirmation(folder, session["owner"], *chosen, queue=low, finding_ids=ids,
-                                      trigger="manual")
+                                      trigger="manual", php=php or None)
     except RedisError:
         abort(503, description="Could not confirm that the confirmation was queued.")
     if not queued:
@@ -716,10 +720,8 @@ def studio_confirm(filename):
                             **finding_filters()) + "#finding-detail", code=303)
 
 
-@app.post("/studio/<filename>/confirm/<finding>/end")
-def studio_confirm_end(filename, finding):
-    """End a sandbox kept open after this finding's test: the helper removes every container of that run."""
-    folder = owned_revision_folder(filename)
+def kept_sandbox_run(filename, folder, finding):
+    """Run id of the sandbox kept open after this finding's latest test (None once it was ended); 404/409 aborts."""
     if not FINDING_ID.match(finding):
         abort(404)
     report = read_revision_model(folder, FINDINGS_NAME)
@@ -731,7 +733,15 @@ def studio_confirm_end(filename, finding):
     if sandbox.get("state") != "open" or not isinstance(run_id, str) \
             or not confirm_protocol.RUN_ID.fullmatch(run_id):
         abort(409, description="No sandbox is open for this finding.")
-    if run_id not in read_closed_sandboxes(folder):
+    return None if run_id in read_closed_sandboxes(folder) else run_id
+
+
+@app.post("/studio/<filename>/confirm/<finding>/end")
+def studio_confirm_end(filename, finding):
+    """End a sandbox kept open after this finding's test: the helper removes every container of that run."""
+    folder = owned_revision_folder(filename)
+    run_id = kept_sandbox_run(filename, folder, finding)
+    if run_id is not None:
         outcome = close_sandbox(os.getenv("CODEVISOR_CLOUD_SOCKET"), run_id)
         if outcome == "busy":
             abort(409, description="The sandbox helper is running another test. Press End again when it finishes.")
@@ -748,6 +758,31 @@ def studio_confirm_end(filename, finding):
             abort(503, description="The sandbox was removed, but Studio could not record it.")
     return redirect(url_for("studio_revision", filename=filename, view="findings", finding=finding,
                             **finding_filters()) + "#finding-detail", code=303)
+
+
+@app.get("/studio/<filename>/confirm/<finding>/query-log")
+def studio_confirm_query_log(filename, finding):
+    """The kept sandbox's MariaDB query log as plain text, newest entries last; ?q= keeps entries containing it."""
+    folder = owned_revision_folder(filename)
+    run_id = kept_sandbox_run(filename, folder, finding)
+    if run_id is None:
+        abort(409, description="The sandbox for this finding was ended.")
+    search = " ".join(request.args.get("q", "").split())[:confirm_protocol.QUERY_SEARCH_LIMIT]
+    outcome, log = read_query_log(os.getenv("CODEVISOR_CLOUD_SOCKET"), run_id, search)
+    if outcome == "unavailable":
+        abort(409, description="The sandbox service is not running. Check that the Docker sandbox service is up, "
+                               "then try again.")
+    if outcome == "missing":
+        abort(409, description="The sandbox for this finding is no longer running.")
+    if outcome != "ok":
+        abort(503, description="The sandbox service could not read the query log.")
+    scope = "entries containing %r" % search if search else "entries"
+    header = ("Query log of sandbox cvm-%s (MariaDB general log), oldest first. %d %s found, the newest %d shown.\n"
+              "Reload this page after sending a request to see its queries.\n\n"
+              % (run_id[:8], log["matched"], scope, log["shown"]))
+    response = Response(header + log["log"], mimetype="text/plain")
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 # Screenshots are read from the sandbox service's evidence folder (mounted read-only in the web service).
@@ -981,7 +1016,13 @@ def confirm_action(confirmation, triage, finding):
         connected = helper_connected()
     except Exception:
         connected = False
-    return {"show": True, "enabled": connected and not busy, "connected": connected, "busy": busy}
+    # Run again keeps a PHP version the operator chose last time; anything else starts at Auto.
+    environment = (confirmation["findings"].get(finding["id"]) or {}).get("environment") or {}
+    chosen = ".".join(str(environment.get("php") or "").split(".")[:2]) \
+        if environment.get("php_source") == "operator" else ""
+    return {"show": True, "enabled": connected and not busy, "connected": connected, "busy": busy,
+            "php_choices": confirm_protocol.PHP_CHOICES,
+            "php": chosen if chosen in confirm_protocol.PHP_CHOICES else ""}
 
 
 @app.template_global()

@@ -118,17 +118,17 @@ def summarize_findings(folder, owner, provider, model, socket_path=None):
         return "failed" if save(state="failed", error_code="unavailable", finished=time.time()) else "stale"
     started = time.monotonic()
     status = payload = None
-    for attempt in range(2):
+    deadline = started + SUMMARY_TIMEOUT
+    while True:
         try:
             status, payload = request_summary(socket_path, provider, model, digest)
         except TimeoutError:
             return "failed" if save(state="failed", error_code="timeout", finished=time.time()) else "stale"
         except (OSError, HTTPException, ValueError, RecursionError):
             return "failed" if save(state="failed", error_code="unreachable", finished=time.time()) else "stale"
-        if status == 503 and attempt == 0:
-            time.sleep(RETRY_DELAY)
-            continue
-        break
+        if status != 503 or time.monotonic() >= deadline:
+            break
+        time.sleep(RETRY_DELAY)
     elapsed = int((time.monotonic() - started) * 1000)
     if status != 200:
         code = {404: "unavailable", 409: "model_changed", 400: "rejected", 502: "provider_error",

@@ -1,7 +1,8 @@
 """Private Unix socket between the review broker and the Docker sandbox service (connect_confirm.py).
 
 The sandbox service owns the socket on a volume that only it and the broker mount. Each connection carries one
-JSON line: "status", {"kind": "run", "request": ...} or {"kind": "close", "run_id": ...}, and one JSON line back.
+JSON line: "status", {"kind": "run", "request": ...}, {"kind": "close", "run_id": ...} or
+{"kind": "query_log", "run_id": ..., "search": ...}, and one JSON line back.
 """
 
 import json
@@ -10,7 +11,7 @@ import subprocess
 import threading
 from socketserver import StreamRequestHandler, ThreadingUnixStreamServer
 
-from confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_MAX_RESPONSE, RUN_ID, validate_result,
+from confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_MAX_RESPONSE, QUERY_SEARCH_LIMIT, RUN_ID, validate_result,
                               validate_run_request)
 
 ADDRESS = "/run/codevisor-confirm/confirm.sock"
@@ -21,7 +22,7 @@ BUSY = {"busy": True}
 
 
 def send_request(payload, timeout=0.35, address=ADDRESS):
-    """Ask the sandbox service: "status", {"kind": "run", "request": ...} or {"kind": "close", "run_id": ...}.
+    """Ask the sandbox service: "status", or a "run", "close" or "query_log" request (see the module docstring).
     The answer is bounded by the kind."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout)
@@ -71,13 +72,24 @@ class LinkHandler(StreamRequestHandler):
                         result = {"closed": False, "removed": 0}
                     finally:
                         server.running.release()
+            elif isinstance(request, dict) and request.keys() == {"kind", "run_id", "search"} \
+                    and request["kind"] == "query_log" and isinstance(request["run_id"], str) \
+                    and RUN_ID.fullmatch(request["run_id"]) and isinstance(request["search"], str) \
+                    and len(request["search"]) <= QUERY_SEARCH_LIMIT:
+                # Read-only, so it does not wait for a running test.
+                try:
+                    found = server.helper.query_log(request["run_id"], request["search"])
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    found = None
+                result = dict(found, found=True) if found else {"found": False, "log": "", "matched": 0, "shown": 0}
             self.wfile.write(json.dumps(result, separators=(",", ":")).encode() + b"\n")
         except (OSError, ValueError, RecursionError):
             pass
 
 
 class ConfirmLink(ThreadingUnixStreamServer):
-    """Serves the broker's requests with `helper` (connect_confirm.Helper: handle(request), close(run_id))."""
+    """Serves the broker's requests with `helper` (connect_confirm.Helper: handle(request), close(run_id),
+    query_log(run_id, search))."""
 
     daemon_threads = True
 

@@ -33,6 +33,8 @@ RESULT = cp.make_result(RUN_ID, "confirmed", "oracle_observed", "Marker seen.", 
                         observations=[{"label": "oracle", "text": "seen"}],
                         evidence_path="confirmations/r/F/20260101T000000Z-abababab", duration_ms=1234)
 
+QUERY_LOG = {"log": "\t\t    61 Query\tSELECT 1\n", "matched": 1, "shown": 1}
+
 
 class UnixHTTP(HTTPConnection):
     def __init__(self, path, timeout=30):
@@ -54,6 +56,7 @@ class Environment:
         self.helper = Mock()
         self.helper.handle.return_value = RESULT
         self.helper.close.return_value = 3
+        self.helper.query_log.return_value = QUERY_LOG
         self.link = ConfirmLink(self.helper, self.address)
         self.broker = ReviewBroker(self.path)
 
@@ -123,6 +126,27 @@ class LinkTests(unittest.TestCase):
             self.assertIsNone(self.ask(bad))
         self.assertEqual(self.env.helper.close.call_count, 2)
 
+    def test_query_log_is_validated_and_reports_a_missing_sandbox(self):
+        ask = {"kind": "query_log", "run_id": RUN_ID, "search": "cvm"}
+        self.assertEqual(self.ask(ask), dict(QUERY_LOG, found=True))
+        self.env.helper.query_log.assert_called_once_with(RUN_ID, "cvm")
+        self.env.helper.query_log.return_value = None
+        self.assertEqual(self.ask(ask), {"found": False, "log": "", "matched": 0, "shown": 0})
+        self.env.helper.query_log.side_effect = subprocess.TimeoutExpired("docker", 1)
+        self.assertEqual(self.ask(ask)["found"], False)
+        for bad in ({**ask, "run_id": "x"}, {**ask, "search": 1}, {**ask, "search": "x" * 201},
+                    {"kind": "query_log", "run_id": RUN_ID}, {**ask, "extra": 1}):
+            self.assertIsNone(self.ask(bad))
+        self.assertEqual(self.env.helper.query_log.call_count, 3)
+
+    def test_query_log_does_not_wait_for_a_running_test(self):
+        self.assertTrue(self.env.link.running.acquire(blocking=False))
+        try:
+            self.assertEqual(self.ask({"kind": "query_log", "run_id": RUN_ID, "search": ""}),
+                             dict(QUERY_LOG, found=True))
+        finally:
+            self.env.link.running.release()
+
     def test_one_sandbox_operation_at_a_time(self):
         message = {"kind": "run", "request": REQUEST}
         entered, release = [], []
@@ -186,6 +210,23 @@ class BrokerRouteTests(unittest.TestCase):
         exchange.side_effect = None
         exchange.return_value = RESULT
         self.assertEqual(env.request("POST", "/confirm/run", REQUEST)[0], 200)
+
+    def test_query_log_route(self):
+        env = Environment(self)
+        body = {"run_id": RUN_ID, "search": "cvm"}
+        self.assertEqual(env.request("POST", "/confirm/query-log", body), (200, dict(QUERY_LOG, found=True)))
+        for bad in ({"run_id": RUN_ID}, {**body, "run_id": "x"}, {**body, "search": "x" * 201}, {**body, "extra": 1}):
+            self.assertEqual(env.request("POST", "/confirm/query-log", bad)[0], 400)
+        self.assertTrue(env.broker.confirm.acquire(blocking=False))
+        try:
+            self.assertEqual(env.request("POST", "/confirm/query-log", body)[0], 200)
+        finally:
+            env.broker.confirm.release()
+        env.helper.query_log.return_value = {"log": 1, "matched": 0, "shown": 0}
+        self.assertEqual(env.request("POST", "/confirm/query-log", body)[0], 502)
+        env.link.shutdown()
+        env.link.server_close()
+        self.assertEqual(env.request("POST", "/confirm/query-log", body)[0], 404)
 
     def test_sandbox_service_down(self):
         env = Environment(self)

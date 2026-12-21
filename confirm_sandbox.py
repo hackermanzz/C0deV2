@@ -122,6 +122,38 @@ def close_kept(run_id, runner=run_docker):
     return removed
 
 
+QUERY_LOG_READ = 8 * 1024 * 1024
+QUERY_LOG_REPLY = 400_000
+# The first line of each general-log entry: optional "YYMMDD HH:MM:SS", connection id, command, tab.
+QUERY_ENTRY = re.compile(r"^(?:\d{6}[ \t]+\d{1,2}:\d\d:\d\d)?[ \t]+\d+[ \t]+[A-Z][A-Za-z ]*\t", re.M)
+
+
+def read_query_log(run_id, search="", runner=run_docker):
+    """The newest entries of a kept sandbox's MariaDB query log, those containing `search` (case ignored) if given.
+
+    Returns {"log", "matched", "shown"}, the log text oldest first and cut to QUERY_LOG_REPLY JSON characters,
+    or None when no kept sandbox has that run id. Only the log's last QUERY_LOG_READ bytes are searched.
+    """
+    if run_id not in list_kept(runner):
+        return None
+    code, out, _ = runner(["exec", "-u", "mysql", "cvm-%s-db" % run_id[:8], "tail", "-c", str(QUERY_LOG_READ),
+                           DB_LOG], None, 60)
+    if code != 0:
+        return None
+    text = out.decode("utf-8", "replace")
+    starts = [match.start() for match in QUERY_ENTRY.finditer(text)]
+    entries = [text[start:end] for start, end in zip(starts, starts[1:] + [len(text)])]
+    if search:
+        entries = [entry for entry in entries if search.lower() in entry.lower()]
+    shown, size = [], 0
+    for entry in reversed(entries):
+        size += len(json.dumps(entry))
+        if size > QUERY_LOG_REPLY:
+            break
+        shown.append(entry)
+    return {"log": "".join(reversed(shown)), "matched": len(entries), "shown": len(shown)}
+
+
 # Run inside the relay container: exits 0 once WordPress answers HTTP through the relay (redirects not followed).
 # The sandbox service runs in its own container, so the published 127.0.0.1 port is not reachable from it.
 RELAY_PROBE = ("import http.client,sys;c=http.client.HTTPConnection('127.0.0.1',%d,timeout=5);"

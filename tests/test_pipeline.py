@@ -134,6 +134,53 @@ class WorkerPipelineTests(unittest.TestCase):
         for name in ("functions.json", "func_file.json", "627main.json"):
             self.assertFalse((self.root / name).exists(), name)
 
+    def make_zip(self, folder, members):
+        import zipfile
+        project = self.root / folder
+        project.mkdir()
+        archive = project / "plugin.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            for name, text in members.items():
+                bundle.writestr(name, text)
+        return archive
+
+    def test_php5_only_file_is_left_out_and_reported(self):
+        archive = self.make_zip("legacy", {
+            "plugin/ok.php": PHP_SOURCE,
+            "plugin/vendor/old.php": "<?php function old_one($s) { return $s{0}; }",
+        })
+        project = archive.parent
+        Backend.extract_files(str(archive))
+        manifest = json.loads((project / "analysis.json").read_text(encoding="utf-8"))
+        self.assertEqual([s["path"] for s in manifest["sources"]], ["source/plugin/ok.php"])
+        self.assertEqual([s["path"] for s in manifest["compile_skipped"]], ["source/plugin/vendor/old.php"])
+        self.assertEqual(manifest["compile_skipped_total"], 1)
+        error = manifest["compile_skipped"][0]["error"]
+        self.assertIn("source/plugin/vendor/old.php", error)
+        self.assertNotIn(str(project), error)
+        self.assertFalse((project / "source/plugin/vendor/old.txt").exists())
+        findings = json.loads((project / ".findings.json").read_text(encoding="utf-8"))
+        self.assertTrue(any("1 PHP file(s) could not be compiled" in note and "source/plugin/vendor/old.php" in note
+                            and str(project) not in note for note in findings["limitations"]))
+
+    def test_all_files_failing_to_compile_still_raises(self):
+        archive = self.make_zip("allbad", {"a/one.php": "<?php $s{0};", "a/two.php": "<?php function x( {"})
+        with self.assertRaises(vld.VldCompileError):
+            Backend.extract_files(str(archive))
+        self.assertFalse((archive.parent / "functions.json").exists())
+
+    def test_generate_vld_compile_error_is_distinct_from_other_failures(self):
+        source = self.root / "bad.php"
+        source.write_text("<?php $s{0};", encoding="utf-8")
+        with self.assertRaises(vld.VldCompileError):
+            vld.generate_vld(source)
+        self.assertFalse(source.with_suffix(".txt").exists())
+        with mock.patch.dict(os.environ, {"PHP_INI_SCAN_DIR": ""}):
+            good = self.make_project("plain")
+            with self.assertRaises(vld.VldError) as caught:
+                vld.generate_vld(good)
+            self.assertNotIsInstance(caught.exception, vld.VldCompileError)
+
 
 class FlaskPipelineRouteTests(unittest.TestCase):
     def test_upload_queues_php_and_status_propagates_worker_failure(self):

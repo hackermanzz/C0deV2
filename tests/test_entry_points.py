@@ -23,9 +23,14 @@ DATA = dict(SOURCES)
 ENTRIES = entry_points.discover_entry_points(SOURCES)
 
 
-def entry_for(hook=None, route=None, kind=None):
+def is_permission_phase(entry) -> bool:
+    return (entry.get("inference") or {}).get("phase") == "permission_callback"
+
+
+def entry_for(hook=None, route=None, kind=None, permission_phase=False):
     found = [e for e in ENTRIES["entries"]
-             if (hook is None or e["hook"] == hook) and (route is None or e["route"] == route)
+             if is_permission_phase(e) == permission_phase
+             and (hook is None or e["hook"] == hook) and (route is None or e["route"] == route)
              and (kind is None or e["kind"] == kind)]
     assert len(found) == 1, (hook, route, kind, [e["id"] for e in found])
     return found[0]
@@ -112,6 +117,73 @@ class HandlerResolutionTests(unittest.TestCase):
         self.assertEqual(text, b"add_action( 'wp_ajax_demo_missing', 'no_such_function' )")
 
 
+class RestPermissionPhaseTests(unittest.TestCase):
+    ROUTE = "permdemo/v1/order"
+
+    def test_permission_callback_is_unauthenticated_entry(self):
+        permission = entry_for(route=self.ROUTE, permission_phase=True)
+        self.assertEqual((permission["kind"], permission["unauthenticated"], permission["methods"]),
+                         ("rest_route", True, "GET"))
+        self.assertEqual(permission["inference"]["phase"], "permission_callback")
+        self.assertEqual(permission["handler"]["name"], "Demo_Perm_Routes::permission_check")
+        handler = entry_for(route=self.ROUTE)
+        self.assertEqual(handler["handler"]["name"], "Demo_Perm_Routes::get_order")
+        self.assertIsNone(handler["unauthenticated"])
+        self.assertNotIn("inference", handler)
+        self.assertNotEqual(handler["id"], permission["id"])
+
+    def test_permission_callbacks_own_capability_check_is_not_a_guard(self):
+        permission = entry_for(route=self.ROUTE, permission_phase=True)
+        self.assertEqual(permission["guards"]["capability"], [])
+        self.assertTrue(entry_for(route=self.ROUTE)["guards"]["capability"] == [])
+        sources = [("p.php", b"<?php\nclass P { function reg() { register_rest_route('p/v1', '/x', array("
+                             b"'callback' => array($this, 'cb'), 'permission_callback' => array($this, 'perm'))); "
+                             b"add_filter('p_hook', array($this, 'flt')); }\n"
+                             b"function cb() {} function perm() { current_user_can('x'); return apply_filters('p_hook', 1); }\n"
+                             b"function flt() { return current_user_can('y'); } }\n")]
+        entries = entry_points.discover_entry_points(sources)["entries"]
+        (perm,) = [e for e in entries if is_permission_phase(e)]
+        self.assertEqual(len(perm["guards"]["capability"]), 1)
+        self.assertEqual(perm["guards"]["capability"][0]["span"]["start_line"], 4)
+
+    def test_registered_hook_callback_is_followed(self):
+        reach = {(item["span"]["start_byte"], item["hops"]): item for item in
+                 entry_for(route=self.ROUTE, permission_phase=True)["reach"]}
+        data = DATA["includes/rest-permission.php"]
+        callback = data.index(b"public function filter_permission")
+        lookup = data.index(b"function lookup_order_by_code")
+        self.assertTrue(any(start <= callback and hops == 1 for start, hops in reach if start <= callback < start + 400))
+        self.assertTrue(any(item["hops"] == 2 and item["span"]["start_byte"] <= lookup < item["span"]["end_byte"]
+                            for item in reach.values()))
+        # apply_filters('demo_unregistered_hook') adds nothing: only permission_check, filter_permission, lookup
+        paths = [item for item in entry_for(route=self.ROUTE, permission_phase=True)["reach"]
+                 if item["path"] == "includes/rest-permission.php"]
+        self.assertEqual(len(paths), 3)
+
+    def test_source_scope_matches_when_sink_scope_is_unreached(self):
+        data = DATA["includes/rest-permission.php"]
+        source_start = data.index(b"$code = $params")
+        scope = {"path": "standalone.php", "name": "elsewhere", "kind": "function",
+                 "span": {"start_byte": 0, "end_byte": 5, "start_line": 1, "end_line": 1}}
+        source = {"path": "includes/rest-permission.php",
+                  "span": {"start_byte": source_start, "end_byte": source_start + 10,
+                           "start_line": 1, "end_line": 1}}
+        finding = {"id": "Fhook2", "severity": "high", "confidence": "high", "scope": scope, "source": source}
+        no_source = {k: v for k, v in finding.items() if k != "source"} | {"id": "Fplain"}
+        result = entry_points.annotate_findings({"findings": [finding, no_source]}, ENTRIES)
+        by_id = {f["id"]: f for f in result["findings"]}
+        plain = by_id["Fplain"]
+        self.assertEqual(by_id["Fhook2"]["reachability"]["exposure"], "unauthenticated")
+        self.assertTrue(any(e["route"] == self.ROUTE for e in by_id["Fhook2"]["reachability"]["entries"]))
+        self.assertEqual(by_id["Fhook2"]["reachability"]["entries"][0]["hops"], 1)
+        self.assertEqual(plain["reachability"], {"entries": [], "exposure": "unknown"})
+
+    def test_permission_callback_without_state_change_adds_no_finding(self):
+        findings = entry_points.authorization_findings(SOURCES, ENTRIES)
+        self.assertEqual([f for f in findings
+                          if f["source"]["path"] == "includes/rest-permission.php"], [])
+
+
 class KindTests(unittest.TestCase):
     def test_nopriv_versus_authenticated(self):
         nopriv = entry_for("wp_ajax_nopriv_demo_plain")
@@ -153,7 +225,7 @@ class KindTests(unittest.TestCase):
         self.assertEqual((custom["permission_callback"], custom["unauthenticated"]), ("custom", None))
 
     def test_rest_list_of_arrays(self):
-        multi = [e for e in ENTRIES["entries"] if e["route"] == "demo/v1/multi"]
+        multi = [e for e in ENTRIES["entries"] if e["route"] == "demo/v1/multi" and not is_permission_phase(e)]
         self.assertEqual(len(multi), 2)
         by_name = {e["handler"]["name"]: e for e in multi}
         self.assertEqual(by_name["Demo_Rest::multi_get"]["permission_callback"], "__return_true")

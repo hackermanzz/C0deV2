@@ -1244,12 +1244,20 @@ class Scope:
         elif ty in ("by_ref", "parenthesized_expression"):
             self.assign(self.first_named(target), t, st, step_node)
         elif ty == "subscript_expression":
-            base = target
-            while base is not None and base.type == "subscript_expression":
-                base = base.children[0] if base.children else None
+            base, dims = self.subscript_dims(target)
             if base is not None and base.type == "variable_name":
                 name = self.vname(base)
-                if t:
+                key = self.globals_key(name, dims)
+                if key is not None:
+                    step = t_step(t, (self.path, span_of(step_node or target), "stored into $" + key)) if t else ()
+                    if len(dims) == 1:
+                        if step:
+                            st[key] = step
+                        else:
+                            st.pop(key, None)
+                    elif step:
+                        st[key] = t_join(st.get(key, ()), step)
+                elif t:
                     st[name] = t_join(st.get(name, ()), t_step(
                         t, (self.path, span_of(step_node or target), "stored into $" + name)))
             elif base is not None and base.type in ("member_access_expression",
@@ -1375,9 +1383,12 @@ class Scope:
         name = self.vname(node)
         if name in vr.SUPERGLOBAL_SOURCES:
             return self.source(node, "request_global", "$" + name)
+        if name == "GLOBALS":
+            return self.read_globals(None, st)
         return st.get(name, ())
 
-    def ev_subscript(self, node, st):
+    def subscript_dims(self, node):
+        """(base node, index nodes from innermost to outermost; None for `[]`)."""
         dims = []
         n = node
         while n is not None and n.type == "subscript_expression":
@@ -1385,8 +1396,33 @@ class Scope:
             dims.append(kids[2] if len(kids) > 3 and kids[2].is_named else None)
             n = kids[0] if kids else None
         dims.reverse()
+        return n, dims
+
+    def globals_key(self, name, dims):
+        """State key of `$GLOBALS['lit']...`; quotes keep it apart from variable names."""
+        if name == "GLOBALS" and dims and dims[0] is not None:
+            lit = self.lit(dims[0])
+            if lit is not None:
+                return "GLOBALS['%s']" % lit
+        return None
+
+    def read_globals(self, key, st):
+        """Taint of one $GLOBALS key, or of every key when the key is not a literal."""
+        out = st.get("GLOBALS", ())
+        for k, v in st.items():
+            if key is None and k.startswith("GLOBALS['") or k == key:
+                out = t_join(out, v)
+        return out
+
+    def ev_subscript(self, node, st):
+        n, dims = self.subscript_dims(node)
         if n is not None and n.type == "variable_name":
             name = self.vname(n)
+            if name == "GLOBALS":
+                for d in dims:
+                    if d is not None and d.type not in ("string", "integer", "name", "encapsed_string"):
+                        self.ev(d, st)
+                return self.read_globals(self.globals_key(name, dims), st)
             if name in vr.SUPERGLOBAL_SOURCES or name == "_SERVER":
                 keys = [self.lit(d) if d is not None else None for d in dims]
                 if name == "_SERVER":

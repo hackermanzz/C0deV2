@@ -180,6 +180,38 @@ class ConfirmStudioTests(TestCase):
         again = self.detail().xpath("//form[@class='confirm-actions']//button")[0]
         self.assertEqual(text(again), "Run again")
 
+    def test_php_dropdown_defaults_to_auto_and_keeps_the_operators_last_choice(self):
+        def picker():
+            select = self.detail().xpath("//form[@class='confirm-actions']//select[@name='php']")[0]
+            values = select.xpath("./option/@value")
+            return values, select.xpath("./option[@selected]/@value")
+        values, selected = picker()
+        self.assertEqual(values, [""] + list(confirm_protocol.PHP_CHOICES))
+        self.assertEqual(selected, [])
+        operator = {"wordpress": "6.1.9", "php": "7.4.33", "php_source": "operator", "mariadb": "11.4.1"}
+        self.document["findings"] = {self.ids[0]: entry("not_reproduced", "oracle_silent", environment=operator)}
+        self.assertEqual(picker()[1], ["7.4"])
+        env = dict(zip(self.detail().xpath("//dl[@class='confirm-env']/dt/text()"),
+                       self.detail().xpath("//dl[@class='confirm-env']/dd/text()")))
+        self.assertEqual((env["PHP"], env["PHP chosen by"]), ("7.4.33", "operator"))
+        # A version Claude chose is not carried over: Run again starts at Auto.
+        chosen = dict(operator, php_source="test plan")
+        self.document["findings"] = {self.ids[0]: entry("not_reproduced", "oracle_silent", environment=chosen)}
+        self.assertEqual(picker()[1], [])
+
+    def test_post_passes_the_php_choice_of_a_single_finding(self):
+        url = "/studio/wp/confirm"
+        queue = MagicMock(return_value=True)
+        data = {"finding": self.ids[0], "request_token": TOKEN}
+        with patch("app.enqueue_confirmation", queue):
+            self.assertEqual(self.client.post(url, data={**data, "php": "7.4"}).status_code, 303)
+            self.assertEqual(queue.call_args.kwargs["php"], "7.4")
+            self.client.post(url, data={**data, "php": ""})
+            self.assertIsNone(queue.call_args.kwargs["php"])
+            calls = queue.call_count
+            self.assertEqual(self.client.post(url, data={**data, "php": "5.6"}).status_code, 400)
+            self.assertEqual(queue.call_count, calls)
+
     def test_button_rules(self):
         self.document["job"]["provider"] = "local"
         self.write_triage("local")

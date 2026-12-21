@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import tempfile
 
+from confirm_protocol import PHP_CHOICES
+
 ROOT = os.path.dirname(os.path.abspath(__file__))
 NEWEST_LINE = "7.2"
 RECOMMENDED_PHP = "8.3"
@@ -73,8 +75,13 @@ def php_for(line, requires_php=None):
     return allowed[0]
 
 
-def candidates(headers):
-    """(wp_line, php) pairs in preference order and the resolution notes. Empty list: unsupported."""
+def candidates(headers, php=None):
+    """(wp_line, php) pairs in preference order. Empty list: unsupported.
+
+    With `php` (one of PHP_CHOICES) every pair uses that version: the plugin's WordPress range, newest first from
+    its target, then newer lines. The plugin's Requires PHP is not applied to a version someone chose. Older PHP
+    means an older WordPress: the official images stopped publishing 7.4 after WordPress 6.1 and 8.0 after 6.4.
+    """
     tested = parse_line(headers.get("tested_up_to"))
     minimum = parse_line(headers.get("requires_wp"))
     target = tested or NEWEST_LINE
@@ -86,6 +93,13 @@ def candidates(headers):
     start = chosen[-1] if chosen else LINES[0]
     if _key(start) < _key(floor):
         start = next(line for line in LINES if _key(line) >= _key(floor))
+    if php is not None:
+        if php not in PHP_CHOICES:
+            return []
+        fitting = [line for line in LINES if _key(line) >= _key(floor) and php_fits(line, php)]
+        older = [line for line in reversed(fitting) if _key(line) <= _key(start)]
+        newer = [line for line in fitting if _key(line) > _key(start)]
+        return [(line, php) for line in older + newer]
     result, requires_php = [], headers.get("requires_php")
     for line in reversed([line for line in LINES if _key(floor) <= _key(line) <= _key(start)]):
         preferred = php_for(line, requires_php)
@@ -100,6 +114,11 @@ def candidates(headers):
         result.append((line, preferred))
         result.extend((line, version) for version in others[:2])
     return result[:12]
+
+
+def php_fits(line, php):
+    low, high = PHP_RANGES[line]
+    return _key(low) <= _key(php) <= _key(high)
 
 
 def wp_tag(line, php):
@@ -137,9 +156,16 @@ def build_wp_image(line, php, runner=run_docker, rebuild=False):
     tag = wp_tag(line, php)
     if not rebuild and image_id(tag, runner):
         return tag
-    with tempfile.TemporaryDirectory(prefix="codevisor-confirm-ctx-") as empty:
-        code, _, err = runner(["build", "--pull", "-f", WP_DOCKERFILE, "-t", tag, "--build-arg", "WP_LINE=" + line,
-                               "--build-arg", "PHP=" + php, empty], timeout=1800)
+    # The daemon pulls the bases itself. `build --pull` would make this network-less CLI fetch registry tokens.
+    code, err = 0, ""
+    for base in ("wordpress:cli-php%s" % php, "wordpress:%s-php%s-apache" % (line, php)):
+        code, _, err = runner(["pull", "--quiet", base], timeout=1800)
+        if code != 0:
+            break
+    if code == 0:
+        with tempfile.TemporaryDirectory(prefix="codevisor-confirm-ctx-") as empty:
+            code, _, err = runner(["build", "-f", WP_DOCKERFILE, "-t", tag, "--build-arg", "WP_LINE=" + line,
+                                   "--build-arg", "PHP=" + php, empty], timeout=1800)
     if code != 0:
         missing = bool(re.search(r"not found|manifest unknown|no such manifest|pull access denied", err, re.I))
         raise BuildError("WordPress image build failed for %s/php%s: %s" % (line, php, err.strip()[-300:]),
@@ -152,7 +178,11 @@ def build_runner_image(runner=run_docker, rebuild=False):
         return RUNNER_TAG
     # Only the runner script is sent, never the project folder (it holds the evidence of earlier runs).
     with tempfile.TemporaryDirectory(prefix="codevisor-confirm-ctx-") as context:
-        shutil.copyfile(os.path.join(ROOT, "confirm_runner.py"), os.path.join(context, "confirm_runner.py"))
+        script = os.path.join(context, "confirm_runner.py")
+        shutil.copyfile(os.path.join(ROOT, "confirm_runner.py"), script)
+        # COPY keeps the file's mode. The sandbox service runs with umask 077, so without this the runner user
+        # could not read its own script and every run would fail its readiness check.
+        os.chmod(script, 0o644)
         code, _, err = runner(["build", "-f", RUNNER_DOCKERFILE, "-t", RUNNER_TAG, context], timeout=900)
     if code != 0:
         raise BuildError("Runner image build failed: " + err.strip()[-300:])
@@ -190,19 +220,26 @@ def core_version(tag, runner=run_docker):
     return out.strip()[:32] if code == 0 else None
 
 
-def prepare(headers, runner=run_docker, rebuild=False, log=lambda line: None):
+def prepare(headers, php=None, runner=run_docker, rebuild=False, log=lambda line: None):
     """Build or reuse every image a run needs. Raises BuildError with missing=True when no candidate exists.
 
-    Returns the environment record that goes into environment.json.
+    `php` pins the PHP version (one of PHP_CHOICES). Returns the environment record for environment.json.
     """
-    pairs = candidates(headers)
+    pairs = candidates(headers, php)
     if not pairs:
+        if php is not None:
+            raise BuildError("No WordPress version the plugin supports runs on PHP %s" % php, missing=True)
         raise BuildError("No WordPress line satisfies the plugin's Requires at least", missing=True)
+    if php is not None and not rebuild:
+        # Official images for older PHP stop at some WordPress line, and each newer line costs a failed pull:
+        # once one image for this PHP is built, reuse it.
+        cached = [pair for pair in pairs if image_id(wp_tag(*pair), runner)]
+        pairs = cached[:1] + [pair for pair in pairs if pair not in cached[:1]]
     tag, chosen, last = None, None, None
-    for line, php in pairs:
+    for pair in pairs:
         try:
-            tag = build_wp_image(line, php, runner, rebuild)
-            chosen = (line, php)
+            tag = build_wp_image(*pair, runner, rebuild)
+            chosen = pair
             break
         except BuildError as error:
             log(str(error))

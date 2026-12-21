@@ -331,6 +331,45 @@ class OracleFlows(unittest.TestCase):
         self.assertEqual(result["result"], "confirmed")
         self.assertIn("logs/query.log", result["evidence"])
 
+    def crashing(self, sandbox, when):
+        """Handler that logs a fatal like the probe mu-plugin for the requests `when` picks (count from 1)."""
+        fatal = b'Uncaught Error: Undefined constant "WPLANG" in /var/www/html/wp-content/plugins/p/a.php:53\n'
+        original, sent = sandbox.handler, []
+
+        def handler(request):
+            sent.append(request)
+            if when(len(sent)):
+                sandbox.files[harness.PHP_ERROR_LOG] = sandbox.files.get(harness.PHP_ERROR_LOG, b"") + fatal
+            return original(request)
+        return handler
+
+    def test_fatal_during_the_marker_request_is_not_testable(self):
+        spec = make_spec(params=[{"name": "q", "value": "{{MARKER_SQL}}", "location": "body"}],
+                         oracle={"kind": "query_log", "compare_role": None, "observe": None})
+        sandbox = FakeSandbox()
+        sandbox.handler = self.crashing(sandbox, lambda number: True)
+        result = harness.run_test(sandbox, spec, finding("sqli"), RUN)
+        self.assertEqual((result["result"], result["reason"]), ("not_testable", "plugin_crashed"))
+        self.assertIn('Undefined constant "WPLANG"', result["detail"])
+        self.assertIn("PHP fatal error", [item["label"] for item in result["observations"]])
+        self.assertEqual(json.loads(result["evidence"]["oracle.json"])["decision"]["reason"], "plugin_crashed")
+        confirm_protocol.make_result(RUN, result["result"], result["reason"], result["detail"])
+
+    def test_fatal_before_the_marker_request_does_not_count(self):
+        spec = make_spec(params=[{"name": "q", "value": "{{MARKER_SQL}}", "location": "body"}],
+                         oracle={"kind": "query_log", "compare_role": None, "observe": None})
+        sandbox = FakeSandbox()
+        sandbox.handler = self.crashing(sandbox, lambda number: number == 1)  # the control request only
+        result = harness.run_test(sandbox, spec, finding("sqli"), RUN)
+        self.assertEqual((result["result"], result["reason"]), ("not_reproduced", "oracle_silent"))
+
+    def test_fatal_after_an_observed_effect_stays_confirmed(self):
+        spec = make_spec(params=[{"name": "q", "value": "{{MARKER_TAG}}", "location": "body"}])
+        sandbox = FakeSandbox(respond(lambda r: "<p>%s</p>" % r["body"]["q"]))
+        sandbox.handler = self.crashing(sandbox, lambda number: True)
+        result = harness.run_test(sandbox, spec, finding(), RUN)
+        self.assertEqual((result["result"], result["reason"]), ("confirmed", "oracle_observed"))
+
     def test_listener_and_redirect(self):
         spec = make_spec(params=[{"name": "url", "value": "{{MARKER_URL}}", "location": "body"}],
                          oracle={"kind": "listener", "compare_role": None, "observe": None})
@@ -506,4 +545,9 @@ class ManualAndScreenshotSpec(unittest.TestCase):
         self.assertIn("manual:", prompt)
         self.assertIn("screenshots:", prompt)
         self.assertIn("{{SITE_URL}}", confirm_protocol.SPEC_SYSTEM)
+
+    def test_prompt_offers_the_php_choices(self):
+        prompt = confirm_protocol.spec_prompt({"finding": finding(), "rejections": []})
+        self.assertIn("php: null runs the default", prompt)
+        self.assertIn(", ".join(confirm_protocol.PHP_CHOICES), prompt)
 

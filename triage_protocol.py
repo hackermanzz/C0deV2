@@ -31,6 +31,16 @@ MAX_REASONS = 4
 MAX_EVIDENCE = 6
 MAX_PATH = 1024
 
+# Every model reply that a person reads follows ASD-STE100 Simplified Technical English.
+WRITING_STYLE = (
+    "Write every text field in ASD-STE100 Simplified Technical English: short sentences (at most 20 words "
+    "for an instruction, 25 for a description), one fact or one action per sentence, the active voice, the "
+    "imperative for instructions, one word for one meaning used the same way each time, and simple common "
+    "words with no idioms, metaphors or vague words. State the result or condition first, then the cause. "
+    "Where the schema gives a list, put one fact or one action in each item. Keep code names, file paths, "
+    "URLs and placeholders exact."
+)
+
 TRIAGE_SYSTEM = (
     "You are a defensive code reviewer. Decide whether one static-analysis finding in the user's own "
     "source code is exploitable, so that the owner can fix real problems and dismiss false alarms. "
@@ -42,8 +52,8 @@ TRIAGE_SYSTEM = (
     "checks, whether the entry points reach this code, whether the source really is attacker-controlled, "
     "and whether the sink is used in a dangerous way. Stay within the tool budget of %d calls. "
     "Prefer needs_human when the evidence is incomplete or you are unsure; never guess. "
-    "Cite exact files and line numbers as evidence. Answer only with the requested JSON object."
-) % TOOL_BUDGET
+    "Cite exact files and line numbers as evidence. Answer only with the requested JSON object. "
+) % TOOL_BUDGET + WRITING_STYLE
 
 
 def triage_prompt(bundle):

@@ -163,6 +163,21 @@ def write_review_leads(folder, source_folder, instructions, control_flow, review
     return leads, references
 
 
+def _compile_skipped_limitation(source_folder):
+    """Say which files PHP could not compile, from the revision's analysis.json."""
+    try:
+        with (Path(source_folder) / "analysis.json").open(encoding="utf-8") as stream:
+            manifest = json.load(stream)
+    except (OSError, ValueError):
+        return None
+    total = manifest.get("compile_skipped_total", 0)
+    if not total:
+        return None
+    names = ", ".join(entry["path"] for entry in manifest["compile_skipped"][:3])
+    return (f"{total} PHP file(s) could not be compiled by PHP 8.2 and were left out of the analysis: {names}"
+            + (", ..." if total > 3 else ""))
+
+
 def write_findings(folder, source_folder, instructions):
     """Scan the digest-verified sources. A failure is recorded and never fails the revision."""
     sources, digests, skipped = [], {}, 0
@@ -184,6 +199,8 @@ def write_findings(folder, source_folder, instructions):
                   "entry_summary": {}, "counts": count_findings([]), "diagnostics": [],
                   "limitations": ["The vulnerability scan failed for this revision. Run review for this revision to retry."],
                   "truncated": False, "elapsed_ms": 0, "sources": {}, "skipped_files": skipped}
+    if note := _compile_skipped_limitation(source_folder):
+        report["limitations"].append(note)
     with (Path(folder) / FINDINGS_NAME).open("w", encoding="utf-8") as stream:
         json.dump(report, stream, separators=(",", ":"))
     return report

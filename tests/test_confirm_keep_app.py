@@ -116,6 +116,7 @@ class KeepStudio(TestCase):
         self.assertIn(URL + "wp-admin/", panel.xpath(".//a/@href"))
         self.assertIn("cvm_administrator", panel.text_content())
         self.assertTrue(panel.xpath(".//form[contains(@action,'/end')]//button"))
+        self.assertTrue(panel.xpath(".//form[contains(@action,'/query-log')]//input[@name='q']"))
 
     def test_transcript_is_shown_as_text(self):
         self.open_record()
@@ -157,6 +158,33 @@ class KeepStudio(TestCase):
         self.document["findings"] = {self.ids[0]: entry("confirmed", "oracle_observed")}
         response = self.client.post(f"/studio/wp/confirm/{self.ids[0]}/end", data={"request_token": TOKEN})
         self.assertEqual(response.status_code, 409)
+
+    def test_query_log_is_plain_text_of_the_open_sandbox(self):
+        self.open_record()
+        calls = []
+        log = {"log": "\t\t    61 Query\tSELECT '<script>'\n", "matched": 7, "shown": 1, "found": True}
+        with patch("app.read_query_log", lambda path, run, search: calls.append((run, search)) or ("ok", log)):
+            response = self.client.get(f"/studio/wp/confirm/{self.ids[0]}/query-log?q=%20cvm%20%20mark%20")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "text/plain")
+        self.assertEqual(calls, [("c" * 32, "cvm mark")])
+        text = response.get_data(as_text=True)
+        self.assertIn("7 entries containing 'cvm mark' found, the newest 1 shown", text)
+        self.assertTrue(text.endswith("SELECT '<script>'\n"))
+
+    def test_query_log_refusals(self):
+        self.open_record()
+        for outcome, status in (("missing", 409), ("unavailable", 409), ("failed", 503)):
+            with patch("app.read_query_log", lambda path, run, search: (outcome, None)):
+                self.assertEqual(self.client.get(f"/studio/wp/confirm/{self.ids[0]}/query-log").status_code, status)
+        with patch("app.read_query_log", lambda path, run, search: self.fail("read for someone else")):
+            self.assertNotEqual(self.session("someone-else").get(
+                f"/studio/wp/confirm/{self.ids[0]}/query-log").status_code, 200)
+            with patch("app.close_sandbox", lambda path, run: "closed"):
+                self.client.post(f"/studio/wp/confirm/{self.ids[0]}/end", data={"request_token": TOKEN})
+            self.assertEqual(self.client.get(f"/studio/wp/confirm/{self.ids[0]}/query-log").status_code, 409)
+            self.document["findings"] = {self.ids[0]: entry("confirmed", "oracle_observed")}
+            self.assertEqual(self.client.get(f"/studio/wp/confirm/{self.ids[0]}/query-log").status_code, 409)
 
     MANUAL = {"setup": ["Log in as cvm_subscriber."],
               "steps": ["Open {{SITE_URL}}wp-admin/admin-ajax.php?action=x&q={{MARKER}}", "Read the reply."],

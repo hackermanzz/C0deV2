@@ -775,5 +775,30 @@ class RobustnessTests(unittest.TestCase):
         self.assertEqual(rules(report), ["php.xss.echo"])
 
 
+class GlobalsKeyTests(unittest.TestCase):
+    def inclusions(self, code):
+        report, _ = scan("<?php\n" + code)
+        return by_class(report, "file_inclusion")
+
+    def test_duplicator_shape_only_tainted_key_reaches_include(self):
+        setup = ("$host = $_SERVER['HTTP_HOST'];\n"
+                 "$GLOBALS['ROOT_URL'] = 'http://' . $host . dirname($_SERVER['PHP_SELF']);\n"
+                 "$GLOBALS['ROOT'] = str_replace('\\\\', '/', realpath(dirname(__FILE__) . '/..'));\n"
+                 "$GLOBALS['INIT'] = \"{$GLOBALS['ROOT']}/dup\";\n")
+        self.assertEqual(self.inclusions(setup + "require_once($GLOBALS['INIT'] . '/c.php');"), [])
+        found = self.inclusions(setup + "require_once($GLOBALS['ROOT_URL'] . '/c.php');")
+        self.assertEqual(len(found), 1)
+        self.assertIn("stored into $GLOBALS['ROOT_URL']", [s["reason"] for s in found[0]["steps"]])
+
+    def test_dynamic_key_write_taints_every_key(self):
+        self.assertEqual(len(self.inclusions("$GLOBALS[$k] = $_GET['x'];\ninclude $GLOBALS['a'];")), 1)
+
+    def test_literal_key_strong_update_and_element_join(self):
+        self.assertEqual(self.inclusions(
+            "$GLOBALS['a'] = $_GET['x'];\n$GLOBALS['a'] = 'safe';\ninclude $GLOBALS['a'];"), [])
+        self.assertEqual(len(self.inclusions(
+            "$GLOBALS['a']['b'] = $_GET['x'];\ninclude $GLOBALS['a']['c'];")), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

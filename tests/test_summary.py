@@ -226,7 +226,9 @@ class SummaryJobTests(TestCase):
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:
-                    self.assertEqual(self.run_job(), "failed")
+                    with patch.object(finding_summary, "SUMMARY_TIMEOUT", 0.05), \
+                            patch.object(finding_summary, "RETRY_DELAY", 0.01):
+                        self.assertEqual(self.run_job(), "failed")
                 finally:
                     server.shutdown()
                     server.server_close()
@@ -235,10 +237,10 @@ class SummaryJobTests(TestCase):
                 self.assertEqual((document["state"], document["error_code"]), ("failed", code))
                 self.assertNotIn("summary", document)
 
-    def test_one_retry_on_busy_then_success(self):
-        server = self.broker(lambda digest, n: (503, {}) if n == 1 else ok(digest))
+    def test_busy_is_retried_until_the_broker_frees_up(self):
+        server = self.broker(lambda digest, n: (503, {}) if n <= 3 else ok(digest))
         self.assertEqual(self.run_job(), "done")
-        self.assertEqual(len(server.requests), 2)
+        self.assertEqual(len(server.requests), 4)
 
     def test_missing_socket_and_unreachable_broker(self):
         self.assertEqual(summarize_findings(self.folder, self.owner, "claude_code", "m", socket_path=None), "failed")

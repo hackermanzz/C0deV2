@@ -62,6 +62,14 @@ class TriageProtocolTests(unittest.TestCase):
             self.assertIn(phrase, text)
         self.assertIn("20", tp.TRIAGE_SYSTEM)
 
+    def test_every_prose_prompt_asks_for_simplified_technical_english(self):
+        import confirm_protocol
+        import summary_protocol
+        self.assertIn("ASD-STE100", tp.WRITING_STYLE)
+        for prompt in (tp.TRIAGE_SYSTEM, summary_protocol.SUMMARY_SYSTEM, confirm_protocol.SPEC_SYSTEM):
+            self.assertTrue(prompt.endswith(tp.WRITING_STYLE))
+            self.assertNotIn("object.Write", prompt)
+
     def test_bundle_validation(self):
         self.assertTrue(tp.validate_bundle(BUNDLE))
         for broken in (

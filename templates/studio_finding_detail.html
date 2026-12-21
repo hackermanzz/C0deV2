@@ -42,6 +42,10 @@
             <input type="hidden" name="request_token" value="{{ request_token() }}">
             <input type="hidden" name="finding" value="{{ finding.id }}">
             <button class="tool primary" title="Claude writes a test plan; it runs in a disposable offline WordPress sandbox on this computer."{% if not confirm_action.enabled %} disabled{% endif %}>{{ icon('flask') }}<span>{{ 'Run again' if ran else 'Run dynamic test' }}</span></button>
+            <select name="php" class="tool-select" aria-label="PHP version for the sandbox" title="Auto: Claude picks a version when the finding depends on one, otherwise PHP 8.3 or what the plugin needs. Older PHP runs an older WordPress (7.4: up to 6.1, 8.0: up to 6.4). The first test on a version downloads its image, about a minute.">
+                <option value="">PHP: Auto</option>
+                {% for version in confirm_action.php_choices %}<option value="{{ version }}"{% if version == confirm_action.php %} selected{% endif %}>PHP {{ version }}</option>{% endfor %}
+            </select>
             {% if confirm_action.busy %}<small class="tool-hint">A dynamic test is already queued or running.</small>
             {% elif not confirm_action.connected %}<small class="tool-hint confirm-helper">Waiting for the sandbox. Check that the Docker sandbox service is running.</small>{% endif %}
         </form>
@@ -98,6 +102,10 @@
                 </tbody></table>
                 <p><small>Throwaway accounts of this sandbox only. They stop working when you press End.</small></p>
             </details>{% endif %}
+            <form method="get" class="sandbox-query-log" target="_blank" action="{{ url_for('studio_confirm_query_log', filename=filename, finding=finding.id) }}">
+                <input type="search" name="q" class="tool-select" maxlength="200" aria-label="Filter the query log" placeholder="Filter: marker, table name…">
+                <button class="tool" title="Opens the newest queries the sandbox's database ran, in a new tab">{{ icon('search') }}<span>Query log</span></button>
+            </form>
             <form method="post" action="{{ url_for('studio_confirm_end', filename=filename, finding=finding.id, **finding_filters) }}">
                 <input type="hidden" name="request_token" value="{{ request_token() }}">
                 <button class="tool danger" title="Remove the sandbox's containers, network and data">{{ icon('cross') }}<span>End</span></button>

@@ -8,7 +8,7 @@ from helper import (
     get_variable_trace_query,
     dataframe_to_dictionary,
 )
-from vld import generate_vld
+from vld import VldCompileError, generate_vld
 from graphviz.backend import ExecutableNotFound
 import os, json, re, lxml.etree, copy, subprocess, hashlib
 from pathlib import Path
@@ -661,6 +661,9 @@ def _project_calls(function, calls, source_lines, target_ids):
         function["Depends"].append([spelling, number if target is None else target])
 
 
+MAX_COMPILE_SKIPPED = 50
+
+
 def extract_files(file_handle, *, review_provider="local"):
     """Analyze the submitted sources in stable order, propagating file failures to RQ."""
     destination_folder, filename = os.path.split(file_handle)
@@ -675,15 +678,31 @@ def extract_files(file_handle, *, review_provider="local"):
         raise ValueError("Upload contains no supported PHP sources")
 
     source_files = {}
+    compile_skipped = []  # files PHP cannot compile (often legacy vendor code); left out, not fatal
+    compile_skipped_total = 0
 
     def inputs():
+        nonlocal compile_skipped_total
+        first_error = None
         for source in sorted(files):
             if os.path.getsize(source) > MAX_MEMBER_BYTES:
                 raise ValueError("PHP source exceeds the single-file size limit")
-            dump = Path(generate_vld(source))
+            try:
+                dump = Path(generate_vld(source))
+            except VldCompileError as error:
+                first_error = first_error or error
+                compile_skipped_total += 1
+                if len(compile_skipped) < MAX_COMPILE_SKIPPED:
+                    relative = Path(os.path.relpath(source, destination_folder)).as_posix()
+                    detail = error.detail.replace(str(Path(source).absolute()), relative)
+                    detail = detail.replace(destination_folder + os.sep, "")
+                    compile_skipped.append({"path": relative, "error": detail[:200]})
+                continue
             relative = Path(os.path.relpath(source, destination_folder)).as_posix()
             source_files[relative] = (source, dump)
             yield relative, Path(source).read_bytes(), dump.read_text(encoding="utf-8")
+        if not source_files and first_error:
+            raise first_error
 
     try:
         model = build_model(inputs())
@@ -735,7 +754,8 @@ def extract_files(file_handle, *, review_provider="local"):
     with open(os.path.join(destination_folder, "func_file.json"), "w") as f:
         f.write(json.dumps(function_file_map))
     with open(os.path.join(destination_folder, "analysis.json"), "w") as output:
-        json.dump({"schema": 1, "sources": sources}, output, indent=2)
+        json.dump({"schema": 1, "sources": sources, "compile_skipped": compile_skipped,
+                   "compile_skipped_total": compile_skipped_total}, output, indent=2)
     with open(os.path.join(destination_folder, "instructions.json"), "w", encoding="utf-8") as output:
         json.dump(model, output, separators=(",", ":"))
     with open(os.path.join(destination_folder, "control_flow.json"), "w", encoding="utf-8") as output:

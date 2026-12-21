@@ -21,7 +21,7 @@ from redis import RedisError
 
 from automatic_review import UnixModelConnection
 from confirm_protocol import (LIMITS, ARCHIVE_NAME, AUTO_LIMIT, CONFIRM_MAX_RESPONSE, CONFIRM_NAME, CONFIRM_TIMEOUT,
-                              SANDBOXES_NAME, SHA256, SPEC_ATTEMPTS, SPEC_MAX_RESPONSE, SPEC_TIMEOUT,
+                              PHP_CHOICES, SANDBOXES_NAME, SHA256, SPEC_ATTEMPTS, SPEC_MAX_RESPONSE, SPEC_TIMEOUT,
                               TRANSCRIPT_FILE_LIMIT, TRANSCRIPT_NAME, UPLOAD_NAME, finding_digest, is_testable,
                               make_result, oracles_for, spec_request, testable_entries, validate_run_request,
                               validate_result, validate_spec)
@@ -123,6 +123,7 @@ class _Run:
                     "finished": None, "requested": 0, "done": 0, "failed": 0, "trigger": trigger}
         self.helper = {"connected": False}
         self.keep = False
+        self.php = None
         self.previous_sandbox = {}
 
     def record_transcript(self, ident, attempt, run_id, model, outcome):
@@ -187,8 +188,11 @@ class _Run:
         self.job["failed" if state == "failed" else "done"] += 1
 
 
-def confirm_findings(folder, owner, provider, model, finding_ids=None, trigger="auto", socket_path=None):
-    """Confirm selected findings one by one. Returns the final job state."""
+def confirm_findings(folder, owner, provider, model, finding_ids=None, trigger="auto", socket_path=None, php=None):
+    """Confirm selected findings one by one. Returns the final job state.
+
+    `php` is the operator's PHP version for a single finding started from Studio; it overrides the spec's.
+    """
     folder = Path(folder)
     if provider not in CONFIRM_PROVIDERS:
         return "unsupported"
@@ -206,6 +210,7 @@ def confirm_findings(folder, owner, provider, model, finding_ids=None, trigger="
         return "done"
     run.job["requested"] = len(selected)
     run.keep = trigger == "manual" and finding_ids is not None and len(selected) == 1
+    run.php = php if run.keep and php in PHP_CHOICES else None
     closed = read_closed_sandboxes(folder)
     for ident in selected:
         sandbox = (run.findings.get(ident) or {}).get("sandbox")
@@ -347,9 +352,13 @@ def _one(run, make, finding, upload, socket_path, provider, model):
     for attempt in range(1, SPEC_ATTEMPTS + 1):
         status, payload = _call(socket_path, "POST", f"/spec/{provider}",
                                 {"request": spec_request(finding, bundle, rejections)},
-                                {"X-Codevisor-Model": model}, SPEC_MAX_RESPONSE, SPEC_TIMEOUT + 60, retry_busy=True)
+                                {"X-Codevisor-Model": model}, SPEC_MAX_RESPONSE, SPEC_TIMEOUT + 60, busy_wait=SPEC_TIMEOUT)
         if status == 409:
             return "model_changed"
+        if status == 503:
+            run.finish(ident, "harness_error", "busy", "Claude was busy with another request; run the test again.",
+                       attempts=attempt, rejections=rejections, duration_ms=_elapsed(started))
+            return "failed"
         if status != 200 or not isinstance(payload, dict):
             run.finish(ident, "not_testable", "provider_unavailable",
                        "The selected Claude helper could not write a spec.",
@@ -365,6 +374,8 @@ def _one(run, make, finding, upload, socket_path, provider, model):
             if run.keep:
                 # The owner pressed Run dynamic test on this one finding: keep the sandbox open until End.
                 request["keep"] = True
+            if run.php:
+                request["php"] = run.php
             problem = validate_run_request(request)
         if problem is not None:
             rejections.append(str(problem)[:200] if isinstance(problem, str) else "The spec was rejected.")
@@ -379,12 +390,17 @@ def _one(run, make, finding, upload, socket_path, provider, model):
         outcome = _run(socket_path, request)
         retry = (outcome["result"], outcome["reason"]) in {("not_testable", "spec_rejected"),
                                                            ("not_reproduced", "compare_silent")}
+        # A fatal error may be the PHP version's: let Claude choose another one, unless the operator chose it.
+        retry = retry or (outcome["reason"] == "plugin_crashed" and not run.php)
         run.record_transcript(ident, attempt, request["run_id"], spec_model, outcome)
         if retry and attempt < SPEC_ATTEMPTS:
             if (outcome.get("sandbox") or {}).get("state") == "open":
                 # A retried attempt's kept sandbox is not the one the owner will look at: end it at once.
                 close_sandbox(socket_path, request["run_id"])
-            rejections.append(outcome["detail"][:LIMITS["reason"]] or "The helper rejected the spec.")
+            feedback = outcome["detail"] or "The helper rejected the spec."
+            if outcome["reason"] == "plugin_crashed":
+                feedback = "On PHP %s: %s" % ((outcome.get("environment") or {}).get("php") or "?", feedback)
+            rejections.append(feedback[:LIMITS["reason"]])
             continue
         sandbox = outcome.get("sandbox")
         if isinstance(sandbox, dict) and sandbox.get("state") == "open":
@@ -405,20 +421,22 @@ def _elapsed(started):
     return int((time.monotonic() - started) * 1000)
 
 
-def _call(socket_path, method, route, body, headers, limit, timeout, retry_busy=False):
-    """Broker request with bounded busy retry. Transport failures return status 0 (timeout: -1)."""
-    for attempt in range(2):
+def _call(socket_path, method, route, body, headers, limit, timeout, busy_wait=0):
+    """Broker request; a busy (503) broker is retried for up to busy_wait seconds, the time its holder may take.
+
+    Transport failures return status 0 (timeout: -1).
+    """
+    deadline = time.monotonic() + busy_wait
+    while True:
         try:
             status, payload = _broker_call(socket_path, method, route, body, headers, limit, timeout)
         except TimeoutError:
             return -1, None
         except (OSError, HTTPException, ValueError, RecursionError):
             return 0, None
-        if status == 503 and retry_busy and attempt == 0:
-            time.sleep(RETRY_DELAY)
-            continue
-        return status, payload
-    return 503, None
+        if status != 503 or time.monotonic() >= deadline:
+            return status, payload
+        time.sleep(RETRY_DELAY)
 
 
 def _failure(result, reason, detail):
@@ -428,7 +446,7 @@ def _failure(result, reason, detail):
 
 def _run(socket_path, request):
     status, payload = _call(socket_path, "POST", "/confirm/run", request, {}, CONFIRM_MAX_RESPONSE,
-                            CONFIRM_TIMEOUT + 60, retry_busy=True)
+                            CONFIRM_TIMEOUT + 60, busy_wait=CONFIRM_TIMEOUT)
     if status == 200:
         try:
             return make_result_dict(validate_result(payload, request["run_id"]))
@@ -465,6 +483,22 @@ def close_sandbox(socket_path, run_id):
     if status in (0, 404):
         return "unavailable"
     return "failed"
+
+
+def read_query_log(socket_path, run_id, search):
+    """A kept sandbox's query log through the broker: ("ok", {"log", "matched", "shown"}), ("missing", None),
+    ("unavailable", None) or ("failed", None)."""
+    if not socket_path:
+        return "unavailable", None
+    status, payload = _call(socket_path, "POST", "/confirm/query-log", {"run_id": run_id, "search": search}, {},
+                            CONFIRM_MAX_RESPONSE, 120)
+    if status in (0, 404):
+        return "unavailable", None
+    if status != 200 or not isinstance(payload, dict) or not isinstance(payload.get("log"), str):
+        return "failed", None
+    if payload.get("found") is not True:
+        return "missing", None
+    return "ok", payload
 
 
 def read_transcripts(folder):
@@ -512,7 +546,7 @@ def confirmation_active(connection, name):
 
 
 def enqueue_confirmation(folder, owner, provider, model, *, connection=None, queue=None, finding_ids=None,
-                         trigger="auto"):
+                         trigger="auto", php=None):
     """Queue one confirmation job on the low queue. False when one is active, nothing qualifies or on error."""
     folder = Path(folder)
     if provider not in CONFIRM_PROVIDERS:
@@ -531,6 +565,7 @@ def enqueue_confirmation(folder, owner, provider, model, *, connection=None, que
             return False
         queue.enqueue_call(
             confirm_findings, args=(str(folder), owner, provider, model, finding_ids, trigger),
+            kwargs={"php": php} if php else None,
             job_id=confirm_job_id(folder.name), timeout=len(selected) * PER_FINDING_SECONDS + 300,
             result_ttl=86400, failure_ttl=86400)
     except (RedisError, OSError, ValueError, KeyError):

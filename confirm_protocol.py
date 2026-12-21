@@ -11,7 +11,7 @@ import json
 import re
 import unicodedata
 
-from triage_protocol import TRIAGE_MAX_REQUEST, validate_bundle
+from triage_protocol import TRIAGE_MAX_REQUEST, WRITING_STYLE, validate_bundle
 
 SCHEMA = 1
 CONFIRM_NAME = ".findings-confirm.json"
@@ -23,6 +23,7 @@ SPEC_ATTEMPTS = 4
 AUTO_LIMIT = 5
 CONFIRM_MAX_REQUEST = 64 * 1024
 CONFIRM_MAX_RESPONSE = 512 * 1024
+QUERY_SEARCH_LIMIT = 200  # characters of an operator's query-log filter
 # What the test used, shown in Studio: the plan, every harness script and payload, every request and response.
 TRANSCRIPT_NAME = ".findings-transcripts.json"
 TRANSCRIPT_LIMIT = 384 * 1024
@@ -50,6 +51,8 @@ OPTION_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,191}")
 PARAM_NAME = re.compile(r"[A-Za-z0-9_\[\].-]{1,64}")
 SHORTCODE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
+# PHP versions a test may be pinned to, by the spec's author or the operator. None: chosen from plugin headers.
+PHP_CHOICES = ("7.4", "8.0", "8.1", "8.2", "8.3", "8.4")
 ROLES = ("anonymous", "subscriber", "contributor", "author", "editor", "administrator")
 TEMPLATES = ("wp_ajax", "admin_post", "rest_route", "shortcode_render")
 ENTRY_TEMPLATES = {
@@ -133,7 +136,7 @@ REASONS = {
     "not_reproduced": ("oracle_silent", "control_matched", "compare_silent"),
     "not_testable": ("no_template", "no_oracle", "incomplete_plugin", "missing_dependency", "no_plugin_header",
                      "multiple_plugins", "unsupported_environment", "spec_rejected", "digest_mismatch",
-                     "provider_unavailable"),
+                     "provider_unavailable", "plugin_crashed"),
     "harness_error": ("helper_unavailable", "sandbox_failed", "timeout", "busy", "invalid_response"),
 }
 JOB_STATES = ("queued", "running", "done", "failed", "skipped")
@@ -177,8 +180,8 @@ SPEC_SYSTEM = (
     "up to four WordPress pages that show the effect or its absence to a reader, such as the page that renders "
     "the marker, the post or setting the request changed, or the screen a lower role should not see, taken "
     "before the first request or after the last; leave it empty when nothing visible would help. "
-    "If a previous attempt was rejected, fix exactly the stated reason. Answer only with the requested JSON object."
-)
+    "If a previous attempt was rejected, fix exactly the stated reason. Answer only with the requested JSON object. "
+) + WRITING_STYLE
 
 
 def _clean(value, limit):
@@ -226,7 +229,9 @@ def finding_digest(finding):
 
 
 SPEC_KEYS = ("template", "entry_id", "role", "action", "route", "method", "shortcode", "nonce",
-             "params", "fixtures", "oracle", "rationale", "manual", "screenshots")
+             "params", "fixtures", "oracle", "rationale", "manual", "screenshots", "php")
+# Specs written before php existed are still valid: a missing php means null.
+OPTIONAL_SPEC_KEYS = ("php",)
 
 
 def spec_schema():
@@ -288,6 +293,7 @@ def spec_schema():
                 "type": "object", "additionalProperties": False, "required": ["label", "role", "path", "when"],
                 "properties": {"label": text(60), "role": {"type": "string", "enum": list(ROLES)},
                                "path": text(256), "when": {"type": "string", "enum": list(SCREENSHOT_TIMES)}}}},
+            "php": nullable({"type": "string", "enum": list(PHP_CHOICES)}),
         },
     }
 
@@ -308,8 +314,10 @@ def validate_spec(spec, finding):
     `finding` is the full finding record or finding_digest(); both carry the testable entries.
     """
     try:
-        if not isinstance(spec, dict) or set(spec) != set(SPEC_KEYS):
+        if not isinstance(spec, dict) or not set(SPEC_KEYS) - set(OPTIONAL_SPEC_KEYS) <= set(spec) <= set(SPEC_KEYS):
             return "The spec must contain exactly the schema's keys."
+        if spec.get("php") is not None and spec["php"] not in PHP_CHOICES:
+            return "php must be null or one of %s." % ", ".join(PHP_CHOICES)
         entries = finding["entries"] if "entries" in finding else testable_entries(finding)
         entry = next((item for item in entries if item.get("id") == spec["entry_id"]), None)
         if entry is None:
@@ -620,6 +628,11 @@ def spec_prompt(request):
                  "screenshots: {label, role, path, when}; path is a site-relative GET URL such as "
                  "/wp-admin/edit.php?post_status=trash or /?p={{POST_ID}}; the marker response is captured "
                  "automatically when it is a web page.")
+    lines.append("php: null runs the default (PHP 8.3, or what the plugin headers need). Pin one of %s only when "
+                 "the finding depends on how PHP behaves in some versions, for example htmlspecialchars encodes "
+                 "single quotes by default from 8.1 and an undefined constant is fatal from 8.0, or when a previous "
+                 "attempt stopped with a PHP fatal error. Older PHP runs an older WordPress (7.4: WordPress 6.1 at "
+                 "most; 8.0: 6.4 at most)." % ", ".join(PHP_CHOICES))
     for reason in request.get("rejections") or ():
         lines.append("A previous attempt was rejected: " + reason)
     return "\n".join(lines)
@@ -629,9 +642,12 @@ def validate_run_request(request):
     """Shape of the worker's /confirm/run body. Returns None or a reason."""
     try:
         required = {"run_id", "revision", "archive", "archive_sha256", "finding", "spec"}
-        if not isinstance(request, dict) or not required <= set(request) <= required | {"keep"}:
+        if not isinstance(request, dict) or not required <= set(request) <= required | {"keep", "php"}:
             return "keys"
         if "keep" in request and not isinstance(request["keep"], bool):
+            return "keys"
+        # The operator's PHP choice from Studio; it overrides the spec's.
+        if "php" in request and request["php"] not in PHP_CHOICES:
             return "keys"
         if not RUN_ID.fullmatch(request["run_id"]) or not REVISION_NAME.fullmatch(request["revision"]) \
                 or not ARCHIVE_NAME.fullmatch(request["archive"]) or not SHA256.fullmatch(request["archive_sha256"]):

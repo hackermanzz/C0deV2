@@ -84,6 +84,50 @@ class SweepAndClose(unittest.TestCase):
         self.assertEqual(cs.list_kept(Docker()), [RUN_B])
 
 
+QUERY_LOG = (b"tail cut this line\n"
+             b"260101 10:00:00\t    61 Connect\twp@localhost on wordpress\n"
+             b"\t\t    61 Query\tSELECT * FROM wp_options\n"
+             b"\t\t    61 Query\tSELECT id FROM wp_search\n\t\t\tWHERE title LIKE '%cvmMARK%'\n"
+             b"\t\t    61 Quit\t\n")
+
+
+class QueryLog(unittest.TestCase):
+    def docker(self, log=QUERY_LOG):
+        fake = Docker()
+
+        def answer(args, input=None, timeout=60):
+            if args[:1] == ["exec"] and "tail" in args:
+                fake.calls.append(list(args))
+                return 0, log, b""
+            return fake(args, input, timeout)
+        answer.calls = fake.calls
+        return answer
+
+    def test_reads_whole_entries_of_a_kept_sandbox_only(self):
+        fake = self.docker()
+        found = cs.read_query_log(RUN_B, "", fake)
+        self.assertEqual((found["matched"], found["shown"]), (4, 4))
+        self.assertTrue(found["log"].startswith("260101 10:00:00"))
+        self.assertNotIn("tail cut", found["log"])
+        self.assertIn(["exec", "-u", "mysql", "cvm-bbbbbbbb-db", "tail", "-c", str(cs.QUERY_LOG_READ), cs.DB_LOG],
+                      fake.calls)
+        self.assertIsNone(cs.read_query_log(RUN_A, "", fake))
+
+    def test_search_keeps_matching_entries_with_their_continuation_lines(self):
+        found = cs.read_query_log(RUN_B, "cvmmark", self.docker())
+        self.assertEqual((found["matched"], found["shown"]), (1, 1))
+        self.assertEqual(found["log"], "\t\t    61 Query\tSELECT id FROM wp_search\n\t\t\tWHERE title LIKE '%cvmMARK%'\n")
+
+    def test_reply_keeps_the_newest_entries_within_its_budget(self):
+        entry = "\t\t    61 Query\tSELECT %d %s\n"
+        log = "".join(entry % (number, "x" * 1000) for number in range(1000)).encode()
+        found = cs.read_query_log(RUN_B, "", self.docker(log))
+        self.assertEqual(found["matched"], 1000)
+        self.assertLess(found["shown"], 1000)
+        self.assertLessEqual(len(json.dumps(found["log"])), cs.QUERY_LOG_REPLY + 2)
+        self.assertTrue(found["log"].endswith(entry % (999, "x" * 1000)))
+
+
 class KeptSandbox(unittest.TestCase):
     def test_kept_sandbox_publishes_loopback_relay_only(self):
         fake = Docker()
@@ -244,7 +288,7 @@ class HelperKeep(unittest.TestCase):
         KeepBox.opened = []
 
     def helper(self, runner):
-        return cc.Helper(root=self.tmp.name, fetch=lambda r: self.data, prepare=lambda headers: ENV,
+        return cc.Helper(root=self.tmp.name, fetch=lambda r: self.data, prepare=lambda headers, php: ENV,
                          harness_loader=lambda: TranscriptHarness, sandbox_factory=KeepBox, runner=runner,
                          dependency_dir=Path(self.tmp.name) / "deps")
 

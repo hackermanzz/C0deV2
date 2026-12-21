@@ -176,22 +176,17 @@ class TriageJobTests(TestCase):
         self.assertEqual([item.get("error_code") for item in states[:3]], ["provider_error", "unavailable", "rejected"])
         self.assertEqual((self.saved()["job"]["done"], self.saved()["job"]["failed"]), (1, 3))
 
-    def test_busy_is_retried_once(self):
-        calls = []
-
-        def script(bundle, number):
-            calls.append(number)
-            return (503, {}) if number == 1 else ok(bundle)
-
-        self.broker(script)
+    def test_busy_is_retried_until_the_broker_frees_up(self):
+        server = self.broker(lambda bundle, number: (503, {}) if number <= 3 else ok(bundle))
         self.assertEqual(self.run_job(limit=1), "done")
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(server.requests), 4)
         self.assertEqual(self.saved()["findings"][self.ids[0]]["state"], "done")
 
-    def test_persistent_busy_marks_failed(self):
+    def test_persistent_busy_marks_failed_after_the_deadline(self):
         server = self.broker(lambda bundle, number: (503, {}))
-        self.assertEqual(self.run_job(limit=2), "done")
-        self.assertEqual(len(server.requests), 4)
+        with patch.object(finding_triage, "TRIAGE_TIMEOUT", 0.05), patch.object(finding_triage, "RETRY_DELAY", 0.01):
+            self.assertEqual(self.run_job(limit=2), "done")
+        self.assertGreater(len(server.requests), 2)
         self.assertEqual(self.saved()["findings"][self.ids[0]]["error_code"], "busy")
 
     def test_verdict_revalidation_rejects_bad_evidence_and_wrong_finding(self):

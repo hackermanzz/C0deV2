@@ -278,6 +278,41 @@ class ConfirmJobTests(TestCase):
         record = self.saved()["findings"][self.ids[0]]
         self.assertEqual((record["result"], record["attempts"]), ("confirmed", 2))
 
+    def test_operator_php_goes_into_every_run_request_of_a_single_finding(self):
+        self.assertEqual(confirm_findings(self.folder, self.owner, "claude_code", "claude-test", self.ids[:1],
+                                          "manual", socket_path=self.sock, php="7.4"), "done")
+        self.assertEqual(self.server.run_calls[0]["php"], "7.4")
+        self.assertIsNone(cp.validate_run_request(self.server.run_calls[0]))
+        # Several findings, an automatic run or an unknown version: the spec or the headers decide.
+        for ids, trigger, php in ((self.ids[:2], "manual", "7.4"), (self.ids[2:3], "auto", "7.4"),
+                                  (self.ids[3:4], "manual", "7.3")):
+            self.server.run_calls.clear()
+            confirm_findings(self.folder, self.owner, "claude_code", "claude-test", ids, trigger,
+                             socket_path=self.sock, php=php)
+            self.assertTrue(self.server.run_calls)
+            self.assertFalse(any("php" in body for body in self.server.run_calls))
+
+    def test_plugin_crash_is_fed_back_with_the_php_version(self):
+        def run_script(body, number):
+            if number == 1:
+                return 200, result_for(body["run_id"], "not_testable", "plugin_crashed", "Undefined constant")
+            return good_run(body, number)
+
+        self.server.run_script = run_script
+        self.assertEqual(self.run_job(self.ids[:1]), "done")
+        self.assertEqual(len(self.server.run_calls), 2)
+        self.assertEqual(self.server.spec_calls[1][2]["rejections"], ["On PHP 8.3: Undefined constant"])
+        self.assertEqual(self.saved()["findings"][self.ids[0]]["result"], "confirmed")
+
+    def test_plugin_crash_on_the_operators_php_is_not_retried(self):
+        self.server.run_script = lambda body, number: (
+            200, result_for(body["run_id"], "not_testable", "plugin_crashed", "Undefined constant"))
+        confirm_findings(self.folder, self.owner, "claude_code", "claude-test", self.ids[:1], "manual",
+                         socket_path=self.sock, php="8.3")
+        self.assertEqual(len(self.server.run_calls), 1)
+        record = self.saved()["findings"][self.ids[0]]
+        self.assertEqual((record["result"], record["reason"]), ("not_testable", "plugin_crashed"))
+
     def test_compare_silent_on_last_attempt_is_kept(self):
         self.server.spec_script = good_spec
         self.server.run_script = lambda body, number: (
@@ -316,6 +351,28 @@ class ConfirmJobTests(TestCase):
         self.run_job(self.ids[:1])
         self.assertEqual(self.saved()["findings"][self.ids[0]]["reason"], "provider_unavailable")
 
+    def test_busy_spec_is_retried_until_the_broker_frees_up(self):
+        self.server.spec_script = lambda request, finding, number: (
+            (503, {}) if number <= 3 else good_spec(request, finding, number))
+        self.assertEqual(self.run_job(self.ids[:1]), "done")
+        self.assertEqual(len(self.server.spec_calls), 4)
+        self.assertEqual(self.saved()["findings"][self.ids[0]]["result"], "confirmed")
+
+    def test_busy_run_is_retried_until_the_helper_frees_up(self):
+        self.server.run_script = lambda body, number: (503, {}) if number <= 3 else good_run(body, number)
+        self.assertEqual(self.run_job(self.ids[:1]), "done")
+        self.assertEqual(len(self.server.run_calls), 4)
+        self.assertEqual(self.saved()["findings"][self.ids[0]]["result"], "confirmed")
+
+    def test_spec_busy_past_the_deadline_is_a_rerunnable_harness_error(self):
+        self.server.spec_script = lambda request, finding, number: (503, {})
+        with patch.object(finding_confirm, "SPEC_TIMEOUT", 0.05), patch.object(finding_confirm, "RETRY_DELAY", 0.01):
+            self.run_job(self.ids[:1])
+        self.assertGreater(len(self.server.spec_calls), 2)
+        record = self.saved()["findings"][self.ids[0]]
+        self.assertEqual((record["state"], record["result"], record["reason"]), ("failed", "harness_error", "busy"))
+        self.assertIn("run the test again", record["detail"])
+
     def test_digest_mismatch_never_contacts_the_helper(self):
         (self.folder / "plugin.zip").write_bytes(b"tampered")
         self.assertEqual(self.run_job(self.ids[:2]), "done")
@@ -351,7 +408,9 @@ class ConfirmJobTests(TestCase):
         outcomes = {404: "helper_unavailable", 503: "busy", 400: "invalid_response", 502: "sandbox_failed"}
         for status, reason in outcomes.items():
             self.server.run_script = lambda body, number, status=status: (status, {})
-            self.run_job(self.ids[:1])
+            with patch.object(finding_confirm, "CONFIRM_TIMEOUT", 0.05), \
+                    patch.object(finding_confirm, "RETRY_DELAY", 0.01):
+                self.run_job(self.ids[:1])
             record = self.saved()["findings"][self.ids[0]]
             self.assertEqual((record["state"], record["result"], record["reason"]),
                              ("failed", "harness_error", reason), status)
@@ -447,6 +506,11 @@ class ConfirmJobTests(TestCase):
                                                  finding_ids=self.ids[:1], trigger="manual"))
         self.assertEqual(calls[0]["job_id"], finding_confirm.confirm_job_id(self.folder.name))
         self.assertEqual(calls[0]["args"][4:], (self.ids[:1], "manual"))
+        self.assertIsNone(calls[0]["kwargs"])
+        with patch.object(finding_confirm, "confirmation_active", return_value=False):
+            self.assertTrue(enqueue_confirmation(self.folder, self.owner, "claude_code", "m", queue=queue,
+                                                 finding_ids=self.ids[:1], trigger="manual", php="7.4"))
+        self.assertEqual(calls.pop()["kwargs"], {"php": "7.4"})
         with patch.object(finding_confirm, "confirmation_active", return_value=True):
             self.assertFalse(enqueue_confirmation(self.folder, self.owner, "claude_code", "m", queue=queue,
                                                   finding_ids=self.ids[:1]))

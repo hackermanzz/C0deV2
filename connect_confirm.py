@@ -127,8 +127,8 @@ class Helper:
         self.rebuild = rebuild
         self.harness_loader = harness_loader or (lambda: importlib.import_module("confirm_harness"))
         self.sandbox_factory = sandbox_factory
-        self.prepare = prepare or (lambda headers: environment.prepare(
-            headers, runner=lambda args, timeout=1800, data=None: self._env_runner(args, timeout, data),
+        self.prepare = prepare or (lambda headers, php: environment.prepare(
+            headers, php, runner=lambda args, timeout=1800, data=None: self._env_runner(args, timeout, data),
             rebuild=self.rebuild, log=log))
         self.now = now
         self.log = log
@@ -193,13 +193,20 @@ class Helper:
             package = plugin.build_package(data, request["archive"], root)
         except plugin.PluginError as error:
             raise Outcome("not_testable", "incomplete_plugin", str(error))
+        # The operator's choice in Studio wins over the spec author's; neither means the plugin headers decide.
+        if request.get("php"):
+            php, source = request["php"], "operator"
+        elif request["spec"].get("php"):
+            php, source = request["spec"]["php"], "test plan"
+        else:
+            php, source = None, "plugin headers"
         try:
-            env = self.prepare(root["headers"])
+            env = self.prepare(root["headers"], php)
         except environment.BuildError as error:
             if error.missing:
                 raise Outcome("not_testable", "unsupported_environment", str(error)[:LIMITS["detail"]])
             raise Outcome("harness_error", "sandbox_failed", str(error)[:LIMITS["detail"]])
-        state["environment"] = env
+        state["environment"] = dict(env, php_source=source)
         try:
             harness = self.harness_loader()
         except ImportError:
@@ -235,6 +242,10 @@ class Helper:
     def close(self, run_id):
         """Remove a kept sandbox (or whatever is left of the run). Idempotent."""
         return sandbox_module.close_kept(run_id, self.runner)
+
+    def query_log(self, run_id, search):
+        """A kept sandbox's newest query-log entries ({"log", "matched", "shown"}), or None if it is not kept."""
+        return sandbox_module.read_query_log(run_id, search, self.runner)
 
     def _dependencies(self, headers, state):
         found, record = [], []
@@ -321,7 +332,7 @@ class Helper:
             return None
         headers = (info.get("plugin") or {}).get("headers") or {}
         return {"wordpress": env["wordpress"], "php": env["php"], "mariadb": env["mariadb"],
-                "wp_line": env["wp_line"],
+                "wp_line": env["wp_line"], "php_source": env.get("php_source"),
                 "plugin": {"name": headers.get("name"), "version": headers.get("version"),
                            "slug": (info.get("plugin") or {}).get("slug")},
                 "dependencies": [item["slug"] for item in info.get("dependencies", [])]}

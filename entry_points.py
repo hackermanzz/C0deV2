@@ -23,12 +23,14 @@ from collections import Counter, defaultdict, deque
 
 from tree_sitter import Node, Parser
 
-from hook_values import Evaluator
+from hook_values import Evaluator, Unknown
 from php_symbols import PHP, inspect_source, php_fold
 
 SCHEMA = 1
 MAX_HOPS = 3
 MAX_ENTRIES_PER_FINDING = 5
+MAX_HOOK_CALLBACKS = 16
+HOOK_RUN_FUNCTIONS = frozenset({"apply_filters", "apply_filters_ref_array", "do_action", "do_action_ref_array"})
 MAX_DIAGNOSTICS = 100
 
 NONCE_FUNCTIONS = frozenset({"check_ajax_referer", "check_admin_referer", "wp_verify_nonce"})
@@ -214,6 +216,7 @@ class _Project:
         self._unit_calls: dict[tuple, list] = {}
         self._values = None
         self._property_classes = None
+        self._hook_units = None
 
     @property
     def values(self) -> Evaluator:
@@ -331,8 +334,38 @@ class _Project:
             target = self.resolve_call(f, call)
             if target is not None:
                 found.append((target, call))
+            elif call.mode == "function" and _function_name(call.spelling) in HOOK_RUN_FUNCTIONS:
+                found.extend((callback, call) for callback in self.hook_callbacks(f, call))
         self._callees[unit] = found
         return found
+
+    def hook_callbacks(self, f: _File, call) -> list:
+        """Project callbacks registered for the literal hook name a do_action/apply_filters call runs."""
+        node = f.root.descendant_for_byte_range(call.span["start_byte"], call.span["end_byte"])
+        while node is not None and node.type not in CALL_NODE_TYPES:
+            node = node.parent
+        args = _arguments(node) if node is not None else []
+        name = self.string_value(f, args[0]) if args else None
+        if name is None:
+            return []
+        if self._hook_units is None:
+            self._hook_units = defaultdict(list)
+            for path, other in self.files.items():
+                for registration in _walk(other.root) if other.valid else ():
+                    if registration.type != "function_call_expression":
+                        continue
+                    kind, function = _call_name(other, registration)
+                    arguments = _arguments(registration)
+                    hook = self.string_value(other, arguments[0]) if arguments else None
+                    if kind != "function" or function not in {"add_action", "add_filter"} or hook is None \
+                            or len(arguments) < 2:
+                        continue
+                    _, callback = self.resolve_callback(other, arguments[1],
+                                                        other.namespace_at(registration.start_byte),
+                                                        other.class_at(registration))
+                    if callback is not None and callback not in self._hook_units[hook]:
+                        self._hook_units[hook].append(callback)
+        return self._hook_units.get(name, [])[:MAX_HOOK_CALLBACKS]
 
     def reach(self, unit) -> dict:
         """Breadth-first closure: unit -> (hops, parent unit, call from parent)."""
@@ -608,7 +641,8 @@ def _script_entry(f: _File):
     return None
 
 
-def _collect_guards(project: _Project, reach: dict) -> dict:
+def _collect_guards(project: _Project, reach: dict, permission_unit=None) -> dict:
+    """Guards in the reached units; a permission callback's own capability checks are what is being decided."""
     found = {"nonce": {}, "capability": {}, "logged_in": {}}
     for unit in reach:
         path = unit[0]
@@ -618,7 +652,7 @@ def _collect_guards(project: _Project, reach: dict) -> dict:
             name = _function_name(call.spelling)
             for key, names in (("nonce", NONCE_FUNCTIONS), ("capability", CAPABILITY_FUNCTIONS),
                                ("logged_in", LOGGED_IN_FUNCTIONS)):
-                if name in names:
+                if name in names and not (unit == permission_unit and key != "nonce"):
                     found[key][(path, call.span["start_byte"])] = {"path": path, "span": dict(call.span)}
     return {key: [value for _, value in sorted(items.items())] for key, items in found.items()}
 
@@ -670,7 +704,9 @@ def discover_entry_points(sources: list[tuple[str, bytes]]) -> dict:
             handler = {"spelling": spelling, "path": None, "span": None, "name": None}
             reach = {}
             unresolved += 1
-        guards = _collect_guards(project, {**project.reach(dispatcher), **reach} if dispatcher else reach)
+        is_permission = (inference or {}).get("phase") == "permission_callback"
+        guards = _collect_guards(project, {**project.reach(dispatcher), **reach} if dispatcher else reach,
+                                 unit if is_permission else None)
         reach_items = sorted(({"path": u[0], "span": dict(project.unit_span(u)), "hops": hops}
                               for u, (hops, _, _) in reach.items()),
                              key=lambda item: (item["hops"], item["path"], item["span"]["start_byte"]))
@@ -730,6 +766,20 @@ def discover_entry_points(sources: list[tuple[str, bytes]]) -> dict:
             "diagnostics": list(project.diagnostics), "limitations": list(LIMITATIONS)}
 
 
+def _route_part(project: _Project, f: _File, node: Node) -> str | None:
+    """A route namespace or path: a literal, or the single string a variable or concatenation evaluates to."""
+    value = project.string_value(f, node)
+    if value is not None:
+        return value
+    unit, scope = project.values.unit_of(f, node)
+    try:
+        values = {v for frame in project.values.frames(f, node, unit, scope, 0)
+                  for v in project.values.eval(f, node, frame, scope, 0)}
+    except Unknown:
+        return None
+    return values.pop() if len(values) == 1 and isinstance(next(iter(values)), str) else None
+
+
 def _register(project: _Project, f: _File, node: Node, kind: str, name: str, make_entry) -> None:
     args = _arguments(node)
     namespace = f.namespace_at(node.start_byte)
@@ -782,8 +832,8 @@ def _register(project: _Project, f: _File, node: Node, kind: str, name: str, mak
     # register_rest_route
     if len(args) < 3:
         return
-    namespace_value = project.string_value(f, args[0])
-    route_value = project.string_value(f, args[1])
+    namespace_value = _route_part(project, f, args[0])
+    route_value = _route_part(project, f, args[1])
     route = None
     if namespace_value is not None and route_value is not None:
         route = namespace_value.rstrip("/") + "/" + route_value.lstrip("/")
@@ -827,6 +877,15 @@ def _register(project: _Project, f: _File, node: Node, kind: str, name: str, mak
         make_entry(f, kind="rest_route", hook=None, route=route, methods=methods,
                    unauthenticated=unauth, permission=permission, registration_span=registration,
                    spelling=spelling, unit=unit, id_extra=registration["start_byte"])
+        if permission == "custom":
+            # WordPress runs the permission callback for every request, anonymous ones included.
+            permission_spelling, permission_unit = project.resolve_callback(f, permission_node, namespace, cls)
+            if permission_unit is not None:
+                make_entry(f, kind="rest_route", hook=None, route=route, methods=methods,
+                           unauthenticated=True, permission="custom", registration_span=registration,
+                           spelling=permission_spelling, unit=permission_unit,
+                           id_extra=f"{registration['start_byte']}permission",
+                           inference={"phase": "permission_callback"})
 
 
 INFERENCE_NOTE = ("Evaluated statically from literals; each project caller and loop iteration is a separate "
@@ -1105,21 +1164,25 @@ def _reachability(entries: list[dict], scope_hops: dict) -> dict:
     return {"entries": items[:MAX_ENTRIES_PER_FINDING], "exposure": exposure}
 
 
-def _entries_for_scope(index: list[dict], scope: dict | None) -> tuple[list[dict], dict]:
+def _entries_for_scope(index: list[dict], scope: dict | None, source: dict | None = None) -> tuple[list[dict], dict]:
+    """Entries reaching the sink scope, or the function where the finding's source is read."""
     if not scope or not scope.get("span") or not scope.get("path"):
         return [], {}
+    source_span = source.get("span") if source else None
     matched, hops = [], {}
     for entry in index:
         best = None
         for item in entry["reach"]:
-            if item["path"] != scope["path"]:
-                continue
-            if item.get("main_only"):
-                if scope.get("kind") != "file":
-                    continue
-            elif not _contains(item["span"], scope["span"]):
-                continue
-            best = item["hops"] if best is None else min(best, item["hops"])
+            if item["path"] == scope["path"]:
+                if item.get("main_only"):
+                    hit = scope.get("kind") == "file"
+                else:
+                    hit = _contains(item["span"], scope["span"])
+                if hit:
+                    best = item["hops"] if best is None else min(best, item["hops"])
+            if (source_span and item["path"] == source.get("path") and not item.get("main_only")
+                    and _contains(item["span"], source_span)):
+                best = item["hops"] if best is None else min(best, item["hops"])
         if best is not None:
             matched.append(entry)
             hops[entry["id"]] = best
@@ -1131,7 +1194,7 @@ def annotate_findings(report: dict, entries: dict) -> dict:
     index = [e for e in entries.get("entries", []) if e.get("reach")]
     findings = result.get("findings", [])
     for finding in findings:
-        matched, hops = _entries_for_scope(index, finding.get("scope"))
+        matched, hops = _entries_for_scope(index, finding.get("scope"), finding.get("source"))
         reachability = _reachability(matched, hops)
         finding["reachability"] = reachability
         finding["priority"] = priority_score(finding, reachability)

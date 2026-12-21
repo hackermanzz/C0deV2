@@ -13,7 +13,7 @@ import confirm_environment as ce
 import confirm_sandbox as cs
 import connect_confirm as cc
 from confirm_link import ConfirmLink, send_request
-from confirm_protocol import validate_result
+from confirm_protocol import spec_schema, validate_result, validate_run_request, validate_spec
 
 HEADER = "<?php\n/* Plugin Name: Demo\nVersion: 1.0\nTested up to: 6.8 */\nadd_action('wp_ajax_nopriv_x', 'f');\n"
 RUN_ID = "ab" * 16
@@ -85,9 +85,46 @@ class HelperTests(unittest.TestCase):
 
     def helper(self, data=None, harness=Harness, sandbox_factory=FakeBox, **extra):
         data = self.data if data is None else data
-        return cc.Helper(root=self.tmp.name, fetch=lambda r: data, prepare=lambda headers: ENV,
+        return cc.Helper(root=self.tmp.name, fetch=lambda r: data, prepare=lambda headers, php: ENV,
                          harness_loader=lambda: harness, sandbox_factory=sandbox_factory,
                          dependency_dir=Path(self.tmp.name) / "deps", **extra)
+
+    def test_php_choice_is_the_operators_then_the_test_plans_then_the_headers(self):
+        asked = []
+
+        def prepare(headers, php):
+            asked.append(php)
+            return ENV
+        helper = self.helper()
+        helper.prepare = prepare
+        cases = [({"php": "8.0", "spec": dict(spec(), php="7.4")}, "8.0", "operator"),
+                 ({"spec": dict(spec(), php="7.4")}, "7.4", "test plan"),
+                 ({"spec": dict(spec(), php=None)}, None, "plugin headers"),
+                 ({}, None, "plugin headers")]
+        for number, (over, php, source) in enumerate(cases):
+            result = helper.handle(request(self.data, run_id="%032x" % (number + 1), **over))
+            self.assertEqual((asked[-1], result["environment"]["php_source"]), (php, source))
+            folder = Path(self.tmp.name, *result["evidence_path"].split("/"))
+            self.assertEqual(json.loads((folder / "environment.json").read_text())["php_source"], source)
+
+    def test_php_in_spec_and_run_request_is_validated(self):
+        self.assertIsNone(validate_run_request(request(self.data, php="7.4")))
+        self.assertIsNotNone(validate_run_request(request(self.data, php="7.3")))
+        self.assertIsNotNone(validate_run_request(request(self.data, php=None)))
+        finding = request(self.data)["finding"]
+        self.assertIsNone(validate_spec(spec(), finding))  # written before php existed
+        self.assertIsNone(validate_spec(dict(spec(), php="8.1"), finding))
+        self.assertIn("php", validate_spec(dict(spec(), php="5.6"), finding))
+        self.assertIn("php", spec_schema()["required"])
+
+    def test_unsupported_pinned_php_is_not_testable(self):
+        def prepare(headers, php):
+            raise ce.BuildError("No WordPress version the plugin supports runs on PHP %s" % php, missing=True)
+        helper = self.helper()
+        helper.prepare = prepare
+        result = helper.handle(request(self.data, php="7.4"))
+        self.assertEqual((result["result"], result["reason"]), ("not_testable", "unsupported_environment"))
+        self.assertIn("PHP 7.4", result["detail"])
 
     def test_confirmed_run_writes_evidence_and_index(self):
         result = self.helper().handle(request(self.data))
@@ -140,13 +177,13 @@ class HelperTests(unittest.TestCase):
     def test_harness_missing_and_unsupported(self):
         def absent():
             raise ImportError
-        helper = cc.Helper(root=self.tmp.name, fetch=lambda r: self.data, prepare=lambda h: ENV,
+        helper = cc.Helper(root=self.tmp.name, fetch=lambda r: self.data, prepare=lambda h, php: ENV,
                            harness_loader=absent, sandbox_factory=FakeBox)
         result = helper.handle(request(self.data))
         self.assertEqual((result["result"], result["reason"], result["detail"]),
                          ("harness_error", "sandbox_failed", "harness unavailable"))
 
-        def unsupported(headers):
+        def unsupported(headers, php):
             raise ce.BuildError("none", missing=True)
         helper = cc.Helper(root=self.tmp.name, fetch=lambda r: self.data, prepare=unsupported,
                            harness_loader=lambda: Harness, sandbox_factory=FakeBox)
@@ -212,7 +249,7 @@ class UploadTests(unittest.TestCase):
 class LinkTests(unittest.TestCase):
     def test_status_and_run_over_the_service_socket(self):
         data = archive()
-        helper = cc.Helper(root=tempfile.gettempdir(), fetch=lambda r: data, prepare=lambda h: ENV,
+        helper = cc.Helper(root=tempfile.gettempdir(), fetch=lambda r: data, prepare=lambda h, php: ENV,
                            harness_loader=lambda: Harness, sandbox_factory=FakeBox)
         with tempfile.TemporaryDirectory() as folder:
             address = os.path.join(folder, "confirm.sock")

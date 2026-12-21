@@ -11,6 +11,8 @@ import json
 import re
 import unicodedata
 
+from triage_protocol import WRITING_STYLE
+
 SUMMARY_MAX_FINDINGS = 60
 SUMMARY_MAX_REQUEST = 128 * 1024
 SUMMARY_MAX_RESPONSE = 16 * 1024
@@ -29,8 +31,8 @@ SUMMARY_SYSTEM = (
     "invent findings, files or counts. State the total and the high, medium and low counts exactly as given. "
     "Group the findings into at most %d distinct issues, most serious first, and name each issue "
     "specifically: what kind of weakness it is, where it occurs and why it matters. Findings are leads for "
-    "review, not proof of exploitability. Answer only with the requested JSON object."
-) % MAX_ISSUES
+    "review, not proof of exploitability. Answer only with the requested JSON object. "
+) % MAX_ISSUES + WRITING_STYLE
 
 
 def build_summary_input(report):

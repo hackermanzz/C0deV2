@@ -422,6 +422,7 @@ a.block:hover,.call-card:hover { border-color:var(--teal); text-decoration:none 
 .tool .count { background:transparent; color:inherit; padding:0 0 0 2px }
 .tool-select { max-width:12rem; padding:5px; border:1px solid var(--line); border-radius:7px; font-size:12px; background:var(--paper); color:var(--ink) }
 .tool-hint { flex-basis:100%; color:var(--muted); font-size:12px; margin:0 }
+.sandbox-query-log { display:flex; gap:6px; align-items:center; margin:8px 0 }
 .findings-note { color:var(--muted) }
 .findings-note .ai-note { font-weight:600 }
 .filters { margin:12px 0 4px; border:1px solid var(--line); border-radius:8px; padding:4px 12px }
