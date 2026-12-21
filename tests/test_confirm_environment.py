@@ -1,7 +1,7 @@
 import os
 import unittest
 
-import confirm_environment as ce
+from codevisor.sandbox import confirm_environment as ce
 
 
 class Fake:

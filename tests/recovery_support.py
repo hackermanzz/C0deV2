@@ -78,7 +78,7 @@ def disposable_queue():
 
                 eventually(ready, "disposable loopback Redis", timeout=10)
                 # Import after REDIS_URL and cwd are set. Each script uses one queue.
-                from app import app, project_root
+                from codevisor.web.app import app, project_root
 
                 app.config.update(TESTING=True)
                 yield connection, app.test_client(), project_root().resolve()

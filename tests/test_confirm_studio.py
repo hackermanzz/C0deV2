@@ -9,14 +9,14 @@ from zipfile import ZipFile
 
 from lxml import html
 
-import Backend
-import confirm_protocol
-from app import app
-from explorer_artifacts import FINDINGS_NAME
-from finding_triage import TRIAGE_NAME
-from studio import CONFIRM_LABELS, CONFIRM_REASON_TEXT
+from codevisor.pipeline import backend
+from codevisor.sandbox import confirm_protocol
+from codevisor.web.app import app
+from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME
+from codevisor.review.finding_triage import TRIAGE_NAME
+from codevisor.web.studio import CONFIRM_LABELS, CONFIRM_REASON_TEXT
 from tests.test_finding_triage import PLUGIN
-from vuln_scan import to_sarif
+from codevisor.analysis.vuln_scan import to_sarif
 
 TOKEN = "t" * 64
 EVIDENCE = "confirmations/wp/Fabc/20260101T000000Z-0123abcd"
@@ -51,7 +51,7 @@ class ConfirmStudioTests(TestCase):
         archive = folder / "plugin.zip"
         with ZipFile(archive, "w") as bundle:
             bundle.writestr("plugin.php", PLUGIN)
-        Backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
+        backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
         self.folder = folder
         report = json.loads((folder / FINDINGS_NAME).read_bytes())
         self.ids = [item["id"] for item in report["findings"]]
@@ -63,10 +63,10 @@ class ConfirmStudioTests(TestCase):
                                  "started": 0, "finished": 1, "requested": 1, "done": 1, "failed": 0,
                                  "trigger": "auto"}}
         self.state = {"active": False, "helper": True}
-        for target, new in (("app.read_confirmation", lambda folder, ids=None: self.document),
-                            ("app.confirmation_active", lambda connection, name: self.state["active"]),
-                            ("app.helper_connected", lambda socket_path=None: self.state["helper"]),
-                            ("app.claude_connected", lambda: [])):
+        for target, new in (("codevisor.web.app.read_confirmation", lambda folder, ids=None: self.document),
+                            ("codevisor.web.app.confirmation_active", lambda connection, name: self.state["active"]),
+                            ("codevisor.web.app.helper_connected", lambda socket_path=None: self.state["helper"]),
+                            ("codevisor.web.app.claude_connected", lambda: [])):
             patcher = patch(target, new)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -138,7 +138,7 @@ class ConfirmStudioTests(TestCase):
 
     def test_summary_counts_confirmed_findings(self):
         self.document["findings"] = {self.ids[0]: entry("confirmed", "oracle_observed")}
-        with patch("app.summary_status", return_value={"state": "none", "document": None}):
+        with patch("codevisor.web.app.summary_status", return_value={"state": "none", "document": None}):
             page = self.page("/studio/wp?view=findings")
         self.assertIn("1 confirmed by dynamic test", " ".join(page.xpath("string(//section[@class='findings-summary'])").split()))
 
@@ -203,7 +203,7 @@ class ConfirmStudioTests(TestCase):
         url = "/studio/wp/confirm"
         queue = MagicMock(return_value=True)
         data = {"finding": self.ids[0], "request_token": TOKEN}
-        with patch("app.enqueue_confirmation", queue):
+        with patch("codevisor.web.app.enqueue_confirmation", queue):
             self.assertEqual(self.client.post(url, data={**data, "php": "7.4"}).status_code, 303)
             self.assertEqual(queue.call_args.kwargs["php"], "7.4")
             self.client.post(url, data={**data, "php": ""})
@@ -244,7 +244,7 @@ class ConfirmStudioTests(TestCase):
         url = "/studio/wp/confirm"
         queue = MagicMock(return_value=True)
         data = {"finding": self.ids[1], "request_token": TOKEN}
-        with patch("app.enqueue_confirmation", queue):
+        with patch("codevisor.web.app.enqueue_confirmation", queue):
             self.assertEqual(self.client.post(url, data={"finding": self.ids[1]}).status_code, 403)
             self.assertEqual(self.client.post(url, data={**data, "request_token": "x" * 64}).status_code, 403)
             self.assertEqual(self.session("someone-else").post(url, data=data).status_code, 403)
@@ -268,7 +268,7 @@ class ConfirmStudioTests(TestCase):
         url = "/studio/wp/confirm"
         data = {"finding": self.ids[0], "request_token": TOKEN}
         queue = MagicMock(return_value=True)
-        with patch("app.enqueue_confirmation", queue):
+        with patch("codevisor.web.app.enqueue_confirmation", queue):
             self.state["helper"] = False
             self.assertEqual(self.client.post(url, data=data).status_code, 409)
             self.state["helper"] = True
@@ -285,14 +285,14 @@ class ConfirmStudioTests(TestCase):
         report = json.loads((self.folder / FINDINGS_NAME).read_bytes())
         report["findings"][0]["reachability"]["entries"] = []
         (self.folder / FINDINGS_NAME).write_text(json.dumps(report))
-        with patch("app.enqueue_confirmation", return_value=True) as queue:
+        with patch("codevisor.web.app.enqueue_confirmation", return_value=True) as queue:
             response = self.client.post("/studio/wp/confirm", data={"finding": self.ids[0], "request_token": TOKEN})
             self.assertEqual(response.status_code, 409)
             queue.assert_not_called()
 
     def test_post_without_the_sandbox_service_is_refused(self):
         self.state["helper"] = False
-        with patch("app.enqueue_confirmation", return_value=True) as queue:
+        with patch("codevisor.web.app.enqueue_confirmation", return_value=True) as queue:
             response = self.client.post("/studio/wp/confirm", data={"finding": self.ids[0], "request_token": TOKEN})
             self.assertEqual(response.status_code, 409)
             self.assertIn(b"Docker sandbox service", response.data)
@@ -304,7 +304,7 @@ class ConfirmStudioTests(TestCase):
         data = {"scope": "top", "request_token": TOKEN}
         button = self.page("/studio/wp?view=findings").xpath("//form[@class='test-actions']//button")[0]
         self.assertIn("disabled", button.attrib, "nothing is rated likely real yet")
-        with patch("app.enqueue_confirmation") as queue:
+        with patch("codevisor.web.app.enqueue_confirmation") as queue:
             self.assertEqual(self.client.post(url, data=data).status_code, 409)
             queue.assert_not_called()
         document = json.loads((self.folder / TRIAGE_NAME).read_text())
@@ -312,11 +312,11 @@ class ConfirmStudioTests(TestCase):
             document["findings"][ident] = {"state": "done", "verdict": {"verdict": "likely_true_positive",
                                                                        "confidence": "high", "summary": "s"}}
         (self.folder / TRIAGE_NAME).write_text(json.dumps(document))
-        with patch("app.read_triage", side_effect=lambda folder, ids=None: document):
+        with patch("codevisor.web.app.read_triage", side_effect=lambda folder, ids=None: document):
             button = self.page("/studio/wp?view=findings").xpath("//form[@class='test-actions']//button")[0]
             self.assertNotIn("disabled", button.attrib)
             self.assertIn("2", text(button))
-            with patch("app.enqueue_confirmation", return_value=True) as queue:
+            with patch("codevisor.web.app.enqueue_confirmation", return_value=True) as queue:
                 self.assertEqual(self.client.post(url, data=data).status_code, 303)
             self.assertEqual(sorted(queue.call_args.kwargs["finding_ids"]), sorted(self.ids[:2]))
 

@@ -4,7 +4,7 @@ import unittest
 import zipfile
 from types import SimpleNamespace
 
-from archive_intake import ArchiveIntakeError, extract_php_archive
+from codevisor.pipeline.archive_intake import ArchiveIntakeError, extract_php_archive
 
 
 class ArchiveIntakeTests(unittest.TestCase):
@@ -58,7 +58,7 @@ class ArchiveIntakeTests(unittest.TestCase):
         raw_windows_path = SimpleNamespace(
             filename="dir/inside.php", orig_filename="dir\\inside.php", external_attr=0
         )
-        from archive_intake import _member_path
+        from codevisor.pipeline.archive_intake import _member_path
         with self.assertRaises(ArchiveIntakeError):
             _member_path(raw_windows_path)
 

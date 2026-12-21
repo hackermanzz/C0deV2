@@ -4,11 +4,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from control_flow import build_control_flow
-from instruction_model import build_model
-from review_assistance import build_candidates, build_model_packet
-from review_model import build_review_model
-from vld import generate_vld
+from codevisor.analysis.control_flow import build_control_flow
+from codevisor.analysis.instruction_model import build_model
+from codevisor.analysis.review_assistance import build_candidates, build_model_packet
+from codevisor.analysis.review_model import build_review_model
+from codevisor.analysis.vld import generate_vld
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -65,7 +65,7 @@ function compared() {
     def test_scope_cutoff_still_reviews_every_admitted_scope(self):
         source = (FIXTURES / "potential_taint.php").read_bytes() + b"\nfunction later() { echo 'safe'; }\n"
         instructions, review = make_models(source)
-        with patch("review_assistance.MAX_ANALYSIS_SCOPES", 2):
+        with patch("codevisor.analysis.review_assistance.MAX_ANALYSIS_SCOPES", 2):
             candidates = build_candidates(instructions, review)
         self.assertTrue(candidates["truncated"])
         self.assertEqual(len(candidates["items"]), 1)
@@ -93,7 +93,7 @@ function indirect($key) {
             candidates = build_candidates(reduced_instructions, reduced_review)
             packet = build_model_packet(reduced_instructions, reduced_review, scope_id, candidate_refs=candidates)
             self.assertTrue(packet["candidate_refs"])
-        import review_assistance
+        from codevisor.analysis import review_assistance
         prior = review_assistance.MAX_PACKET_EVENTS
         review_assistance.MAX_PACKET_EVENTS = 2
         try:

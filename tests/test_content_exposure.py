@@ -6,9 +6,9 @@ tests. Sources are only parsed, never executed.
 
 import unittest
 
-import entry_points
-import vuln_scan
-from content_exposure import LIMITATIONS, content_findings
+from codevisor.analysis import entry_points
+from codevisor.analysis import vuln_scan
+from codevisor.analysis.content_exposure import LIMITATIONS, content_findings
 
 
 def scan(*files):

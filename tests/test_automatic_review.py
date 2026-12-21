@@ -11,10 +11,10 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-import Backend
-from app import app, completed_status
-from automatic_review import REVIEW_GUIDANCE
-from explorer_artifacts import prepare_explorer
+from codevisor.pipeline import backend
+from codevisor.web.app import app, completed_status
+from codevisor.review.automatic_review import REVIEW_GUIDANCE
+from codevisor.pipeline.explorer_artifacts import prepare_explorer
 from tests.http_support import request_headers
 
 
@@ -65,7 +65,7 @@ class AutomaticReviewTests(unittest.TestCase):
             archive.writestr("Web/Input.php", origin)
             archive.writestr("View/Output.php", SINK)
         with patch.dict(os.environ, {"CODEVISOR_REVIEW_SOCKET": str(socket_path)}):
-            Backend.resubmit_file(str(source), owner="automatic-review-owner")
+            backend.resubmit_file(str(source), owner="automatic-review-owner")
         return folder
 
     def test_structure_only_model_input_and_exact_cross_file_links(self):
@@ -120,13 +120,13 @@ class AutomaticReviewTests(unittest.TestCase):
         self.assertIn(b"The local AI review was unavailable", page.data)
         self.assertIn(b"Run review for this revision", page.data)
         headers = request_headers(self.client)
-        with patch("app.explorer_preparation_status", return_value=None), patch("app.low.enqueue_call") as queue:
+        with patch("codevisor.web.app.explorer_preparation_status", return_value=None), patch("codevisor.web.app.low.enqueue_call") as queue:
             self.assertEqual(self.client.post("/explore/offline/review").status_code, 403)
             self.assertEqual(self.client.post("/explore/offline/review", headers=headers).status_code, 303)
         self.assertEqual(queue.call_args.kwargs["args"][-1], True)
 
     def test_unknown_model_lead_cannot_be_published(self):
-        with patch("automatic_review._request_model", return_value={"record_47": {"focus": "output_context", "check": "none"}}):
+        with patch("codevisor.review.automatic_review._request_model", return_value={"record_47": {"focus": "output_context", "check": "none"}}):
             folder = self.publish("bad-id", self.root / "model.sock")
         leads = json.loads((folder / ".review-leads.json").read_bytes())
         self.assertEqual(leads["model"]["state"], "unavailable")

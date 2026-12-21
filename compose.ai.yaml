@@ -15,7 +15,7 @@ services:
   review-model:
     build:
       context: .
-      dockerfile: Dockerfile.review-model
+      dockerfile: docker/Dockerfile.review-model
     platform: linux/amd64
     init: true
     network_mode: none

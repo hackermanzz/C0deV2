@@ -18,8 +18,8 @@ def output(*command):
     return subprocess.check_output(command, stderr=subprocess.STDOUT, text=True).splitlines()
 
 
-paths = [*Path().glob('*.py'), Path('requirements.txt')]
-for area in ('docker', 'static', 'templates'):
+paths = [Path('requirements.txt')]
+for area in ('codevisor', 'docker'):
     paths.extend(path for path in Path(area).rglob('*') if path.is_file())
 native = {}
 if shutil.which('php'):

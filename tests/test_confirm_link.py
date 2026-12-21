@@ -11,10 +11,10 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-import confirm_link
-import confirm_protocol as cp
-from confirm_link import ConfirmLink, send_request
-from review_broker import ReviewBroker
+from codevisor.sandbox import confirm_link
+from codevisor.sandbox import confirm_protocol as cp
+from codevisor.sandbox.confirm_link import ConfirmLink, send_request
+from codevisor.review.review_broker import ReviewBroker
 
 FID = "F" + "ab" * 8
 FINDING = {"id": FID, "class": "sqli", "rule": "r", "title": "t",
@@ -63,7 +63,7 @@ class Environment:
         def relay(payload, address=None, **kw):
             return send_request(payload, address=self.address, **kw)
 
-        patcher = patch("review_broker.send_confirm_request", relay)
+        patcher = patch("codevisor.review.review_broker.send_confirm_request", relay)
         patcher.start()
         threads = [Thread(target=self.link.serve_forever, daemon=True),
                    Thread(target=self.broker.serve_forever, daemon=True)]
@@ -199,7 +199,7 @@ class BrokerRouteTests(unittest.TestCase):
             self.assertEqual(env.request("POST", "/confirm/run", REQUEST)[0], 503)
         finally:
             env.broker.confirm.release()
-        with patch("review_broker.send_confirm_request", lambda payload, **kw: (
+        with patch("codevisor.review.review_broker.send_confirm_request", lambda payload, **kw: (
                 confirm_link.HELPER if payload == "status" else {"busy": True})):
             self.assertEqual(env.request("POST", "/confirm/run", REQUEST)[0], 503)
         for bad in ({**RESULT, "run_id": "0" * 32}, None, {"nonsense": 1}):

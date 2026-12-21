@@ -74,7 +74,7 @@ def stop(process):
 
 
 def verify_provider_selection(client, stranger, path):
-    from review_broker import ReviewBroker
+    from codevisor.review.review_broker import ReviewBroker
 
     anchor = json.dumps({"record_1": {"focus": "entry_boundary", "check": "anchor", "followup": "trace_use"}})
     syntax = json.dumps({"record_1": {"focus": "entry_boundary", "check": "syntax", "followup": "trace_use"}})
@@ -85,8 +85,8 @@ def verify_provider_selection(client, stranger, path):
         ReviewBroker(str(path)) as broker,
         patch.dict(os.environ, {"CODEVISOR_CLOUD_SOCKET": str(path),
                                 "ANTHROPIC_API_KEY": "fixture-claude", "CODEVISOR_CLAUDE_MODEL": "claude-smoke"}),
-        patch("review_broker.send_request", side_effect=codex) as link,
-        patch("review_broker._post", side_effect=[anthropic, ValueError("simulated provider outage")]) as post,
+        patch("codevisor.review.review_broker.send_request", side_effect=codex) as link,
+        patch("codevisor.review.review_broker._post", side_effect=[anthropic, ValueError("simulated provider outage")]) as post,
     ):
         runner = Thread(target=broker.serve_forever, daemon=True)
         runner.start()
@@ -197,7 +197,7 @@ def main():
                 env={**os.environ, "CODEVISOR_CLOUD_SOCKET": str(cloud_socket)},
                 stdout=worker_log, stderr=subprocess.STDOUT,
             )
-            import app as flask_app
+            from codevisor.web import app as flask_app
             flask_app.app.config.update(TESTING=True)
             browser = flask_app.app.test_client()
             stranger = flask_app.app.test_client()

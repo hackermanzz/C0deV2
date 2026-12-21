@@ -6,9 +6,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-import confirm_protocol as cp
-import finding_confirm
-from finding_confirm import read_closed_sandboxes, read_transcripts
+from codevisor.sandbox import confirm_protocol as cp
+from codevisor.sandbox import finding_confirm
+from codevisor.sandbox.finding_confirm import read_closed_sandboxes, read_transcripts
 from tests.test_confirm_studio import TOKEN, ConfirmStudioTests, entry
 from tests.test_finding_confirm import ConfirmJobTests, good_spec, result_for
 
@@ -131,7 +131,7 @@ class KeepStudio(TestCase):
     def test_end_closes_and_records(self):
         self.open_record()
         calls = []
-        with patch("app.close_sandbox", lambda path, run: calls.append(run) or "closed"):
+        with patch("codevisor.web.app.close_sandbox", lambda path, run: calls.append(run) or "closed"):
             response = self.client.post(f"/studio/wp/confirm/{self.ids[0]}/end", data={"request_token": TOKEN})
         self.assertEqual(response.status_code, 303)
         self.assertEqual(calls, ["c" * 32])
@@ -140,14 +140,14 @@ class KeepStudio(TestCase):
 
     def test_end_while_busy_keeps_it_open(self):
         self.open_record()
-        with patch("app.close_sandbox", lambda path, run: "busy"):
+        with patch("codevisor.web.app.close_sandbox", lambda path, run: "busy"):
             response = self.client.post(f"/studio/wp/confirm/{self.ids[0]}/end", data={"request_token": TOKEN})
         self.assertEqual(response.status_code, 409)
         self.assertEqual(read_closed_sandboxes(self.folder), set())
 
     def test_end_needs_owner_and_token(self):
         self.open_record()
-        with patch("app.close_sandbox", lambda path, run: "closed"):
+        with patch("codevisor.web.app.close_sandbox", lambda path, run: "closed"):
             other = self.session("someone-else")
             self.assertEqual(other.post(f"/studio/wp/confirm/{self.ids[0]}/end",
                                         data={"request_token": TOKEN}).status_code, 403)
@@ -163,7 +163,7 @@ class KeepStudio(TestCase):
         self.open_record()
         calls = []
         log = {"log": "\t\t    61 Query\tSELECT '<script>'\n", "matched": 7, "shown": 1, "found": True}
-        with patch("app.read_query_log", lambda path, run, search: calls.append((run, search)) or ("ok", log)):
+        with patch("codevisor.web.app.read_query_log", lambda path, run, search: calls.append((run, search)) or ("ok", log)):
             response = self.client.get(f"/studio/wp/confirm/{self.ids[0]}/query-log?q=%20cvm%20%20mark%20")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.mimetype, "text/plain")
@@ -175,12 +175,12 @@ class KeepStudio(TestCase):
     def test_query_log_refusals(self):
         self.open_record()
         for outcome, status in (("missing", 409), ("unavailable", 409), ("failed", 503)):
-            with patch("app.read_query_log", lambda path, run, search: (outcome, None)):
+            with patch("codevisor.web.app.read_query_log", lambda path, run, search: (outcome, None)):
                 self.assertEqual(self.client.get(f"/studio/wp/confirm/{self.ids[0]}/query-log").status_code, status)
-        with patch("app.read_query_log", lambda path, run, search: self.fail("read for someone else")):
+        with patch("codevisor.web.app.read_query_log", lambda path, run, search: self.fail("read for someone else")):
             self.assertNotEqual(self.session("someone-else").get(
                 f"/studio/wp/confirm/{self.ids[0]}/query-log").status_code, 200)
-            with patch("app.close_sandbox", lambda path, run: "closed"):
+            with patch("codevisor.web.app.close_sandbox", lambda path, run: "closed"):
                 self.client.post(f"/studio/wp/confirm/{self.ids[0]}/end", data={"request_token": TOKEN})
             self.assertEqual(self.client.get(f"/studio/wp/confirm/{self.ids[0]}/query-log").status_code, 409)
             self.document["findings"] = {self.ids[0]: entry("confirmed", "oracle_observed")}
@@ -221,7 +221,7 @@ class KeepStudio(TestCase):
                      {"label": "Admin", "role": "administrator", "when": "before", "path": "/wp-admin/",
                       "status": None, "file": None, "error": "chromium crashed"}]
             self.write_attempt(run, shots)
-            with patch("app.CONFIRMATIONS_DIR", Path(directory, "confirmations")):
+            with patch("codevisor.web.app.CONFIRMATIONS_DIR", Path(directory, "confirmations")):
                 page = self.detail()
                 gallery = page.xpath("//*[contains(@class,'confirm-screenshots')]")[0]
                 source = gallery.xpath(".//img/@src")

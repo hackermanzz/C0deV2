@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SERVER = Path(__file__).resolve().parent.parent / "triage_tools.py"
+SERVER = Path(__file__).resolve().parent.parent / "codevisor" / "review" / "triage_tools.py"
 
 DB_LINES = ["<?php", "function demo_run_query($term) {", "    global $wpdb;",
             "    $wpdb->query(\"SELECT * FROM t WHERE n = '\" . $term . \"'\");", "}"]

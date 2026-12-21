@@ -9,8 +9,8 @@ from pathlib import Path
 import re
 import unittest
 
-from taint_engine import scan_project
-from vuln_rules import CLASSES
+from codevisor.analysis.taint_engine import scan_project
+from codevisor.analysis.vuln_rules import CLASSES
 
 CORPUS = Path(__file__).resolve().parent / "fixtures" / "vuln_corpus"
 EXPECT = re.compile(r"//\s*expect:\s*([a-z_]+(?:\s*,\s*[a-z_]+)*)")

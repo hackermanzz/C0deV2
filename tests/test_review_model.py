@@ -4,10 +4,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from control_flow import build_control_flow
-from instruction_model import build_model
-from review_model import build_review_model, compare_reviews, slice_scope
-from vld import generate_vld
+from codevisor.analysis.control_flow import build_control_flow
+from codevisor.analysis.instruction_model import build_model
+from codevisor.analysis.review_model import build_review_model, compare_reviews, slice_scope
+from codevisor.analysis.vld import generate_vld
 
 
 def revision(source, relative="inventory.php"):
@@ -176,12 +176,12 @@ $sample = function () { return 'after'; };
 
     def test_work_and_slice_limits_report_incomplete_evidence(self):
         source = b"<?php function pick($word) { $copy = $word; return $copy; }\n"
-        with patch("review_model.MAX_WORK", 1):
+        with patch("codevisor.analysis.review_model.MAX_WORK", 1):
             scope = named(revision(source), "pick")
         self.assertFalse(scope["edges"])
         self.assertEqual([diagnostic["code"] for diagnostic in scope["diagnostics"]], ["work_limit"])
         review = revision(source)
-        with patch("review_model.MAX_SLICE_INSTRUCTIONS", 2):
+        with patch("codevisor.analysis.review_model.MAX_SLICE_INSTRUCTIONS", 2):
             selection = slice_scope(review, named(review, "pick")["id"], 2, "backward")
         self.assertEqual(selection["indices"], [1, 2])
         self.assertIn("slice_limit", {diagnostic["code"] for diagnostic in selection["diagnostics"]})

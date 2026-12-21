@@ -1,0 +1,106 @@
+ARG PYTHON_IMAGE=python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1
+
+FROM ${PYTHON_IMAGE} AS vld
+COPY docker/install-runtime.sh /tmp/install-runtime.sh
+RUN sh /tmp/install-runtime.sh build
+
+FROM ${PYTHON_IMAGE} AS redis
+COPY docker/install-runtime.sh /tmp/install-runtime.sh
+RUN sh /tmp/install-runtime.sh redis \
+    && useradd --uid 10001 --no-create-home visor \
+    && install -d -m 0700 -o visor -g visor /run/codevisor /var/lib/codevisor-redis \
+    && python -m pip uninstall -y pip setuptools wheel \
+    && rm /tmp/install-runtime.sh
+USER visor
+CMD ["redis-server", "--port", "0", "--unixsocket", "/run/codevisor/redis.sock", "--unixsocketperm", "700", "--dir", "/var/lib/codevisor-redis", "--appendonly", "yes", "--appendfsync", "always", "--maxmemory", "96mb", "--maxmemory-policy", "noeviction"]
+
+FROM ${PYTHON_IMAGE} AS account-tools
+ADD --checksum=sha256:d30846a4ec4cf6176887936b204af7cf2125c06869958194856a4cc5d08e4810 https://registry.npmjs.org/@openai/codex/-/codex-0.179.0-linux-x64.tgz /tmp/codex.tgz
+ADD --checksum=sha256:aa6c5fe617c96991641336efaa28c37f302a8cd4ea30b7b2c1fae20c0932b2b6 https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.352.tgz /tmp/claude.tgz
+RUN mkdir /tools \
+    && tar -xzf /tmp/codex.tgz -C /tools --strip-components=3 package/vendor/x86_64-unknown-linux-musl \
+    && tar -xzf /tmp/claude.tgz -C /tools/bin --strip-components=1 package/claude \
+    && /tools/bin/claude --version && /tools/bin/codex --version
+
+FROM ${PYTHON_IMAGE} AS accounts
+ENV PYTHONDONTWRITEBYTECODE=1 HOME=/home/visor PATH=/tools/bin:${PATH} DISABLE_AUTOUPDATER=1
+RUN useradd --create-home --uid 10001 visor \
+    && install -d -m 0700 -o visor -g visor /run/account-control /run/account-models
+COPY --from=account-tools /tools /tools
+WORKDIR /app
+COPY codevisor/__init__.py codevisor/
+COPY codevisor/review/__init__.py codevisor/review/account_service.py codevisor/review/connect_codex.py codevisor/review/connect_claude.py codevisor/review/codex_link.py codevisor/review/claude_link.py codevisor/review/connector_protocol.py codevisor/review/review_protocol.py codevisor/review/triage_protocol.py codevisor/review/triage_tools.py codevisor/review/summary_protocol.py codevisor/review/
+COPY codevisor/sandbox/__init__.py codevisor/sandbox/confirm_protocol.py codevisor/sandbox/
+USER visor
+CMD ["python", "-m", "codevisor.review.account_service"]
+
+FROM ${PYTHON_IMAGE} AS review-broker
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+RUN useradd --uid 10001 --no-create-home visor && install -d -m 0700 -o visor -g visor /run/codevisor-cloud
+COPY codevisor/__init__.py codevisor/
+COPY codevisor/review/__init__.py codevisor/review/review_protocol.py codevisor/review/review_broker.py codevisor/review/codex_link.py codevisor/review/claude_link.py codevisor/review/triage_protocol.py codevisor/review/summary_protocol.py codevisor/review/connector_protocol.py codevisor/review/
+COPY codevisor/sandbox/__init__.py codevisor/sandbox/confirm_protocol.py codevisor/sandbox/confirm_link.py codevisor/sandbox/
+USER visor
+CMD ["python", "-m", "codevisor.review.review_broker"]
+
+# Only the Docker CLI and its BuildKit plugin: the sandbox service drives Docker through the mounted socket.
+FROM docker:29-cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439 AS docker-cli
+
+FROM ${PYTHON_IMAGE} AS sandbox
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
+RUN useradd --uid 10001 --no-create-home visor && install -d -m 0700 -o visor -g visor /run/codevisor-confirm
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
+WORKDIR /app
+COPY codevisor/__init__.py codevisor/
+COPY codevisor/review/__init__.py codevisor/review/triage_protocol.py codevisor/review/
+COPY codevisor/sandbox/__init__.py codevisor/sandbox/connect_confirm.py codevisor/sandbox/confirm_link.py codevisor/sandbox/confirm_protocol.py codevisor/sandbox/confirm_environment.py codevisor/sandbox/confirm_plugin.py codevisor/sandbox/confirm_sandbox.py codevisor/sandbox/confirm_harness.py codevisor/sandbox/confirm_oracles.py codevisor/sandbox/confirm_runner.py codevisor/sandbox/
+COPY docker/confirm/ docker/confirm/
+USER visor
+CMD ["python", "-m", "codevisor.sandbox.connect_confirm"]
+
+FROM ${PYTHON_IMAGE} AS codevisor
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 XDG_CACHE_HOME=/tmp/codevisor-cache
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir --no-deps --only-binary=:all: -r requirements.txt && pip check
+RUN useradd --create-home --uid 10001 visor \
+    && install -d -m 0700 -o visor -g visor uploads/user_upload
+USER visor
+
+FROM scratch AS source
+COPY codevisor/ /app/codevisor/
+COPY docker/*.sh /app/docker/
+
+FROM codevisor AS web
+ENV CODEVISOR_ISOLATED_WORKER=1
+COPY --from=source /app /app
+EXPOSE 5000
+CMD ["sh", "docker/start-web.sh"]
+
+FROM codevisor AS native
+USER root
+COPY docker/install-runtime.sh docker/graphviz.sh /tmp/
+RUN sh /tmp/install-runtime.sh worker \
+    && install -m 0755 /tmp/graphviz.sh /usr/local/bin/codevisor-graphviz \
+    && ln -s codevisor-graphviz /usr/local/bin/dot \
+    && ln -s codevisor-graphviz /usr/local/bin/neato \
+    && rm /tmp/install-runtime.sh /tmp/graphviz.sh
+COPY --from=vld /usr/lib/php/20220829/vld.so /usr/lib/php/20220829/vld.so
+COPY --from=vld /etc/php/8.2/cli/conf.d/30-vld.ini /etc/php/8.2/cli/conf.d/30-vld.ini
+RUN php --ri vld > /dev/null
+
+FROM native AS worker
+COPY --from=source /app /app
+USER visor
+CMD ["sh", "docker/start-worker.sh"]
+
+FROM native AS standalone
+COPY docker/install-runtime.sh /tmp/install-runtime.sh
+RUN sh /tmp/install-runtime.sh redis && rm /tmp/install-runtime.sh
+COPY --from=source /app /app
+COPY tests/ tests/
+USER visor
+EXPOSE 5000
+CMD ["sh", "docker/start.sh"]

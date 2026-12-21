@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from explorer_index import PAGE_SIZE, build_explorer_index, open_explorer_index
+from codevisor.analysis.explorer_index import PAGE_SIZE, build_explorer_index, open_explorer_index
 
 
 def fixture_model(count=2):

@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from xml.etree import ElementTree
 
-from dotgraph import generate_graphviz_dot
+from codevisor.pipeline.dotgraph import generate_graphviz_dot
 
 
 SVG = {"svg": "http://www.w3.org/2000/svg"}

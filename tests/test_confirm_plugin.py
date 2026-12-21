@@ -4,7 +4,7 @@ import tempfile
 import unittest
 import zipfile
 
-import confirm_plugin as cp
+from codevisor.sandbox import confirm_plugin as cp
 
 HEADER = "<?php\n/**\n * Plugin Name: Demo\n * Version: 1.2\n * Requires PHP: 7.4\n * Tested up to: 6.8.1\n" \
          " * Requires Plugins: woocommerce, other\n */\n"

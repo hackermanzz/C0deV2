@@ -9,8 +9,8 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from zipfile import ZipFile
 
-import scan
-from vuln_scan import LEVELS, run_scan, to_sarif
+from codevisor.analysis import scan
+from codevisor.analysis.vuln_scan import LEVELS, run_scan, to_sarif
 
 PLUGIN = b"""<?php
 add_action('wp_ajax_nopriv_cv_search', 'cv_search');

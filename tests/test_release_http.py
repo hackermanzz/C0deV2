@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 from lxml import html
 
-import Backend
-from app import LOOPBACK_HOSTS, app
+from codevisor.pipeline import backend
+from codevisor.web.app import LOOPBACK_HOSTS, app
 from tests.http_support import request_headers
 
 
@@ -37,7 +37,7 @@ class ReleaseHttpTests(unittest.TestCase):
         folder.mkdir()
         source = folder / "color.php"
         source.write_bytes(SOURCE)
-        self.assertEqual(Path(Backend.resubmit_file(str(source), owner="release-owner")), folder)
+        self.assertEqual(Path(backend.resubmit_file(str(source), owner="release-owner")), folder)
         return folder
 
     def test_project_mutations_require_a_same_session_token_and_the_owner(self):
@@ -135,7 +135,7 @@ class ReleaseHttpTests(unittest.TestCase):
         self.assertEqual(self.visitor.get(f"/view_graph/{folder.name}/-1").status_code, 302)
 
     def test_graph_node_budget_preserves_scope_graphs_and_review(self):
-        with patch("rendering.AGGREGATE_NODE_LIMIT", 2, create=True):
+        with patch("codevisor.pipeline.rendering.AGGREGATE_NODE_LIMIT", 2, create=True):
             folder = self.publish()
         self.assert_aggregate_limited(folder)
 
@@ -148,7 +148,7 @@ class ReleaseHttpTests(unittest.TestCase):
                 raise subprocess.CalledProcessError(124, args)
             return run(args, *positional, **kwargs)
 
-        with patch("Backend.subprocess.run", side_effect=time_out_aggregate):
+        with patch("codevisor.pipeline.backend.subprocess.run", side_effect=time_out_aggregate):
             folder = self.publish()
         self.assert_aggregate_limited(folder)
 

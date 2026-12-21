@@ -5,8 +5,8 @@ from subprocess import CompletedProcess, TimeoutExpired
 from unittest import TestCase
 from unittest.mock import patch
 
-from connect_codex import classify
-from review_protocol import MAX_BYTES, response_schema
+from codevisor.review.connect_codex import classify
+from codevisor.review.review_protocol import MAX_BYTES, response_schema
 
 
 FACTS = [{"id": 1, "kind": "input", "category": "headers", "rule": "server_header", "handling": "unseen"},
@@ -16,7 +16,7 @@ RESPONSE = {"record_1": {"focus": "entry_boundary", "check": "syntax", "followup
 
 
 class CodexLoginTests(TestCase):
-    @patch("connect_codex.subprocess.run")
+    @patch("codevisor.review.connect_codex.subprocess.run")
     def test_wrong_login_or_untrusted_fields_do_not_start_review(self, run):
         for payload in ([], [{**FACTS[0], "source": "<?php"}], [{**FACTS[0], "rule": "extra"}]):
             with self.assertRaises(ValueError):
@@ -46,7 +46,7 @@ class CodexLoginTests(TestCase):
 
         with patch.dict("os.environ", {"OPENAI_API_KEY": "unused", "CODEX_API_KEY": "unused",
                                       "CODEX_ACCESS_TOKEN": "unused", "CODEVISOR_SECRET_KEY": "unused"}), \
-                patch("connect_codex.subprocess.run", side_effect=run) as command:
+                patch("codevisor.review.connect_codex.subprocess.run", side_effect=run) as command:
             output = json.dumps(RESPONSE).encode()
             self.assertEqual(classify("codex", "test", FACTS), RESPONSE)
             self.assertFalse(command.call_args.kwargs["cwd"].exists())

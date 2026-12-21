@@ -8,7 +8,7 @@ import copy
 import unittest
 from pathlib import Path
 
-import entry_points
+from codevisor.analysis import entry_points
 
 FIXTURES = Path(__file__).parent / "fixtures" / "entry_points" / "plugin"
 

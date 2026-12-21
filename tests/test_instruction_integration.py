@@ -10,9 +10,9 @@ from zipfile import ZipFile
 
 from lxml import html
 
-import Backend
-import app as flask_app
-from revision_store import RevisionInputError
+from codevisor.pipeline import backend
+from codevisor.web import app as flask_app
+from codevisor.pipeline.revision_store import RevisionInputError
 
 
 CORPUS = Path(__file__).parent / "fixtures" / "parser_corpus"
@@ -37,7 +37,7 @@ class InstructionIntegrationTests(unittest.TestCase):
         return directory
 
     def analyze(self, source):
-        self.assertEqual(Backend.resubmit_file(str(source), owner=self.owner), str(source.parent))
+        self.assertEqual(backend.resubmit_file(str(source), owner=self.owner), str(source.parent))
         return self.read_json(source.parent / "instructions.json")
 
     @staticmethod
@@ -61,7 +61,7 @@ function Draw() {
             for filename in ("First.php", "Second.php"):
                 bundle.writestr(filename, "<?php namespace Palette; function SharedHue() { return 'blue'; }")
 
-        with patch.object(Backend, "generate_vld", wraps=Backend.generate_vld) as compile_source:
+        with patch.object(backend, "generate_vld", wraps=backend.generate_vld) as compile_source:
             model = self.analyze(archive)
         self.assertEqual(compile_source.call_count, 4)
         self.assertEqual(model["schema"], 1)
@@ -142,7 +142,7 @@ function Draw() {
             "invalid.php", self.owner, len(source_bytes), lambda path: path.write_bytes(source_bytes),
             lambda job_id, source: (job_id, source),
         )
-        original_compile = Backend.generate_vld
+        original_compile = backend.generate_vld
 
         def corrupt_listing(filename):
             listing = Path(original_compile(filename))
@@ -150,9 +150,9 @@ function Draw() {
             listing.write_text(valid.replace("number of ops:  ", "number of opcodes:  ", 1), encoding="utf-8")
             return str(listing)
 
-        with patch.object(Backend, "generate_vld", side_effect=corrupt_listing):
+        with patch.object(backend, "generate_vld", side_effect=corrupt_listing):
             with self.assertRaises(RevisionInputError) as failure:
-                Backend.resubmit_file(str(source), owner=self.owner, revision_id=revision_id)
+                backend.resubmit_file(str(source), owner=self.owner, revision_id=revision_id)
         self.assertFalse((source.parent / ".owner").exists())
         self.assertFalse((source.parent / "instructions.json").exists())
         self.assertNotIn(str(self.root), str(failure.exception))

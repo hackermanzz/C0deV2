@@ -7,10 +7,10 @@ from unittest.mock import patch
 
 from lxml import html
 
-import Backend
-from app import app
-from explorer_artifacts import FINDINGS_NAME
-from revision_store import FINDING_EVIDENCE_NAME
+from codevisor.pipeline import backend
+from codevisor.web.app import app
+from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME
+from codevisor.pipeline.revision_store import FINDING_EVIDENCE_NAME
 
 
 def publish(root, name, owner):
@@ -18,7 +18,7 @@ def publish(root, name, owner):
     folder.mkdir()
     source = folder / "Colour.php"
     source.write_bytes(b"<?php\nfunction colour() { return 'blue'; }\n")
-    Backend.resubmit_file(str(source), owner=owner, review_provider="off", render_mode="studio")
+    backend.resubmit_file(str(source), owner=owner, review_provider="off", render_mode="studio")
     path = folder / FINDINGS_NAME
     report = json.loads(path.read_bytes())
     point = {"path": "Colour.php", "label": "colour", "span": {
@@ -102,7 +102,7 @@ class EvidenceTests(TestCase):
         self.assertEqual(self.client.post(self.action, data=dict(self.data, note="x"*50000)).status_code, 413)
         with patch.dict(app.config, STORAGE_OWNER_LIMIT_BYTES=1):
             self.assertEqual(self.client.post(self.action, data=self.data).status_code, 507)
-        with patch("finding_evidence.MAX_ENTRIES", 0):
+        with patch("codevisor.pipeline.finding_evidence.MAX_ENTRIES", 0):
             self.assertEqual(self.client.post(self.action, data=self.data).status_code, 413)
         self.assertFalse(self.history.exists())
 
@@ -115,7 +115,7 @@ class EvidenceTests(TestCase):
 
     def test_background_refresh_keeps_selection_and_history(self):
         self.assertEqual(self.client.post(self.action, data=self.data).status_code, 303)
-        with patch("app.triage_active", return_value=True), patch("app.summary_active", return_value=True):
+        with patch("codevisor.web.app.triage_active", return_value=True), patch("codevisor.web.app.summary_active", return_value=True):
             urls = self.page().xpath("//*[@data-triage-status or @data-summary-status]/@data-refresh")
         self.assertEqual(len(urls), 2)
         for url in urls:

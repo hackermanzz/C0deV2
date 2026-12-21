@@ -13,11 +13,11 @@ from unittest import TestCase
 from unittest.mock import patch
 from zipfile import ZipFile
 
-import Backend
-import finding_triage
-from explorer_artifacts import FINDINGS_NAME
-from finding_triage import TRIAGE_NAME, read_triage, select_findings, triage_findings
-from revision_store import StorageLimitExceeded
+from codevisor.pipeline import backend
+from codevisor.review import finding_triage
+from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME
+from codevisor.review.finding_triage import TRIAGE_NAME, read_triage, select_findings, triage_findings
+from codevisor.pipeline.revision_store import StorageLimitExceeded
 
 PLUGIN = """<?php
 add_action('wp_ajax_nopriv_cv_a', 'cv_a');
@@ -81,7 +81,7 @@ class TriageJobTests(TestCase):
         archive = folder / "plugin.zip"
         with ZipFile(archive, "w") as bundle:
             bundle.writestr("plugin.php", PLUGIN)
-        Backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
+        backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
         self.folder = folder
         self.report = json.loads((folder / FINDINGS_NAME).read_bytes())
         self.ids = [item["id"] for item in sorted(self.report["findings"], key=lambda f: (-f["priority"], f["id"]))]
@@ -219,7 +219,7 @@ class TriageJobTests(TestCase):
 
     def test_quota_failure_stops_without_writing(self):
         server = self.broker(lambda bundle, number: ok(bundle))
-        with patch("revision_store.RevisionStore._check_quota", side_effect=StorageLimitExceeded("full")):
+        with patch("codevisor.pipeline.revision_store.RevisionStore._check_quota", side_effect=StorageLimitExceeded("full")):
             self.assertEqual(self.run_job(limit=2), "stale")
         self.assertEqual(server.requests, [])
         self.assertFalse((self.folder / TRIAGE_NAME).exists())

@@ -5,7 +5,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-import archive_intake as intake
+from codevisor.pipeline import archive_intake as intake
 
 
 class IntakeLimitsTests(unittest.TestCase):

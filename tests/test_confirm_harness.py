@@ -3,8 +3,8 @@ import re
 import subprocess
 import unittest
 
-import confirm_harness as harness
-import confirm_protocol
+from codevisor.sandbox import confirm_harness as harness
+from codevisor.sandbox import confirm_protocol
 
 RUN = "a" * 32
 

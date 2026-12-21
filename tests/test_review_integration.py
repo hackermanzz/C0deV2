@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 from lxml import html
 
-import Backend
-import app as flask_app
+from codevisor.pipeline import backend
+from codevisor.web import app as flask_app
 
 
 SOURCE = b"""<?php
@@ -52,7 +52,7 @@ class ReviewIntegrationTests(unittest.TestCase):
         folder.mkdir()
         path = folder / "review.php"
         path.write_bytes(source)
-        self.assertEqual(Path(Backend.resubmit_file(str(path), owner=owner)), folder)
+        self.assertEqual(Path(backend.resubmit_file(str(path), owner=owner)), folder)
         return json.loads((folder / "review.json").read_bytes())
 
     def scope(self, model, name):
@@ -151,7 +151,7 @@ class ReviewIntegrationTests(unittest.TestCase):
             self.assertEqual(list(pool.map(save, [form, other, form])), [303, 303, 303])
         notes = json.loads((self.root / "concurrent" / ".review-notes.json").read_bytes())["notes"]
         self.assertEqual({note["id"] for note in notes}, {form["note_id"], other["note_id"]})
-        with patch("revision_store.MAX_REVIEW_NOTES", 2):
+        with patch("codevisor.pipeline.revision_store.MAX_REVIEW_NOTES", 2):
             self.assertEqual(self.browser.post(url, data=extra).status_code, 413)
         with patch.dict(flask_app.app.config, {"STORAGE_OWNER_LIMIT_BYTES": 1}):
             self.assertEqual(self.browser.post(url, data=extra).status_code, 507)

@@ -8,8 +8,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
-import confirm_protocol
-import confirm_runner as runner
+from codevisor.sandbox import confirm_protocol
+from codevisor.sandbox import confirm_runner as runner
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "confirm")
 

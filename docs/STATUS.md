@@ -1,5 +1,16 @@
 # Engineering status
 
+## 2026-12-21 · Repository restructure
+
+The Python modules moved from the repository root into the `codevisor` package: `analysis/`, `pipeline/`, `review/`, `sandbox/` and `web/`. Templates and static files moved to `codevisor/web/`. `Backend.py` is now `codevisor/pipeline/backend.py`.
+
+- Production and model Dockerfiles moved to `docker/`. The sandbox Dockerfiles are `docker/confirm/Dockerfile.wp` and `docker/confirm/Dockerfile.runner`.
+- Samples moved to `samples/`. Prompts moved to `docs/prompts/`. The classic guide is `docs/CLASSIC_INTERFACE.md`.
+- Service commands use module paths, for example `python -m codevisor.review.review_broker` and `gunicorn codevisor.web.app:app`.
+- Removed unused legacy files: `default_const.*`, `default_func.*`, `frameworks2.py`, `quoting.py`, `const.txt`, `funcs.txt`, `example.php`, `output1.json`, `security_vld.txt`, `queue.md`, `.github/FUNDING.yml` and `uploads/Sean/`.
+
+Entries below this one name files by their earlier root-level paths.
+
 ## 2026-12-19 · Studio navigation and notebooks
 
 New reviews open on Findings with the detail panel closed. Select a row to open the panel and press Escape to close it. Source and Notes sit beside Findings. More contains the other reader views. The project name opens the switcher. The Studio logo opens project management. Settings holds the theme and account controls. New review opens the file picker.
@@ -207,7 +218,7 @@ The loopback deployment published the WordPress popup archive after the worker b
 
 ## 2026-12-11 · Shared-workstation release gate
 
-The roadmap gate is complete for the loopback Docker Compose profile. The final build passed 77 tests with zero skips, both Redis/RQ smoke checks, both renderers in Chrome, and the restart and storage checks. Two clean builds matched 192 Debian package versions, 45 Python package versions, and 42 application-file SHA-256 hashes. The image digests differ. [Release evidence](TESTING.md#shared-workstation-release-gate) · [Run guide](../README.md#run-on-a-shared-workstation)
+The roadmap gate is complete for the loopback Docker Compose profile. The final build passed 77 tests with zero skips, both Redis/RQ smoke checks, both renderers in Chrome, and the restart and storage checks. Two clean builds matched 192 Debian package versions, 45 Python package versions, and 42 application-file SHA-256 hashes. The image digests differ. [Release evidence](TESTING.md#shared-workstation-release-gate) · [Run guide](../README.md#quick-start)
 
 ## 2026-12-09 · Revision-scoped defensive review
 

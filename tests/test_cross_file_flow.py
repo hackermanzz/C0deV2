@@ -4,12 +4,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from control_flow import build_control_flow
-from cross_file_flow import build_cross_file_leads
-from instruction_model import build_model
-from review_assistance import request_reference_counts
-from review_model import build_review_model
-from vld import generate_vld
+from codevisor.analysis.control_flow import build_control_flow
+from codevisor.analysis.cross_file_flow import build_cross_file_leads
+from codevisor.analysis.instruction_model import build_model
+from codevisor.analysis.review_assistance import request_reference_counts
+from codevisor.analysis.review_model import build_review_model
+from codevisor.analysis.vld import generate_vld
 
 
 def analyze(files):

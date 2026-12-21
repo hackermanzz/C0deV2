@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 from uuid import UUID
 
-from revision_store import RevisionStore, StorageLimitExceeded, publish_owner
+from codevisor.pipeline.revision_store import RevisionStore, StorageLimitExceeded, publish_owner
 
 
 class WorkerTerminated(BaseException):
@@ -162,7 +162,7 @@ class RevisionStoreTests(unittest.TestCase):
         with self.assertRaises(WorkerTerminated):
             self.submit(b"x" * 100, save=interrupted)
         command = [
-            sys.executable, "-m", "revision_store", "cleanup",
+            sys.executable, "-m", "codevisor.pipeline.revision_store", "cleanup",
             "--root", str(self.root), "--limit", "1", "--min-age-seconds", "0",
         ]
         first = subprocess.run(command, check=True, capture_output=True, text=True)
@@ -176,7 +176,7 @@ class RevisionStoreTests(unittest.TestCase):
         with suppress(WorkerTerminated), self.store.process(source, "owner", revision_id):
             publish_owner(source.parent, "owner")
             raise WorkerTerminated()
-        with patch("revision_store._queued_job_status") as connect:
+        with patch("codevisor.pipeline.revision_store._queued_job_status") as connect:
             first = self.store.cleanup(1, 0)
             self.assertEqual(first["protected"], 1)
             self.assertEqual(self.store.cleanup(1, 0)["examined"], 0)
@@ -187,7 +187,7 @@ class RevisionStoreTests(unittest.TestCase):
 
 class FlaskRevisionStoreTests(unittest.TestCase):
     def setUp(self):
-        import app as flask_app
+        from codevisor.web import app as flask_app
 
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

@@ -4,11 +4,10 @@ RUN sh /tmp/install-runtime.sh
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir --no-deps --only-binary=:all: -r requirements.txt && pip check
-COPY *.py ./
-COPY templates/ templates/
-COPY static/ static/
+COPY codevisor/ codevisor/
 COPY tests/ tests/
 COPY docker/start.sh docker/
+COPY docker/confirm/ docker/confirm/
 RUN useradd --create-home --uid 10001 visor && mkdir -p uploads/user_upload && chown visor uploads/user_upload
 USER visor
 EXPOSE 5000

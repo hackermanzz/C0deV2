@@ -10,8 +10,8 @@ from flask import render_template
 from lxml import html
 from markupsafe import escape
 
-import Backend
-import app as flask_app
+from codevisor.pipeline import backend
+from codevisor.web import app as flask_app
 
 
 SOURCE = (
@@ -45,7 +45,7 @@ class ControlFlowIntegrationTests(unittest.TestCase):
         folder.mkdir()
         source = folder / "control_flow.php"
         source.write_bytes(source_bytes)
-        result = Backend.resubmit_file(str(source), owner=self.owner)
+        result = backend.resubmit_file(str(source), owner=self.owner)
         self.assertEqual(Path(result), folder)
         model = json.loads((folder / "instructions.json").read_bytes())
         flow = json.loads((folder / "control_flow.json").read_bytes())

@@ -14,8 +14,8 @@ from pathlib import Path
 from io import BytesIO
 from unittest import mock
 
-import Backend
-import vld
+from codevisor.pipeline import backend
+from codevisor.analysis import vld
 
 
 PHP_SOURCE = """<?php
@@ -62,7 +62,7 @@ class WorkerPipelineTests(unittest.TestCase):
 
     def analyze(self, name):
         source = self.make_project(name)
-        result = Backend.resubmit_file(str(source), upload_folder=str(self.root))
+        result = backend.resubmit_file(str(source), upload_folder=str(self.root))
         self.assertEqual(Path(result), source.parent)
         return source, source.parent
 
@@ -77,7 +77,7 @@ class WorkerPipelineTests(unittest.TestCase):
             for name in output_names
         }
         self.assertEqual(
-            Backend.resubmit_file(str(source_a), upload_folder=str(self.root)),
+            backend.resubmit_file(str(source_a), upload_folder=str(self.root)),
             str(project_a),
         )
         for name in output_names:
@@ -129,7 +129,7 @@ class WorkerPipelineTests(unittest.TestCase):
         source = self.root / "broken.php"
         source.write_text("<?php function broken( {", encoding="utf-8")
         with self.assertRaises(vld.VldError):
-            Backend.extract_files(str(source))
+            backend.extract_files(str(source))
         self.assertFalse(source.with_suffix(".txt").exists())
         for name in ("functions.json", "func_file.json", "627main.json"):
             self.assertFalse((self.root / name).exists(), name)
@@ -150,7 +150,7 @@ class WorkerPipelineTests(unittest.TestCase):
             "plugin/vendor/old.php": "<?php function old_one($s) { return $s{0}; }",
         })
         project = archive.parent
-        Backend.extract_files(str(archive))
+        backend.extract_files(str(archive))
         manifest = json.loads((project / "analysis.json").read_text(encoding="utf-8"))
         self.assertEqual([s["path"] for s in manifest["sources"]], ["source/plugin/ok.php"])
         self.assertEqual([s["path"] for s in manifest["compile_skipped"]], ["source/plugin/vendor/old.php"])
@@ -166,7 +166,7 @@ class WorkerPipelineTests(unittest.TestCase):
     def test_all_files_failing_to_compile_still_raises(self):
         archive = self.make_zip("allbad", {"a/one.php": "<?php $s{0};", "a/two.php": "<?php function x( {"})
         with self.assertRaises(vld.VldCompileError):
-            Backend.extract_files(str(archive))
+            backend.extract_files(str(archive))
         self.assertFalse((archive.parent / "functions.json").exists())
 
     def test_generate_vld_compile_error_is_distinct_from_other_failures(self):
@@ -184,7 +184,7 @@ class WorkerPipelineTests(unittest.TestCase):
 
 class FlaskPipelineRouteTests(unittest.TestCase):
     def test_upload_queues_php_and_status_propagates_worker_failure(self):
-        import app as flask_app
+        from codevisor.web import app as flask_app
         from tests.http_support import request_headers
 
         flask_app.app.config.update(TESTING=True)
@@ -202,7 +202,7 @@ class FlaskPipelineRouteTests(unittest.TestCase):
             )
             self.assertEqual(response.status_code, 202)
             self.assertEqual(response.get_data(as_text=True).strip('"'), "pipeline-job")
-            self.assertEqual(enqueue.call_args.args[0], Backend.resubmit_file)
+            self.assertEqual(enqueue.call_args.args[0], backend.resubmit_file)
             queued_path = Path(enqueue.call_args.kwargs["args"][0])
             self.assertTrue(queued_path.is_file())
             owner = enqueue.call_args.kwargs["meta"]["owner"]

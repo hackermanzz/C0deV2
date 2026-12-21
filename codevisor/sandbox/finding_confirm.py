@@ -1,0 +1,574 @@
+"""Worker job that confirms saved findings dynamically through the host confirmation helper.
+
+For each selected finding the worker asks the upload's Claude provider for a spec (validated here), then
+sends the spec with the retained upload's digest to the helper through the broker. Results are validated
+again and installed after every state change through the revision store. Nothing from bundles, specs or
+results is logged.
+"""
+
+from hashlib import sha256
+import json
+import logging
+import os
+import time
+import uuid
+from http.client import HTTPException
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import rq
+from redis import RedisError
+
+from codevisor.review.automatic_review import UnixModelConnection
+from codevisor.sandbox.confirm_protocol import (LIMITS, ARCHIVE_NAME, AUTO_LIMIT, CONFIRM_MAX_RESPONSE, CONFIRM_NAME, CONFIRM_TIMEOUT,
+                              PHP_CHOICES, SANDBOXES_NAME, SHA256, SPEC_ATTEMPTS, SPEC_MAX_RESPONSE, SPEC_TIMEOUT,
+                              TRANSCRIPT_FILE_LIMIT, TRANSCRIPT_NAME, UPLOAD_NAME, finding_digest, is_testable,
+                              make_result, oracles_for, spec_request, testable_entries, validate_run_request,
+                              validate_result, validate_spec)
+from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME
+from codevisor.review.finding_triage import read_triage
+from codevisor.review.review_protocol import CLAUDE_CODE_PROVIDERS
+from codevisor.pipeline.revision_store import RevisionStore
+from codevisor.review.triage_bundle import bundle_factory
+
+CONFIRM_PROVIDERS = CLAUDE_CODE_PROVIDERS
+AUTO_VERDICTS = ("likely_true_positive", "needs_human")
+PER_FINDING_SECONDS = SPEC_ATTEMPTS * (SPEC_TIMEOUT + CONFIRM_TIMEOUT + 120)
+RETRY_DELAY = 3.0
+# Studio's button asks the workstation connector to start the sandbox helper; give it time to link up.
+HELPER_WAIT = 90.0
+HELPER_POLL = 3.0
+MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+ACTIVE_JOBS = {"queued", "started", "deferred", "scheduled"}
+log = logging.getLogger(__name__)
+
+
+def confirm_job_id(name):
+    return "confirm-" + sha256(name.encode("utf-8")).hexdigest()[:40]
+
+
+def read_confirmation(folder, report_ids=None):
+    """Return the saved confirmation document or None. Records for findings no longer in the report are dropped."""
+    try:
+        path = Path(folder) / CONFIRM_NAME
+        if path.is_symlink():
+            return None
+        document = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(document, dict) or document.get("schema") != 1 or not isinstance(document.get("findings"), dict):
+        return None
+    if report_ids is not None:
+        document["findings"] = {key: value for key, value in document["findings"].items() if key in report_ids}
+    return document
+
+
+def select_candidates(report, triage, confirmation, finding_ids=None):
+    """Finding ids to confirm. Manual: the requested ids present in the report, in report order.
+    Auto: triaged likely_true_positive or needs_human, testable, not yet confirmed; priority desc, id; AUTO_LIMIT."""
+    findings = report.get("findings", [])
+    if finding_ids is not None:
+        wanted = set(finding_ids)
+        return [item["id"] for item in findings if item["id"] in wanted]
+    triaged = (triage or {}).get("findings", {})
+    done = {key for key, value in (confirmation or {}).get("findings", {}).items() if value.get("state") == "done"}
+    ranked = sorted(findings, key=lambda item: (-item.get("priority", 0), item["id"]))
+    chosen = [item["id"] for item in ranked
+              if (triaged.get(item["id"]) or {}).get("state") == "done"
+              and ((triaged[item["id"]].get("verdict") or {}).get("verdict")) in AUTO_VERDICTS
+              and is_testable(item) and item["id"] not in done]
+    return chosen[:AUTO_LIMIT]
+
+
+def _broker_call(path, method, route, body, headers, limit, timeout):
+    """One request to the broker. Returns (status, payload); payload is None unless status is 200."""
+    connection = UnixModelConnection(path, timeout)
+    try:
+        encoded = None if body is None else json.dumps(body, separators=(",", ":"))
+        connection.request(method, route, encoded, {"Content-Type": "application/json", **headers})
+        with connection.getresponse() as response:
+            status = response.status
+            content = response.read(limit + 1)
+        if status != 200:
+            return status, None
+        if len(content) > limit:
+            raise ValueError("Response exceeded the supported size")
+        return status, json.loads(content)
+    finally:
+        connection.close()
+
+
+def helper_connected(socket_path=None):
+    socket_path = socket_path or os.getenv("CODEVISOR_CLOUD_SOCKET")
+    if not socket_path:
+        return False
+    try:
+        status, payload = _broker_call(socket_path, "GET", "/confirm/status", None, {}, 1024, 5)
+    except (OSError, HTTPException, ValueError, RecursionError):
+        return False
+    return status == 200 and isinstance(payload, dict) and payload.get("connected") is True
+
+
+class _Run:
+    def __init__(self, folder, owner, provider, model, job, trigger):
+        self.folder, self.owner = Path(folder), owner
+        self.store = RevisionStore(self.folder.parent)
+        self.report_bytes = (self.folder / FINDINGS_NAME).read_bytes()
+        self.report = json.loads(self.report_bytes)
+        self.digest = sha256(self.report_bytes).hexdigest()
+        ids = {item["id"] for item in self.report.get("findings", [])}
+        saved = read_confirmation(self.folder, ids)
+        self.findings = dict(saved["findings"]) if saved and saved.get("report_digest") == self.digest else {}
+        self.job = {"state": "running", "provider": provider, "model": model, "job": job, "started": time.time(),
+                    "finished": None, "requested": 0, "done": 0, "failed": 0, "trigger": trigger}
+        self.helper = {"connected": False}
+        self.keep = False
+        self.php = None
+        self.previous_sandbox = {}
+
+    def record_transcript(self, ident, attempt, run_id, model, outcome):
+        """Save what this attempt ran (plan, scripts, payloads, requests) for the owner to check."""
+        transcript = outcome.get("transcript")
+        entry = {"attempt": attempt, "run_id": run_id, "model": model, "result": outcome["result"],
+                 "reason": outcome["reason"], "detail": str(outcome.get("rejection") or outcome.get("detail") or "")[:500],
+                 "evidence_path": outcome.get("evidence_path"),
+                 "transcript": transcript if isinstance(transcript, dict) else None}
+
+        def build(path):
+            found = read_transcripts(path.parent)
+            previous = found.get(ident) if isinstance(found.get(ident), dict) else {}
+            attempts = [item for item in previous.get("attempts", []) if isinstance(item, dict)] \
+                if attempt > 1 else []
+            found[ident] = {"updated": time.time(), "attempts": [*attempts, entry][-SPEC_ATTEMPTS:]}
+            document = {"schema": 1, "findings": found}
+            data = json.dumps(document, separators=(",", ":")).encode("utf-8")
+            # Oldest findings' transcripts go first when the file grows too large.
+            for oldest in sorted((key for key in found if key != ident), key=lambda key: found[key].get("updated", 0)):
+                if len(data) <= TRANSCRIPT_FILE_LIMIT:
+                    break
+                del found[oldest]
+                data = json.dumps(document, separators=(",", ":")).encode("utf-8")
+            return data if len(data) <= TRANSCRIPT_FILE_LIMIT else None
+
+        try:
+            self.store.update_private_artifact(self.folder.name, self.owner, TRANSCRIPT_NAME, build)
+        except (OSError, ValueError, PermissionError) as error:
+            log.warning("Could not save the test transcript (%s)", type(error).__name__)
+
+    def persist(self):
+        document = {"schema": 1, "report_digest": self.digest, "job": self.job, "helper": self.helper,
+                    "findings": self.findings}
+        with TemporaryDirectory(prefix=".confirm-stage-", dir=self.folder) as stage:
+            (Path(stage) / CONFIRM_NAME).write_text(json.dumps(document, separators=(",", ":")), encoding="utf-8")
+            return self.store.install_explorer_artifacts(
+                self.folder.name, self.owner, Path(stage), (CONFIRM_NAME,),
+                expected_artifacts={FINDINGS_NAME: self.report_bytes})
+
+    def save(self):
+        """False when the revision, its owner or the findings report changed under the job."""
+        try:
+            return self.persist()
+        except PermissionError:
+            return False
+        except (OSError, ValueError) as error:
+            log.warning("Could not save confirmation progress (%s)", type(error).__name__)
+            return False
+
+    def mark(self, ident, state, **fields):
+        self.findings[ident] = {"state": state, "result": None, "reason": None, "detail": "", "attempts": 0,
+                                "rejections": [], "spec": None, "environment": None, "observations": [],
+                                "evidence_path": None, "run_id": None, "duration_ms": None,
+                                "sandbox": None,
+                                "model": self.job["model"], "updated": time.time(), **fields}
+
+    def finish(self, ident, result, reason, detail="", **fields):
+        state = "failed" if result == "harness_error" or reason in ("spec_rejected", "provider_unavailable") \
+            else "done"
+        self.mark(ident, state, result=result, reason=reason, detail=detail[:500], **fields)
+        self.job["failed" if state == "failed" else "done"] += 1
+
+
+def confirm_findings(folder, owner, provider, model, finding_ids=None, trigger="auto", socket_path=None, php=None):
+    """Confirm selected findings one by one. Returns the final job state.
+
+    `php` is the operator's PHP version for a single finding started from Studio; it overrides the spec's.
+    """
+    folder = Path(folder)
+    if provider not in CONFIRM_PROVIDERS:
+        return "unsupported"
+    socket_path = socket_path or os.getenv("CODEVISOR_CLOUD_SOCKET")
+    if not RevisionStore(folder.parent).can_prepare_explorer(folder.name, owner):
+        return "stale"
+    try:
+        current = rq.get_current_job()
+        run = _Run(folder, owner, provider, model, current.id if current else confirm_job_id(folder.name), trigger)
+        triage = read_triage(folder, {item["id"] for item in run.report.get("findings", [])})
+    except (OSError, ValueError, KeyError):
+        return "stale"
+    selected = select_candidates(run.report, triage, {"findings": run.findings}, finding_ids)
+    if not selected:
+        return "done"
+    run.job["requested"] = len(selected)
+    run.keep = trigger == "manual" and finding_ids is not None and len(selected) == 1
+    run.php = php if run.keep and php in PHP_CHOICES else None
+    closed = read_closed_sandboxes(folder)
+    for ident in selected:
+        sandbox = (run.findings.get(ident) or {}).get("sandbox")
+        if isinstance(sandbox, dict) and sandbox.get("state") == "open" and sandbox.get("run_id") not in closed:
+            run.previous_sandbox[ident] = sandbox["run_id"]
+    for ident in selected:
+        run.mark(ident, "queued")
+    final = _execute(run, selected, socket_path, provider, model)
+    run.job.update(state=final, finished=time.time())
+    for ident in selected:
+        if run.findings[ident]["state"] in {"queued", "running"}:
+            run.findings[ident]["state"] = "skipped"
+    run.save()
+    return final
+
+
+def _wait_for_helper(socket_path, seconds):
+    deadline = time.monotonic() + seconds
+    while True:
+        if helper_connected(socket_path):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(HELPER_POLL, max(0.0, deadline - time.monotonic())))
+
+
+def _execute(run, selected, socket_path, provider, model):
+    if not socket_path:
+        for ident in selected:
+            run.finish(ident, "harness_error", "helper_unavailable", "The review broker is not reachable.")
+        return "done" if run.save() else "stale"
+    run.helper = {"connected": helper_connected(socket_path)}
+    if not run.save():
+        return "stale"
+    make = None
+    waited = False
+    for index, ident in enumerate(selected):
+        if not run.store.can_prepare_explorer(run.folder.name, run.owner):
+            return "stale"
+        finding = next(item for item in run.report["findings"] if item["id"] == ident)
+        reason = _local_reason(finding)
+        if reason is not None:
+            run.finish(ident, "not_testable", reason[0], reason[1])
+            if not run.save():
+                return "stale"
+            continue
+        upload = _upload_record(run.folder)
+        if isinstance(upload, str):
+            run.finish(ident, "not_testable", "digest_mismatch", upload)
+            if not run.save():
+                return "stale"
+            continue
+        run.helper = {"connected": helper_connected(socket_path)}
+        if not run.helper["connected"] and not waited:
+            # Studio may have just asked the connector to start the helper: give it one chance to link.
+            waited = True
+            run.helper = {"connected": _wait_for_helper(socket_path, HELPER_WAIT)}
+        if not run.helper["connected"]:
+            for rest in selected[index:]:
+                other = next(item for item in run.report["findings"] if item["id"] == rest)
+                local = _local_reason(other)
+                if local:
+                    run.finish(rest, "not_testable", *local)
+                else:
+                    run.finish(rest, "harness_error", "helper_unavailable",
+                               "No confirmation helper is connected on the workstation.")
+            return "done" if run.save() else "stale"
+        run.mark(ident, "running")
+        if not run.save():
+            return "stale"
+        if make is None:
+            try:
+                make = bundle_factory(run.folder, run.report)
+            except (OSError, ValueError, RecursionError) as error:
+                log.warning("Could not prepare confirmation bundles (%s)", type(error).__name__)
+                make = False
+        if _one(run, make, finding, upload, socket_path, provider, model) == "model_changed":
+            run.mark(ident, "skipped")
+            return "model_changed"
+        if not run.save():
+            return "stale"
+    return "done"
+
+
+def _local_reason(finding):
+    if not testable_entries(finding):
+        return "no_template", "No reachable entry of this finding has a test template."
+    if not oracles_for(finding):
+        return "no_oracle", "No oracle exists for this class of finding."
+    return None
+
+
+def _upload_record(folder):
+    """The retained upload's {"file", "sha256"} when it still matches the intake record, else a reason."""
+    try:
+        record_path = folder / UPLOAD_NAME
+        if record_path.is_symlink():
+            raise ValueError
+        record = json.loads(record_path.read_bytes())
+        if not isinstance(record, dict) or record.get("schema") != 1 \
+                or not ARCHIVE_NAME.fullmatch(str(record.get("file"))) \
+                or not SHA256.fullmatch(str(record.get("sha256"))):
+            raise ValueError
+        path = folder / record["file"]
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_UPLOAD_BYTES:
+            raise ValueError
+        digest = sha256()
+        with path.open("rb") as handle:
+            while block := handle.read(1 << 20):
+                digest.update(block)
+    except (OSError, ValueError, TypeError):
+        return "The retained upload record is missing or unreadable."
+    if digest.hexdigest() != record["sha256"]:
+        return "The retained upload no longer matches its intake digest."
+    return {"file": record["file"], "sha256": record["sha256"]}
+
+
+def _one(run, make, finding, upload, socket_path, provider, model):
+    ident = finding["id"]
+    started = time.monotonic()
+    if not make:
+        run.finish(ident, "harness_error", "invalid_response", "The finding's source bundle could not be built.")
+        return "failed"
+    try:
+        bundle = make(ident)
+    except (KeyError, OSError, ValueError, RecursionError):
+        run.finish(ident, "harness_error", "invalid_response", "The finding's source bundle could not be built.")
+        return "failed"
+    digest = finding_digest(finding)
+    previous = run.previous_sandbox.pop(ident, None)
+    if previous:
+        # A new test replaces this finding's record, and with it the only link to the earlier open sandbox.
+        if close_sandbox(socket_path, previous) == "closed":
+            try:
+                mark_sandbox_closed(run.store, run.folder.name, run.owner, previous)
+            except (OSError, ValueError, PermissionError):
+                pass
+    rejections, spec, spec_model = [], None, None
+    for attempt in range(1, SPEC_ATTEMPTS + 1):
+        status, payload = _call(socket_path, "POST", f"/spec/{provider}",
+                                {"request": spec_request(finding, bundle, rejections)},
+                                {"X-Codevisor-Model": model}, SPEC_MAX_RESPONSE, SPEC_TIMEOUT + 60, busy_wait=SPEC_TIMEOUT)
+        if status == 409:
+            return "model_changed"
+        if status == 503:
+            run.finish(ident, "harness_error", "busy", "Claude was busy with another request; run the test again.",
+                       attempts=attempt, rejections=rejections, duration_ms=_elapsed(started))
+            return "failed"
+        if status != 200 or not isinstance(payload, dict):
+            run.finish(ident, "not_testable", "provider_unavailable",
+                       "The selected Claude helper could not write a spec.",
+                       attempts=attempt, rejections=rejections, duration_ms=_elapsed(started))
+            return "failed"
+        spec, spec_model = payload.get("spec"), payload.get("model") if isinstance(payload.get("model"), str) else model
+        problem = payload.get("rejection") if spec is None else validate_spec(spec, digest)
+        if problem is None and not isinstance(spec, dict):
+            problem = "The spec must be a JSON object."
+        if problem is None:
+            request = {"run_id": uuid.uuid4().hex, "revision": run.folder.name, "archive": upload["file"],
+                       "archive_sha256": upload["sha256"], "finding": digest, "spec": spec}
+            if run.keep:
+                # The owner pressed Run dynamic test on this one finding: keep the sandbox open until End.
+                request["keep"] = True
+            if run.php:
+                request["php"] = run.php
+            problem = validate_run_request(request)
+        if problem is not None:
+            rejections.append(str(problem)[:200] if isinstance(problem, str) else "The spec was rejected.")
+            # Nothing ran, but the owner can still see what Claude proposed and why it was refused.
+            written = payload.get("spec")
+            shown = written if len(json.dumps(written, default=str)) <= 64 * 1024 else "(too large to keep)"
+            run.record_transcript(ident, attempt, None, spec_model, {
+                "result": "not_testable", "reason": "spec_rejected", "rejection": rejections[-1],
+                "transcript": {"spec": shown}})
+            spec = None
+            continue
+        outcome = _run(socket_path, request)
+        retry = (outcome["result"], outcome["reason"]) in {("not_testable", "spec_rejected"),
+                                                           ("not_reproduced", "compare_silent")}
+        # A fatal error may be the PHP version's: let Claude choose another one, unless the operator chose it.
+        retry = retry or (outcome["reason"] == "plugin_crashed" and not run.php)
+        run.record_transcript(ident, attempt, request["run_id"], spec_model, outcome)
+        if retry and attempt < SPEC_ATTEMPTS:
+            if (outcome.get("sandbox") or {}).get("state") == "open":
+                # A retried attempt's kept sandbox is not the one the owner will look at: end it at once.
+                close_sandbox(socket_path, request["run_id"])
+            feedback = outcome["detail"] or "The helper rejected the spec."
+            if outcome["reason"] == "plugin_crashed":
+                feedback = "On PHP %s: %s" % ((outcome.get("environment") or {}).get("php") or "?", feedback)
+            rejections.append(feedback[:LIMITS["reason"]])
+            continue
+        sandbox = outcome.get("sandbox")
+        if isinstance(sandbox, dict) and sandbox.get("state") == "open":
+            sandbox = {**sandbox, "run_id": request["run_id"]}
+        run.finish(ident, outcome["result"], outcome["reason"], outcome["detail"], attempts=attempt,
+                   rejections=rejections, spec=spec, environment=outcome["environment"],
+                   observations=outcome["observations"], evidence_path=outcome["evidence_path"],
+                   run_id=request["run_id"], model=spec_model, sandbox=sandbox,
+                   duration_ms=outcome["duration_ms"] if outcome["duration_ms"] is not None else _elapsed(started))
+        return "done"
+    run.finish(ident, "not_testable", "spec_rejected", rejections[-1] if rejections else "",
+               attempts=SPEC_ATTEMPTS, rejections=rejections, model=spec_model,
+               duration_ms=_elapsed(started))
+    return "failed"
+
+
+def _elapsed(started):
+    return int((time.monotonic() - started) * 1000)
+
+
+def _call(socket_path, method, route, body, headers, limit, timeout, busy_wait=0):
+    """Broker request; a busy (503) broker is retried for up to busy_wait seconds, the time its holder may take.
+
+    Transport failures return status 0 (timeout: -1).
+    """
+    deadline = time.monotonic() + busy_wait
+    while True:
+        try:
+            status, payload = _broker_call(socket_path, method, route, body, headers, limit, timeout)
+        except TimeoutError:
+            return -1, None
+        except (OSError, HTTPException, ValueError, RecursionError):
+            return 0, None
+        if status != 503 or time.monotonic() >= deadline:
+            return status, payload
+        time.sleep(RETRY_DELAY)
+
+
+def _failure(result, reason, detail):
+    return {"result": result, "reason": reason, "detail": detail, "environment": None, "observations": [],
+            "evidence_path": None, "duration_ms": None, "transcript": None, "sandbox": None}
+
+
+def _run(socket_path, request):
+    status, payload = _call(socket_path, "POST", "/confirm/run", request, {}, CONFIRM_MAX_RESPONSE,
+                            CONFIRM_TIMEOUT + 60, busy_wait=CONFIRM_TIMEOUT)
+    if status == 200:
+        try:
+            return make_result_dict(validate_result(payload, request["run_id"]))
+        except (ValueError, TypeError, KeyError, RecursionError):
+            return _failure("harness_error", "invalid_response", "The helper returned an invalid result.")
+    if status == -1:
+        return _failure("harness_error", "timeout", "The confirmation run did not finish in time.")
+    if status == 404 or status == 0:
+        return _failure("harness_error", "helper_unavailable", "The confirmation helper is not connected.")
+    if status == 503:
+        return _failure("harness_error", "busy", "The confirmation helper is busy with another run.")
+    if status == 400:
+        return _failure("harness_error", "invalid_response", "The confirmation request was refused.")
+    return _failure("harness_error", "sandbox_failed", "The confirmation helper failed.")
+
+
+def make_result_dict(result):
+    value = {key: result[key] for key in ("result", "reason", "detail", "environment", "observations",
+                                           "evidence_path", "duration_ms")}
+    value["transcript"] = result.get("transcript")
+    value["sandbox"] = result.get("sandbox")
+    return value
+
+
+def close_sandbox(socket_path, run_id):
+    """Ask the workstation helper to remove a kept sandbox: "closed", "busy", "unavailable" or "failed"."""
+    if not socket_path:
+        return "unavailable"
+    status, payload = _call(socket_path, "POST", "/confirm/close", {"run_id": run_id}, {}, 1024, 240)
+    if status == 200 and isinstance(payload, dict) and payload.get("closed") is True:
+        return "closed"
+    if status == 503:
+        return "busy"
+    if status in (0, 404):
+        return "unavailable"
+    return "failed"
+
+
+def read_query_log(socket_path, run_id, search):
+    """A kept sandbox's query log through the broker: ("ok", {"log", "matched", "shown"}), ("missing", None),
+    ("unavailable", None) or ("failed", None)."""
+    if not socket_path:
+        return "unavailable", None
+    status, payload = _call(socket_path, "POST", "/confirm/query-log", {"run_id": run_id, "search": search}, {},
+                            CONFIRM_MAX_RESPONSE, 120)
+    if status in (0, 404):
+        return "unavailable", None
+    if status != 200 or not isinstance(payload, dict) or not isinstance(payload.get("log"), str):
+        return "failed", None
+    if payload.get("found") is not True:
+        return "missing", None
+    return "ok", payload
+
+
+def read_transcripts(folder):
+    """{finding id: {"run_id", "attempts": [...]}} or {}."""
+    try:
+        path = Path(folder) / TRANSCRIPT_NAME
+        if path.is_symlink():
+            return {}
+        document = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(document, dict) or document.get("schema") != 1 or not isinstance(document.get("findings"), dict):
+        return {}
+    return document["findings"]
+
+
+def read_closed_sandboxes(folder):
+    """Run ids whose kept sandbox the owner ended."""
+    try:
+        path = Path(folder) / SANDBOXES_NAME
+        if path.is_symlink():
+            return set()
+        document = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return set()
+    closed = document.get("closed") if isinstance(document, dict) else None
+    return {item for item in closed if isinstance(item, str)} if isinstance(closed, list) else set()
+
+
+def mark_sandbox_closed(store, name, owner, run_id):
+    def build(path):
+        closed = read_closed_sandboxes(path.parent)
+        if run_id in closed:
+            return None
+        ordered = sorted(closed | {run_id})[-500:]
+        return json.dumps({"schema": 1, "closed": ordered}, separators=(",", ":")).encode("utf-8")
+    store.update_private_artifact(name, owner, SANDBOXES_NAME, build)
+
+
+def confirmation_active(connection, name):
+    try:
+        return rq.job.Job.fetch(confirm_job_id(name), connection=connection).get_status() in ACTIVE_JOBS
+    except rq.exceptions.NoSuchJobError:
+        return False
+
+
+def enqueue_confirmation(folder, owner, provider, model, *, connection=None, queue=None, finding_ids=None,
+                         trigger="auto", php=None):
+    """Queue one confirmation job on the low queue. False when one is active, nothing qualifies or on error."""
+    folder = Path(folder)
+    if provider not in CONFIRM_PROVIDERS:
+        return False
+    parent = rq.get_current_job()
+    connection = connection or (parent.connection if parent else None)
+    if connection is None and queue is None:
+        return False
+    queue = queue or rq.Queue("low", connection=connection)
+    try:
+        report = json.loads((folder / FINDINGS_NAME).read_bytes())
+        ids = {item["id"] for item in report.get("findings", [])}
+        selected = select_candidates(report, read_triage(folder, ids), read_confirmation(folder, ids),
+                                     finding_ids)
+        if not selected or confirmation_active(queue.connection, folder.name):
+            return False
+        queue.enqueue_call(
+            confirm_findings, args=(str(folder), owner, provider, model, finding_ids, trigger),
+            kwargs={"php": php} if php else None,
+            job_id=confirm_job_id(folder.name), timeout=len(selected) * PER_FINDING_SECONDS + 300,
+            result_ttl=86400, failure_ttl=86400)
+    except (RedisError, OSError, ValueError, KeyError):
+        log.warning("Could not confirm confirmation enqueue")
+        return False
+    return True

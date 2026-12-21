@@ -7,7 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from Backend import extract_files
+from codevisor.pipeline.backend import extract_files
 
 SAMPLE = "<?php\nfunction twice($n) { return $n + $n; }\necho twice(2);\n"
 

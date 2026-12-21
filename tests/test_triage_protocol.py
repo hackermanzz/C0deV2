@@ -4,7 +4,7 @@ import copy
 import json
 import unittest
 
-import triage_protocol as tp
+from codevisor.review import triage_protocol as tp
 
 FID = "F" + "0123456789abcdef"
 BUNDLE = {
@@ -63,8 +63,8 @@ class TriageProtocolTests(unittest.TestCase):
         self.assertIn("20", tp.TRIAGE_SYSTEM)
 
     def test_every_prose_prompt_asks_for_simplified_technical_english(self):
-        import confirm_protocol
-        import summary_protocol
+        from codevisor.sandbox import confirm_protocol
+        from codevisor.review import summary_protocol
         self.assertIn("ASD-STE100", tp.WRITING_STYLE)
         for prompt in (tp.TRIAGE_SYSTEM, summary_protocol.SUMMARY_SYSTEM, confirm_protocol.SPEC_SYSTEM):
             self.assertTrue(prompt.endswith(tp.WRITING_STYLE))

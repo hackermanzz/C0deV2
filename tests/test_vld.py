@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import vld
+from codevisor.analysis import vld
 
 
 VALID_DUMP = "Finding entry points\nfilename: input.php\nnumber of ops: 0\n"

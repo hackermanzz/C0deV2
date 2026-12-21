@@ -13,11 +13,11 @@ from unittest import TestCase
 from unittest.mock import patch
 from zipfile import ZipFile
 
-import Backend
-import confirm_protocol as cp
-import finding_confirm
-from explorer_artifacts import FINDINGS_NAME
-from finding_confirm import (confirm_findings, enqueue_confirmation, helper_connected, read_confirmation,
+from codevisor.pipeline import backend
+from codevisor.sandbox import confirm_protocol as cp
+from codevisor.sandbox import finding_confirm
+from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME
+from codevisor.sandbox.finding_confirm import (confirm_findings, enqueue_confirmation, helper_connected, read_confirmation,
                              select_candidates)
 
 PLUGIN = """<?php
@@ -120,7 +120,7 @@ class ConfirmJobTests(TestCase):
         archive = folder / "plugin.zip"
         with ZipFile(archive, "w") as bundle:
             bundle.writestr("plugin.php", PLUGIN)
-        Backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
+        backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
         self.folder = folder
         self.report = json.loads((folder / FINDINGS_NAME).read_bytes())
         self.ids = [item["id"] for item in sorted(self.report["findings"], key=lambda f: (-f["priority"], f["id"]))]
@@ -518,9 +518,9 @@ class ConfirmJobTests(TestCase):
         self.assertFalse(enqueue_confirmation(self.folder, self.owner, "claude_code", "m"))
 
     def test_triage_completion_queues_auto_confirmation(self):
-        import finding_triage
-        with patch("finding_confirm.enqueue_confirmation") as enqueue:
+        from codevisor.review import finding_triage
+        with patch("codevisor.sandbox.finding_confirm.enqueue_confirmation") as enqueue:
             finding_triage._start_confirmation(self.folder, self.owner, "claude_code", "m")
             enqueue.assert_called_once_with(self.folder, self.owner, "claude_code", "m", trigger="auto")
-        with patch("finding_confirm.enqueue_confirmation", side_effect=RuntimeError("boom")):
+        with patch("codevisor.sandbox.finding_confirm.enqueue_confirmation", side_effect=RuntimeError("boom")):
             finding_triage._start_confirmation(self.folder, self.owner, "claude_code", "m")

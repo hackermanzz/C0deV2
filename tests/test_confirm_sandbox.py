@@ -1,7 +1,7 @@
 import json
 import unittest
 
-import confirm_sandbox as cs
+from codevisor.sandbox import confirm_sandbox as cs
 
 
 class FakeDocker:

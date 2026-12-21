@@ -1,7 +1,7 @@
 import unittest
 
-import confirm_oracles as oracles
-import confirm_protocol
+from codevisor.sandbox import confirm_oracles as oracles
+from codevisor.sandbox import confirm_protocol
 
 MARKER = "cvm0123456789abcdef"
 CONTROL = "cvmfedcba9876543210"

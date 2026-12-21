@@ -10,9 +10,9 @@ from zipfile import ZipFile
 
 from lxml import html
 
-import Backend
-from app import app
-from explorer_artifacts import FINDINGS_NAME, prepare_explorer
+from codevisor.pipeline import backend
+from codevisor.web.app import app
+from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME, prepare_explorer
 
 PLUGIN = """<?php
 add_action('wp_ajax_nopriv_cv_search', 'cv_search');
@@ -60,7 +60,7 @@ class FindingsIntegrationTests(TestCase):
         with ZipFile(archive, "w") as bundle:
             bundle.writestr("plugin.php", PLUGIN)
             bundle.writestr("includes/safe.php", SAFE)
-        Backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode=mode)
+        backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode=mode)
         return folder
 
     def page(self, url, client=None):
@@ -77,7 +77,7 @@ class FindingsIntegrationTests(TestCase):
     def test_both_render_modes_publish_findings_before_the_owner_marker(self):
         for mode in ("studio", "classic"):
             with self.subTest(mode=mode):
-                with patch("Backend.publish_owner", side_effect=lambda folder, owner: self.assertTrue(
+                with patch("codevisor.pipeline.backend.publish_owner", side_effect=lambda folder, owner: self.assertTrue(
                         (folder / FINDINGS_NAME).is_file())) as publish:
                     folder = self.publish(mode, mode)
                 publish.assert_called_once()
@@ -200,16 +200,16 @@ class FindingsIntegrationTests(TestCase):
         before = self.report(folder)["findings"]
         prepare_explorer(folder, self.owner, True)
         self.assertEqual(self.report(folder)["findings"], before)
-        with patch("explorer_artifacts.run_scan", side_effect=RuntimeError("boom")), self.assertLogs(
-                "explorer_artifacts", "WARNING"):
+        with patch("codevisor.pipeline.explorer_artifacts.run_scan", side_effect=RuntimeError("boom")), self.assertLogs(
+                "codevisor.pipeline.explorer_artifacts", "WARNING"):
             prepare_explorer(folder, self.owner, True)
         self.assertEqual(self.report(folder)["state"], "failed")
         self.assertIsNone(prepare_explorer(folder, "someone-else", True))
 
     def test_scan_failure_never_fails_the_revision(self):
         secret = "SELECT secret FROM $_GET['private']"
-        with patch("explorer_artifacts.run_scan", side_effect=RuntimeError(secret)):
-            with self.assertLogs("explorer_artifacts", "WARNING") as logs:
+        with patch("codevisor.pipeline.explorer_artifacts.run_scan", side_effect=RuntimeError(secret)):
+            with self.assertLogs("codevisor.pipeline.explorer_artifacts", "WARNING") as logs:
                 folder = self.publish()
         self.assertTrue((folder / ".owner").is_file())
         self.assertNotIn(secret, "\n".join(logs.output))
@@ -227,29 +227,29 @@ class FindingsIntegrationTests(TestCase):
         folder.mkdir()
         source = folder / "plugin.php"
         source.write_text(PLUGIN)
-        real = Backend.write_explorer_artifacts
+        real = backend.write_explorer_artifacts
 
         def tamper(destination, model, *args, **kwargs):
             (Path(destination) / "plugin.php").write_text(PLUGIN + "// changed\n")
             return real(destination, model, *args, **kwargs)
 
-        with patch("Backend.write_explorer_artifacts", side_effect=tamper):
-            Backend.resubmit_file(str(source), owner=self.owner, review_provider="off", render_mode="studio")
+        with patch("codevisor.pipeline.backend.write_explorer_artifacts", side_effect=tamper):
+            backend.resubmit_file(str(source), owner=self.owner, review_provider="off", render_mode="studio")
         report = self.report(folder)
         self.assertEqual((report["state"], report["skipped_files"], report["findings"]), ("ready", 1, []))
         self.assertTrue(any("digest" in text for text in report["limitations"]))
 
     def test_claude_selection_enqueues_triage_after_publication(self):
-        import app as flask_app
+        from codevisor.web import app as flask_app
         data = PLUGIN.encode()
         for provider, expected in (("claude_code", 1), ("local", 0), ("off", 0)):
             with self.subTest(provider=provider):
                 revision_id, source = flask_app.revision_store().submit(
                     provider + ".php", self.owner, len(data), lambda path: path.write_bytes(data),
                     lambda job_id, source: (job_id, source))
-                with patch("Backend.enqueue_triage") as enqueue:
+                with patch("codevisor.pipeline.backend.enqueue_triage") as enqueue:
                     enqueue.side_effect = lambda folder, *args: self.assertTrue((folder / ".owner").is_file())
-                    Backend.resubmit_file(str(source), owner=self.owner, revision_id=revision_id,
+                    backend.resubmit_file(str(source), owner=self.owner, revision_id=revision_id,
                                           review_provider=provider, review_model="claude-test", render_mode="studio")
                 self.assertEqual(enqueue.call_count, expected)
                 if expected:
@@ -259,7 +259,7 @@ class FindingsIntegrationTests(TestCase):
 
 from unittest.mock import MagicMock  # noqa: E402
 
-from finding_triage import TRIAGE_NAME  # noqa: E402
+from codevisor.review.finding_triage import TRIAGE_NAME  # noqa: E402
 from tests.test_finding_triage import PLUGIN as MANY  # noqa: E402
 
 CONNECTED = [{"id": "claude_code", "label": "Claude (Claude Code)", "model": "claude-test"}]
@@ -290,7 +290,7 @@ class TriageViewTests(TestCase):
         archive = folder / "plugin.zip"
         with ZipFile(archive, "w") as bundle:
             bundle.writestr("plugin.php", MANY)
-        Backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
+        backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
         self.folder = folder
         report = json.loads((folder / FINDINGS_NAME).read_bytes())
         self.ids = [item["id"] for item in report["findings"]]
@@ -353,7 +353,7 @@ class TriageViewTests(TestCase):
         self.assertEqual(self.client.get(base + "bogus").status_code, 404)
 
     def test_detail_and_evidence_links_open_exact_lines(self):
-        with patch("app.claude_connected", return_value=CONNECTED):
+        with patch("codevisor.web.app.claude_connected", return_value=CONNECTED):
             detail = self.page(f"/studio/wp?view=findings&finding={self.ids[4]}")
         text = detail.xpath("string(//*[@id='finding-detail'])")
         for fragment in ("summary for likely_true_positive", "claude-test", "a reason", "cited",
@@ -378,10 +378,10 @@ class TriageViewTests(TestCase):
 
     def test_triage_post_and_status_are_owner_only_and_token_checked(self):
         url = "/studio/wp/triage"
-        with patch("app.claude_connected", return_value=[]):
+        with patch("codevisor.web.app.claude_connected", return_value=[]):
             self.assertEqual(self.client.post(url, data={"request_token": TOKEN}).status_code, 409)
         queue = MagicMock(return_value=True)
-        with patch("app.claude_connected", return_value=CONNECTED), patch("app.enqueue_triage", queue):
+        with patch("codevisor.web.app.claude_connected", return_value=CONNECTED), patch("codevisor.web.app.enqueue_triage", queue):
             self.assertEqual(self.client.post(url, data={"scope": "top"}).status_code, 403)
             self.assertEqual(self.client.post(url, data={"scope": "top", "request_token": "x" * 64}).status_code, 403)
             other = self.session("someone-else")
@@ -404,7 +404,7 @@ class TriageViewTests(TestCase):
             self.assertEqual(queue.call_count, calls)
             queue.return_value = False
             self.assertEqual(self.client.post(url, data={"scope": "top", "request_token": TOKEN}).status_code, 409)
-        with patch("app.triage_active", return_value=False):
+        with patch("codevisor.web.app.triage_active", return_value=False):
             status = self.client.get(url + "/status")
             self.assertEqual(status.json["state"], "done")
             self.assertEqual((status.json["requested"], status.json["done"]), (4, 2))
@@ -413,29 +413,29 @@ class TriageViewTests(TestCase):
 
     def test_progress_panel_while_a_job_runs(self):
         self.write_triage({self.ids[1]: record("needs_human")}, state="running")
-        with patch("app.triage_active", return_value=True), patch("app.claude_connected", return_value=CONNECTED):
+        with patch("codevisor.web.app.triage_active", return_value=True), patch("codevisor.web.app.claude_connected", return_value=CONNECTED):
             self.assertEqual(self.client.get("/studio/wp/triage/status").json["state"], "running")
             page = self.page("/studio/wp?view=findings")
             panel = page.xpath("//*[@data-triage-status]")[0]
             self.assertIn("Claude is checking 3 of 4", panel.text_content())
             self.assertTrue(panel.get("data-triage-status").endswith("/studio/wp/triage/status"))
             self.assertTrue(page.xpath("//button[@name='scope' and @disabled]"))
-        with patch("app.triage_active", return_value=False):
+        with patch("codevisor.web.app.triage_active", return_value=False):
             self.assertEqual(self.client.get("/studio/wp/triage/status").json["state"], "interrupted")
             self.assertFalse(self.page("/studio/wp?view=findings").xpath("//*[@data-triage-status]"))
 
     def test_actions_follow_provider_connection(self):
-        with patch("app.claude_connected", return_value=[]), patch("app.triage_active", return_value=False):
+        with patch("codevisor.web.app.claude_connected", return_value=[]), patch("codevisor.web.app.triage_active", return_value=False):
             page = self.page("/studio/wp?view=findings")
             self.assertFalse(page.xpath("//form[@class='triage-actions']"))
             self.assertIn("Claude is not connected", page.text_content())
-        with patch("app.claude_connected", return_value=CONNECTED), patch("app.triage_active", return_value=False):
+        with patch("codevisor.web.app.claude_connected", return_value=CONNECTED), patch("codevisor.web.app.triage_active", return_value=False):
             page = self.page("/studio/wp?view=findings")
             self.assertTrue(page.xpath("//form[@class='triage-actions']//button[@value='top']"))
             self.assertIn("sent to Anthropic", page.xpath("string(//form[@class='triage-actions'])"))
 
     def write_summary(self, state="done", **fields):
-        from finding_summary import SUMMARY_NAME
+        from codevisor.review.finding_summary import SUMMARY_NAME
         report_bytes = (self.folder / FINDINGS_NAME).read_bytes()
         document = {"schema": 1, "report_digest": __import__("hashlib").sha256(report_bytes).hexdigest(),
                     "state": state, "provider": "claude_code", "model": "claude-test", "created": 0, "finished": 0,
@@ -445,7 +445,7 @@ class TriageViewTests(TestCase):
     def test_summary_panel_shows_scanner_counts_and_model_text(self):
         report = json.loads((self.folder / FINDINGS_NAME).read_bytes())
         by = report["counts"]["by_severity"]
-        with patch("app.claude_connected", return_value=[]), patch("app.summary_active", return_value=False):
+        with patch("codevisor.web.app.claude_connected", return_value=[]), patch("codevisor.web.app.summary_active", return_value=False):
             page = self.page("/studio/wp?view=findings")
             counts = page.xpath("string(//p[@class='summary-counts'])")
             self.assertIn(str(len(self.ids)), counts)
@@ -464,38 +464,38 @@ class TriageViewTests(TestCase):
             self.assertEqual(len(links), 2)
             self.assertIn("finding=" + self.ids[0], links[0])
             self.assertEqual(self.client.get(links[0]).status_code, 200)
-        with patch("app.claude_connected", return_value=CONNECTED), patch("app.summary_active", return_value=False):
+        with patch("codevisor.web.app.claude_connected", return_value=CONNECTED), patch("codevisor.web.app.summary_active", return_value=False):
             page = self.page("/studio/wp?view=findings")
             self.assertIn("Rewrite the summary", page.xpath("string(//form[@class='summary-actions'])"))
             self.assertIn("not source code", page.xpath("string(//form[@class='summary-actions'])"))
 
     def test_summary_states_failed_running_and_stale(self):
-        with patch("app.claude_connected", return_value=CONNECTED):
+        with patch("codevisor.web.app.claude_connected", return_value=CONNECTED):
             self.write_summary("failed", error_code="timeout")
-            with patch("app.summary_active", return_value=False):
+            with patch("codevisor.web.app.summary_active", return_value=False):
                 text = self.page("/studio/wp?view=findings").xpath("string(//section[@class='findings-summary'])")
                 self.assertIn("could not be written (it took too long)", text)
                 self.assertIn("Write a summary with Claude", text)
-            with patch("app.summary_active", return_value=True):
+            with patch("codevisor.web.app.summary_active", return_value=True):
                 page = self.page("/studio/wp?view=findings")
                 self.assertTrue(page.xpath("//*[@data-summary-status]"))
                 self.assertTrue(page.xpath("//form[@class='summary-actions']//button[@disabled]"))
             self.write_summary("running")
-            with patch("app.summary_active", return_value=False):
+            with patch("codevisor.web.app.summary_active", return_value=False):
                 self.assertIn("could not be written",
                               self.page("/studio/wp?view=findings").xpath("string(//section[@class='findings-summary'])"))
             self.write_summary(summary={"overview": "Old text", "next_step": "", "issues": []})
             (self.folder / FINDINGS_NAME).write_bytes((self.folder / FINDINGS_NAME).read_bytes() + b" ")
-            with patch("app.summary_active", return_value=False):
+            with patch("codevisor.web.app.summary_active", return_value=False):
                 text = self.page("/studio/wp?view=findings").xpath("string(//section[@class='findings-summary'])")
                 self.assertNotIn("Old text", text)
 
     def test_summary_post_and_status_are_owner_only_and_token_checked(self):
         url = "/studio/wp/summary"
-        with patch("app.claude_connected", return_value=[]):
+        with patch("codevisor.web.app.claude_connected", return_value=[]):
             self.assertEqual(self.client.post(url, data={"request_token": TOKEN}).status_code, 409)
         queue = MagicMock(return_value=True)
-        with patch("app.claude_connected", return_value=CONNECTED), patch("app.enqueue_summary", queue):
+        with patch("codevisor.web.app.claude_connected", return_value=CONNECTED), patch("codevisor.web.app.enqueue_summary", queue):
             self.assertEqual(self.client.post(url).status_code, 403)
             self.assertEqual(self.client.post(url, data={"request_token": "x" * 64}).status_code, 403)
             self.assertEqual(self.session("someone-else").post(url, data={"request_token": TOKEN}).status_code, 403)
@@ -509,13 +509,13 @@ class TriageViewTests(TestCase):
             self.assertEqual(self.client.post(url, data={"request_token": TOKEN}).status_code, 409)
         opus = CONNECTED + [{"id": "claude_code_opus", "label": "Claude Opus (Claude Code)", "model": "claude-opus-test"}]
         queue = MagicMock(return_value=True)
-        with patch("app.claude_connected", return_value=opus), patch("app.enqueue_summary", queue):
+        with patch("codevisor.web.app.claude_connected", return_value=opus), patch("codevisor.web.app.enqueue_summary", queue):
             self.client.post(url, data={"request_token": TOKEN, "provider": "claude_code_opus"})
             self.assertEqual(queue.call_args.args[2:4], ("claude_code_opus", "claude-opus-test"))
             page = self.page("/studio/wp?view=findings")
             self.assertEqual(len(page.xpath("//form[@class='summary-actions']//select/option")), 2)
             self.assertEqual(len(page.xpath("//form[@class='triage-actions']//select/option")), 2)
-        with patch("app.summary_active", return_value=False):
+        with patch("codevisor.web.app.summary_active", return_value=False):
             self.assertEqual(self.client.get(url + "/status").json["state"], "none")
             self.assertEqual(self.session("someone-else").get(url + "/status").status_code, 403)
             self.assertEqual(app.test_client().get(url + "/status").status_code, 403)
@@ -524,7 +524,7 @@ class TriageViewTests(TestCase):
         url = "/studio/wp/triage"
         opus = CONNECTED + [{"id": "claude_code_opus", "label": "Claude Opus (Claude Code)", "model": "claude-opus-test"}]
         queue = MagicMock(return_value=True)
-        with patch("app.claude_connected", return_value=opus), patch("app.enqueue_triage", queue):
+        with patch("codevisor.web.app.claude_connected", return_value=opus), patch("codevisor.web.app.enqueue_triage", queue):
             self.client.post(url, data={"scope": "top", "provider": "claude_code_opus", "request_token": TOKEN})
             self.assertEqual(queue.call_args.args[2:4], ("claude_code_opus", "claude-opus-test"))
             self.assertEqual(self.client.post(url, data={"scope": "top", "provider": "bogus", "request_token": TOKEN}).status_code, 409)
@@ -549,7 +549,7 @@ class TriageViewTests(TestCase):
     def test_picker_shows_claude_option_and_disclosure(self):
         disconnected = [{"id": "off", "label": "Static", "model": "Static"},
                         {"id": "claude_code", "label": "Claude (Claude Code)", "model": None}]
-        with patch("app.provider_options", return_value=disconnected):
+        with patch("codevisor.web.app.provider_options", return_value=disconnected):
             page = html.fromstring(self.client.get("/").data)
             option = page.xpath("//option[@value='claude_code']")[0]
             self.assertIn("disabled", option.attrib)
@@ -558,7 +558,7 @@ class TriageViewTests(TestCase):
             self.assertEqual(page.xpath("//details[@data-claude-status]/@data-claude-status")[0],
                              "/review-models/claude_code")
         connected = [{"id": "claude_code", "label": "Claude (Claude Code)", "model": "claude-test"}]
-        with patch("app.provider_options", return_value=connected), patch.dict("os.environ", {"CODEVISOR_CLOUD_SOCKET": "x"}):
+        with patch("codevisor.web.app.provider_options", return_value=connected), patch.dict("os.environ", {"CODEVISOR_CLOUD_SOCKET": "x"}):
             page = html.fromstring(self.client.get("/").data)
             option = page.xpath("//option[@value='claude_code']")[0]
             self.assertNotIn("disabled", option.attrib)

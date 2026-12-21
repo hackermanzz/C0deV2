@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import triage_bundle
-import vuln_scan
+from codevisor.review import triage_bundle
+from codevisor.analysis import vuln_scan
 
 HANDLER = b"""<?php
 add_action('wp_ajax_nopriv_demo_search', 'demo_search');

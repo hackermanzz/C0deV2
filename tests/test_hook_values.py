@@ -7,7 +7,7 @@ third-party code is included. Sources are only parsed, never executed.
 
 import unittest
 
-import entry_points
+from codevisor.analysis import entry_points
 
 REGISTRY = b"""<?php
 class Demo_Ajax {

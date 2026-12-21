@@ -7,9 +7,9 @@ from threading import Thread
 from unittest import TestCase
 from unittest.mock import patch
 
-from automatic_review import _unix_json, provider_options
-from review_broker import ReviewBroker, configured_providers
-from codex_link import CodexLink, send_request
+from codevisor.review.automatic_review import _unix_json, provider_options
+from codevisor.review.review_broker import ReviewBroker, configured_providers
+from codevisor.review.codex_link import CodexLink, send_request
 
 
 FACTS = [{"id": 1, "kind": "input", "category": "headers", "rule": "server_header"},
@@ -27,7 +27,7 @@ class ReviewBrokerTests(TestCase):
             def request(payload, **kwargs):
                 return send_request(payload, address=address, **kwargs)
 
-            with CodexLink("codex-fixture", address) as host, patch("review_broker.send_request", request), \
+            with CodexLink("codex-fixture", address) as host, patch("codevisor.review.review_broker.send_request", request), \
                     ReviewBroker(path) as broker, patch.dict("os.environ", {
                 "CODEVISOR_CLOUD_SOCKET": path,
                 "ANTHROPIC_API_KEY": "fixture-anthropic", "CODEVISOR_CLAUDE_MODEL": "claude-fixture",
@@ -43,7 +43,7 @@ class ReviewBrokerTests(TestCase):
                     output = json.dumps(RESPONSE)
                     claude = {"content": [{"type": "text", "text": output}]}
                     with patch.object(host, "exchange", return_value=RESPONSE) as exchange, \
-                            patch("review_broker._post", return_value=claude) as outbound:
+                            patch("codevisor.review.review_broker._post", return_value=claude) as outbound:
                         for provider in ("codex", "claude"):
                             self.assertEqual(_unix_json(path, f"/review/{provider}", FACTS), RESPONSE)
                         with self.assertRaises(ValueError):
@@ -67,7 +67,7 @@ class ReviewBrokerTests(TestCase):
                     runner.join()
 
     def test_disconnected_host_never_falls_back_to_an_openai_key(self):
-        with patch("review_broker.send_request", side_effect=ConnectionRefusedError), patch.dict("os.environ", {
+        with patch("codevisor.review.review_broker.send_request", side_effect=ConnectionRefusedError), patch.dict("os.environ", {
             "OPENAI_API_KEY": "unused-test-key", "CODEVISOR_CODEX_MODEL": "unused-model",
         }):
             self.assertNotIn("codex", configured_providers())

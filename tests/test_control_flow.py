@@ -4,9 +4,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from control_flow import build_control_flow
-from instruction_model import build_model
-from vld import generate_vld
+from codevisor.analysis.control_flow import build_control_flow
+from codevisor.analysis.instruction_model import build_model
+from codevisor.analysis.vld import generate_vld
 
 
 BRANCH = Path(__file__).parent / "fixtures" / "parser_corpus" / "branch.php"

@@ -10,11 +10,12 @@ from zipfile import ZipFile
 
 from lxml import html
 
-import Backend
-from app import app
-from explorer_artifacts import LEADS_NAME, finish_model_review, stage_model_review
-from explorer_index import INDEX_NAME
-from studio import source_window
+from codevisor.pipeline import backend
+from codevisor.web import app as flask_app
+from codevisor.web.app import app
+from codevisor.pipeline.explorer_artifacts import LEADS_NAME, finish_model_review, stage_model_review
+from codevisor.analysis.explorer_index import INDEX_NAME
+from codevisor.web.studio import source_window
 from tests.http_support import request_headers
 
 
@@ -49,7 +50,7 @@ class StudioTests(TestCase):
         folder.mkdir()
         source = folder / "Badge.php"
         source.write_bytes(SOURCE)
-        Backend.resubmit_file(str(source), owner=self.owner, review_provider="off", render_mode=mode)
+        backend.resubmit_file(str(source), owner=self.owner, review_provider="off", render_mode=mode)
         return folder
 
     def page(self, url):
@@ -59,11 +60,11 @@ class StudioTests(TestCase):
         return html.fromstring(response.data)
 
     def test_context_block_and_call_navigation(self):
-        with patch("Backend.view_graph", side_effect=AssertionError("unexpected diagram")):
+        with patch("codevisor.pipeline.backend.view_graph", side_effect=AssertionError("unexpected diagram")):
             folder = self.publish()
         self.assertFalse(list(folder.rglob("*.svg")))
         base = "/studio/badge"
-        with patch("app.read_revision_model", wraps=__import__("app").read_revision_model) as read:
+        with patch("codevisor.web.app.read_revision_model", wraps=flask_app.read_revision_model) as read:
             page = self.page(base)
             self.assertEqual(page.xpath("string(//mark)"), "$_SERVER['HTTP_X_BADGE']")
             self.assertIn("Café", page.text_content())
@@ -109,7 +110,7 @@ class StudioTests(TestCase):
             self.assertEqual((classic / name).read_bytes(), (compact / name).read_bytes(), name)
 
     def test_unsupported_upload_mode_never_queues(self):
-        with patch("app.high.enqueue_call") as enqueue:
+        with patch("codevisor.web.app.high.enqueue_call") as enqueue:
             response = self.client.post("/upload", headers=self.headers, data={
                 "file": (BytesIO(SOURCE), "Badge.php"), "render_mode": "unknown"})
             self.assertEqual(response.status_code, 422)
@@ -122,7 +123,7 @@ class StudioTests(TestCase):
         with ZipFile(archive, "w") as bundle:
             bundle.writestr("Web/Input.php", "<?php\nfunction display() {\n $text = $_POST['title'];\n showTitle($text);\n missing();\n}\n")
             bundle.writestr("Views/Title.php", "<?php\nfunction showTitle($text) {\n echo $text;\n}\n")
-        Backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
+        backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
         base = "/studio/guide"
         matrix = self.page(base + "?view=matrix")
         for label, line in (("source/Views", "4"), ("other", "5")):
@@ -214,7 +215,7 @@ class StudioTests(TestCase):
             report.write_bytes(replacement)
             return {"state": "ready"}
 
-        with patch("explorer_artifacts.apply_automatic_review", side_effect=replace_report) as review:
+        with patch("codevisor.pipeline.explorer_artifacts.apply_automatic_review", side_effect=replace_report) as review:
             finish_model_review(folder, self.owner, digest)
             finish_model_review(folder, self.owner, digest)
             review.assert_called_once()

@@ -9,11 +9,11 @@ from zipfile import ZipFile
 
 from lxml import html
 
-import Backend
-import app as flask_app
-from app import app
-from explorer_artifacts import LEADS_NAME, prepare_explorer
-from explorer_index import INDEX_NAME, open_explorer_index
+from codevisor.pipeline import backend
+from codevisor.web import app as flask_app
+from codevisor.web.app import app
+from codevisor.pipeline.explorer_artifacts import LEADS_NAME, prepare_explorer
+from codevisor.analysis.explorer_index import INDEX_NAME, open_explorer_index
 from tests.http_support import request_headers
 
 
@@ -51,7 +51,7 @@ class ExplorerHttpTests(unittest.TestCase):
         with ZipFile(archive, "w") as bundle:
             bundle.writestr("src/entry.php", ENTRY)
             bundle.writestr("lib/render.php", INPUT)
-        Backend.resubmit_file(str(archive), owner="explorer-test-owner")
+        backend.resubmit_file(str(archive), owner="explorer-test-owner")
         with open_explorer_index(self.folder) as index:
             self.entry = index.search("DisplayGarden")["items"][0]["id"]
             self.render = index.search("RenderGarden")["items"][0]["id"]
@@ -60,7 +60,7 @@ class ExplorerHttpTests(unittest.TestCase):
     def test_search_call_navigation_and_leads_use_exact_cross_file_locations(self):
         resume = self.owner.get("/view_files")
         self.assertIn(b'href="/explore/garden"', resume.data)
-        with patch("app.read_revision_model", wraps=flask_app.read_revision_model) as read:
+        with patch("codevisor.web.app.read_revision_model", wraps=flask_app.read_revision_model) as read:
             response = self.owner.get(f"{self.address}?q=rendergarden&scope={self.render}")
             call_source = self.owner.get(f"/view_graph/garden/{self.entry}/source/call/0")
         models = [call.args[1] for call in read.call_args_list]
@@ -122,7 +122,7 @@ class ExplorerHttpTests(unittest.TestCase):
         (self.folder / INDEX_NAME).unlink()
         (self.folder / LEADS_NAME).unlink()
         prepare_url = self.address + "/prepare"
-        with patch("app.explorer_preparation_status", return_value=None), patch("app.low.enqueue_call") as queue:
+        with patch("codevisor.web.app.explorer_preparation_status", return_value=None), patch("codevisor.web.app.low.enqueue_call") as queue:
             self.assertIn(b"Prepare Explore index", self.owner.get(self.address).data)
             self.assertEqual(self.stranger.post(prepare_url, headers=self.stranger_headers).status_code, 403)
             self.assertFalse(queue.called)

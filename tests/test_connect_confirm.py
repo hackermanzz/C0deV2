@@ -9,11 +9,11 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-import confirm_environment as ce
-import confirm_sandbox as cs
-import connect_confirm as cc
-from confirm_link import ConfirmLink, send_request
-from confirm_protocol import spec_schema, validate_result, validate_run_request, validate_spec
+from codevisor.sandbox import confirm_environment as ce
+from codevisor.sandbox import confirm_sandbox as cs
+from codevisor.sandbox import connect_confirm as cc
+from codevisor.sandbox.confirm_link import ConfirmLink, send_request
+from codevisor.sandbox.confirm_protocol import spec_schema, validate_result, validate_run_request, validate_spec
 
 HEADER = "<?php\n/* Plugin Name: Demo\nVersion: 1.0\nTested up to: 6.8 */\nadd_action('wp_ajax_nopriv_x', 'f');\n"
 RUN_ID = "ab" * 16
@@ -241,7 +241,7 @@ class UploadTests(unittest.TestCase):
         with self.assertRaises(cc.Outcome):
             cc.read_upload(request(data), self.tmp.name)
         (self.folder / "demo.zip").write_bytes(b"x" * 11)
-        with patch("connect_confirm.MAX_ARCHIVE", 10), self.assertRaises(cc.Outcome) as caught:
+        with patch("codevisor.sandbox.connect_confirm.MAX_ARCHIVE", 10), self.assertRaises(cc.Outcome) as caught:
             cc.read_upload(request(data), self.tmp.name)
         self.assertIn("size limit", caught.exception.detail)
 

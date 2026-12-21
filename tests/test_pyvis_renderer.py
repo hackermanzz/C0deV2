@@ -5,7 +5,7 @@ import unittest
 
 from lxml import html
 
-from python_viz import pyvis_document, render_graph
+from codevisor.pipeline.python_viz import pyvis_document, render_graph
 
 
 class PyvisArtifactTests(unittest.TestCase):

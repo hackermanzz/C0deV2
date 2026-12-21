@@ -4,7 +4,7 @@ import os
 from unittest import TestCase
 from unittest.mock import patch
 
-import app as flask_app
+from codevisor.web import app as flask_app
 
 
 def options(**models):
@@ -18,8 +18,8 @@ READY = {"codex": {"state": "off"}, "claude": {"state": "signing_in"}}
 class ConnectPanelTests(TestCase):
     def setUp(self):
         # The accounts service is configured; each test chooses whether it answers.
-        self.patches = [patch("app.provider_options", return_value=options()),
-                        patch("app.account_request", return_value=None),
+        self.patches = [patch("codevisor.web.app.provider_options", return_value=options()),
+                        patch("codevisor.web.app.account_request", return_value=None),
                         patch.dict(os.environ, CODEVISOR_ACCOUNT_SOCKET="/run/account-control/login.sock")]
         self.provider_options, self.report, _ = (p.start() for p in self.patches)
         for item in self.patches:

@@ -334,7 +334,7 @@ The suite passed 609 tests with zero skips. Sandbox images: `codevisor-confirm-w
 
 ### Live run on public plugins (2026-12-17)
 
-Seven lesser-known WordPress.org plugins, with provenance and SHA-256 in `inputs/wordpress-plugins/PROVENANCE.md`, were uploaded through `/upload` with `claude_code` and Studio mode. All ran on WordPress 7.0–7.2 with PHP 8.3 images built on demand.
+Seven lesser-known WordPress.org plugins, with provenance and SHA-256 in `samples/wordpress-plugins/PROVENANCE.md`, were uploaded through `/upload` with `claude_code` and Studio mode. All ran on WordPress 7.0–7.2 with PHP 8.3 images built on demand.
 
 | Plugin | Findings | Triage | Confirmation |
 |---|---|---|---|
@@ -411,7 +411,7 @@ docker run --rm --network none codevisor:content python -m unittest discover -s 
 | Fresh `codevisor:content` image | 439 tests OK, 0 skips |
 | New tests | 18 in `tests/test_content_exposure.py`, all inline owned snippets. They cover: an unfiltered `$wpdb` query, `get_post_field('post_content')` and a low-confidence `->post_content` read in a `wp_ajax_nopriv_*` handler; `admin_post_nopriv_*` and a `__return_true` REST route. Suppression by an unconditional `post_password = ''` filter, `post_password_required()` (also in a callee), a `->post_password` check and a literal `'has_password' => false` query argument. No finding for an authenticated `wp_ajax_*` handler, a capability-guarded handler or a REST route with a permission callback. A conditional filter whose default includes protected posts (medium), excludes them (low), depends on `get_option` (unknown) or has disagreeing literal defaults (unknown). A four-hop path through a constructor, a typed local and a subclass override. `run_scan` and SARIF output, and stable IDs |
 
-Corpus: the content rule on each archive in `inputs/wordpress-plugins/` ([provenance](../inputs/wordpress-plugins/PROVENANCE.md)) and `inputs/wordpress-popup.7.8.14.7.zip`, in the `codevisor:summary` image with source and inputs mounted read-only.
+Corpus: the content rule on each archive in `samples/wordpress-plugins/` ([provenance](../samples/wordpress-plugins/PROVENANCE.md)) and `inputs/wordpress-popup.7.8.14.7.zip`, in the `codevisor:summary` image with source and inputs mounted read-only.
 
 | Archive | Content findings | Priority (rank in report) |
 |---|---|---|
@@ -445,7 +445,7 @@ docker run --rm --network none codevisor:hooks python -m unittest discover -s te
 | After the change, mounted source | 421 tests OK, 0 skips |
 | New tests | 12 in `tests/test_hook_values.py`, all inline owned snippets. They cover: a registration table with per-iteration handler pairing, an `if ( $nopriv )` guard dropping an admin-only unauthenticated hook, a caller argument choosing a custom prefix, class constant, `define()` and returned-literal hook names, shortcode tags, a subclass property naming a base-class unauthenticated hook, `if`/`else` branch assignments chosen by `is_array`, a runtime value (`get_option`) staying a diagnostic, an 80-frame loop falling back to a diagnostic, stable IDs, and an authorization label that names the evaluated expression |
 
-Corpus: `scan.py` on each archive in `inputs/wordpress-plugins/` ([provenance](../inputs/wordpress-plugins/PROVENANCE.md)) and `inputs/wordpress-popup.7.8.14.7.zip`, in the worker image with inputs mounted read-only and no network.
+Corpus: `scan.py` on each archive in `samples/wordpress-plugins/` ([provenance](../samples/wordpress-plugins/PROVENANCE.md)) and `inputs/wordpress-popup.7.8.14.7.zip`, in the worker image with inputs mounted read-only and no network.
 
 | Archive | Non-literal registration diagnostics | Entries | Authorization/CSRF findings |
 |---|---|---|---|
@@ -1076,7 +1076,7 @@ docker build --no-cache -f Dockerfile.prod -t codevisor-m6:repeat-b .
 python tests/verify_image_inventory.py codevisor-m6:repeat-a codevisor-m6:repeat-b
 ```
 
-Run the browser script against each [disposable loopback profile](../README.md#run-on-a-shared-workstation), with the matching `CODEVISOR_GRAPH_RENDERER`. The host needs Playwright 1.65.3 and Chrome. The test uses fresh browser sessions and restricts page requests to the test origin.
+Run the browser script against each [disposable loopback profile](../README.md#quick-start), with the matching `CODEVISOR_GRAPH_RENDERER`. The host needs Playwright 1.65.3 and Chrome. The test uses fresh browser sessions and restricts page requests to the test origin.
 
 ```sh
 python tests/browser_release.py http://127.0.0.1:6972 --renderer dotgraph --isolated
@@ -1150,7 +1150,7 @@ The browser test imported an independently specified JSON response. A separate m
 
 ## Automatic cross-file review
 
-Build the reference image for the unit suite and the model-independent queue checks. Set `CODEVISOR_REVIEW_MODEL_FILE` to the local GGUF before building the optional review service. The deployed overlay used `llama.cpp` build 13171 and Qwen2.5-1.5B-Instruct Q4_K_M. [Setup and model digest](../README.md#automatic-local-ai-review)
+Build the reference image for the unit suite and the model-independent queue checks. Set `CODEVISOR_REVIEW_MODEL_FILE` to the local GGUF before building the optional review service. The deployed overlay used `llama.cpp` build 13171 and Qwen2.5-1.5B-Instruct Q4_K_M. [Setup and model digest](../README.md#local-ai-model)
 
 ```powershell
 docker build -f Dockerfile.prod --target standalone -t codevisor:auto-review .
@@ -1187,7 +1187,7 @@ docker compose --env-file "$env:LOCALAPPDATA/CodeVisualizer/compose.env" -f comp
 python tests/browser_automatic_review.py http://127.0.0.1:6969
 ```
 
-Set `CODEVISOR_REVIEW_MODEL_FILE` as described in [the local model setup](../README.md#automatic-local-ai-review) before running the Compose commands. The reference suite passed 103 tests with zero skips. Both queue smoke checks passed. The recovery check reclaimed 72,549 logical bytes from three interrupted uploads.
+Set `CODEVISOR_REVIEW_MODEL_FILE` as described in [the local model setup](../README.md#local-ai-model) before running the Compose commands. The reference suite passed 103 tests with zero skips. Both queue smoke checks passed. The recovery check reclaimed 72,549 logical bytes from three interrupted uploads.
 
 | Changed capability | Supporting evidence |
 |---|---|
@@ -1214,7 +1214,7 @@ node --check static/navbar.js
 git diff --check
 ```
 
-Set `CODEVISOR_REVIEW_MODEL_FILE` as in the [local model setup](../README.md#automatic-local-ai-review) and install Python Playwright and Chrome for the browser checks.
+Set `CODEVISOR_REVIEW_MODEL_FILE` as in the [local model setup](../README.md#local-ai-model) and install Python Playwright and Chrome for the browser checks.
 
 | Changed capability | Supporting evidence |
 |---|---|

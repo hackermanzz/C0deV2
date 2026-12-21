@@ -10,12 +10,12 @@ import time
 import unittest
 from unittest.mock import patch
 
-import connect_claude as cc
-from review_protocol import SYSTEM, response_schema
-from summary_protocol import SUMMARY_SYSTEM, build_summary_input, summary_schema
-import confirm_protocol as cp
-from confirm_protocol import SPEC_SYSTEM, spec_prompt, spec_schema
-from triage_protocol import ALLOWED_TOOLS, TRIAGE_SYSTEM, verdict_schema
+from codevisor.review import connect_claude as cc
+from codevisor.review.review_protocol import SYSTEM, response_schema
+from codevisor.review.summary_protocol import SUMMARY_SYSTEM, build_summary_input, summary_schema
+from codevisor.sandbox import confirm_protocol as cp
+from codevisor.sandbox.confirm_protocol import SPEC_SYSTEM, spec_prompt, spec_schema
+from codevisor.review.triage_protocol import ALLOWED_TOOLS, TRIAGE_SYSTEM, verdict_schema
 
 FAKE = r'''
 import json, os, sys, time
@@ -191,7 +191,7 @@ class FactsTests(unittest.TestCase):
 class TriageTests(unittest.TestCase):
     def test_flags_mcp_config_and_result(self):
         fake = FakeClaude(self, output=envelope(VERDICT))
-        tools = Path(__file__).resolve().parent.parent / "triage_tools.py"
+        tools = Path(__file__).resolve().parent.parent / "codevisor" / "review" / "triage_tools.py"
         result = cc.triage(fake.cli, "claude-opus-5-5", BUNDLE, tools_path=tools)
         self.assertEqual(result["verdict"], VERDICT)
         self.assertEqual((result["model"], result["duration_ms"], result["tool_calls"]),
@@ -324,7 +324,7 @@ SPEC_REQUEST = {"finding": CFINDING, "bundle": BUNDLE, "rejections": []}
 class SpecTests(unittest.TestCase):
     def test_flags_mcp_config_and_validated_result(self):
         fake = FakeClaude(self, output=envelope(CSPEC))
-        tools = Path(__file__).resolve().parent.parent / "triage_tools.py"
+        tools = Path(__file__).resolve().parent.parent / "codevisor" / "review" / "triage_tools.py"
         result = cc.spec(fake.cli, "claude-opus-5-5", SPEC_REQUEST, tools_path=tools)
         self.assertEqual(result, {"spec": CSPEC, "model": "claude-opus-5-5", "duration_ms": 4321})
         (call,) = fake.calls()

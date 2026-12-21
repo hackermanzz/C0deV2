@@ -10,11 +10,11 @@ from zipfile import ZipFile
 
 from lxml import html
 
-from app import app
-import Backend
-from explorer_artifacts import LEADS_NAME, prepare_explorer
-from explorer_index import INDEX_NAME
-from review_protocol import parse_reviews, validate_facts
+from codevisor.web.app import app
+from codevisor.pipeline import backend
+from codevisor.pipeline.explorer_artifacts import LEADS_NAME, prepare_explorer
+from codevisor.analysis.explorer_index import INDEX_NAME
+from codevisor.review.review_protocol import parse_reviews, validate_facts
 from tests.http_support import request_headers
 
 
@@ -72,7 +72,7 @@ class ReferenceTests(TestCase):
         with ZipFile(archive, "w") as bundle:
             bundle.writestr("Pages/Title.php", main)
             bundle.writestr("Views/Caption.php", helper)
-        Backend.resubmit_file(str(archive), owner=self.owner, review_provider=provider, render_mode="studio")
+        backend.resubmit_file(str(archive), owner=self.owner, review_provider=provider, render_mode="studio")
         return folder
 
     def page(self, query=""):
@@ -144,7 +144,7 @@ function present(){
                     "record_3": {"focus": "builtin", "check": "encoding"}}
 
         with patch.dict("os.environ", {"CODEVISOR_REVIEW_SOCKET": "local.sock"}), \
-                patch("automatic_review._request_model", side_effect=review):
+                patch("codevisor.review.automatic_review._request_model", side_effect=review):
             folder = self.publish(provider="local")
         report = json.loads((folder / LEADS_NAME).read_bytes())
         self.assertEqual(report["model"]["control_reviewed"], 2)
@@ -188,7 +188,7 @@ function present(){
         self.assertEqual(app.test_client().get("/studio/book?control=5").status_code, 403)
 
     def test_namespaced_wrapper_count_beyond_link_limit(self):
-        with patch("input_inventory.MAX_CONTROLS", 1):
+        with patch("codevisor.analysis.input_inventory.MAX_CONTROLS", 1):
             folder = self.publish(NAMESPACE_PAGE.replace("FILTER_VAR($raw)", r"\filter_var($raw)")
                                   .replace(r"\filter_var($raw, FILTER_VALIDATE_EMAIL)", "FILTER_VAR($raw)"),
                                   NAMESPACE_HELPERS)
@@ -227,7 +227,7 @@ function paint($external){
         with sqlite3.connect(folder / INDEX_NAME) as db:
             db.execute("DELETE FROM meta WHERE key='variable_limit'")
         self.assertIn("run review", self.page().text_content())
-        with patch("variable_references.MAX_OCCURRENCES", 5):
+        with patch("codevisor.analysis.variable_references.MAX_OCCURRENCES", 5):
             prepare_explorer(folder, self.owner, True)
         self.assertIn("Partial graph", self.trace("$title").text_content())
 
@@ -270,7 +270,7 @@ function present() {
                     "record_2": {"focus": "unknown", "check": "unknown_filter"},
                     "record_3": {"focus": "builtin", "check": "encoding"}}
         with patch.dict("os.environ", {"CODEVISOR_REVIEW_SOCKET": "local.sock"}), \
-                patch("automatic_review._request_model", return_value=response) as model:
+                patch("codevisor.review.automatic_review._request_model", return_value=response) as model:
             folder = self.publish(provider="local")
             source = self.page()
             input_map = html.fromstring(self.client.get("/explore/book/inputs").data)
@@ -294,7 +294,7 @@ function present() {
 
     def test_model_outage_keeps_project_and_builtin_evidence(self):
         with patch.dict("os.environ", {"CODEVISOR_REVIEW_SOCKET": "local.sock"}), \
-                patch("automatic_review._request_model", side_effect=OSError):
+                patch("codevisor.review.automatic_review._request_model", side_effect=OSError):
             folder = self.publish(provider="local")
         report = json.loads((folder / LEADS_NAME).read_bytes())
         self.assertEqual(report["model"]["state"], "unavailable")

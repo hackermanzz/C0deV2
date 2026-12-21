@@ -32,10 +32,10 @@ def fork_worker():
     """Run an RQ Worker with checkpoints inherited only by its forked workhorses."""
     import zipfile
 
-    import Backend
+    from codevisor.pipeline import backend
     from graphviz import Digraph
     from rq import Worker, get_current_job
-    from worker import conn, listen
+    from codevisor.pipeline.worker import conn, listen
 
     def checkpoint(stage):
         armed = Path(f"{stage}.armed")
@@ -50,7 +50,7 @@ def fork_worker():
             time.sleep(0.01)
 
     read = zipfile.ZipExtFile.read
-    findend = Backend.findend
+    findend = backend.findend
     render = Digraph.render
 
     def read_member(stream, size=-1):
@@ -72,7 +72,7 @@ def fork_worker():
         return output
 
     zipfile.ZipExtFile.read = read_member
-    Backend.findend = group_parsed_lines
+    backend.findend = group_parsed_lines
     Digraph.render = render_function
     Worker(listen, connection=conn).work()
 
@@ -139,7 +139,7 @@ def assert_call(browser, revision, svg):
 
 def cleanup(root, limit):
     completed = subprocess.run(
-        [sys.executable, "-m", "revision_store", "cleanup",
+        [sys.executable, "-m", "codevisor.pipeline.revision_store", "cleanup",
          "--root", str(root), "--limit", str(limit), "--min-age-seconds", "0"],
         capture_output=True, text=True, check=False, timeout=30,
     )

@@ -6,8 +6,8 @@ import json
 import os
 import unittest
 
-import confirm_harness as harness
-import confirm_protocol as cp
+from codevisor.sandbox import confirm_harness as harness
+from codevisor.sandbox import confirm_protocol as cp
 from tests.test_confirm_harness import RUN, FakeSandbox
 
 

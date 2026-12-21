@@ -1,106 +1,204 @@
 # c0deVisor
 
-A local workbench for inspecting PHP source, Zend opcode listings and function graphs.
+c0deVisor is a self-hosted security review workbench for PHP and WordPress code.
 
-## Try the new workspace
+- It analyses uploaded source without running it. PHP compiles the code with the VLD extension in lint mode only.
+- It finds web entry points, untrusted inputs, taint flows and authorization gaps, and reports them as findings with file and line.
+- An optional AI model triages each finding and writes a summary. You choose the model for each upload. Static analysis is the default.
+- An optional dynamic test runs one finding in a disposable, offline WordPress sandbox and records the evidence.
 
-Open [Studio](http://127.0.0.1:6969/) and choose **Open sample**. Select a header or query parameter to see where it enters the code. The theme picker switches between **Soft sage** and **Dim slate**. Your browser remembers the choice.
+Every result links back to the exact source bytes. The tool marks inferred relationships and reports what it cannot analyse.
 
-| View | Use it to |
+## Contents
+
+- [Features](#features)
+- [Architecture](#architecture)
+- [Repository layout](#repository-layout)
+- [Quick start](#quick-start)
+- [Optional services](#optional-services)
+- [Development and tests](#development-and-tests)
+- [Security model](#security-model)
+- [Documentation](#documentation)
+
+## Features
+
+| Area | What it gives you |
 |---|---|
-| Source | Read the highlighted input in context, wrap long lines, page through the file or open the exact saved selection |
-| Blocks | Follow a branch from a group of instructions to its possible next blocks. Select a successor or open its first recorded source line |
-| Calls | See which functions call the selection and which functions it calls. Open a call site or follow a neighbor |
-| Flow | Follow a recorded path one step at a time. Read each reason beside the highlighted source |
-| Matrix | Select a directory pair to inspect its call sites. **Other** groups unresolved and ambiguous sites |
-| Security | See discovered security functions, counts and source links, including `filter_input` and `htmlspecialchars` |
+| **Findings** | Taint findings for 11 vulnerability classes, WordPress entry points, missing authorization checks and SARIF export. A summary groups the findings into named issues. |
+| **Studio reader** | Source with highlighted inputs, basic blocks, callers and callees, step-by-step flow, a directory call matrix and a security-function catalog. |
+| **Input map** | Each request header, query, form, cookie, body and file-upload read, with the filtering, validation or encoding found near it. |
+| **Variable trace** | Click a PHP variable to follow its assignments, positional calls and matched returns. |
+| **Notes and evidence** | Private notes anchored to code, a notebook for each revision, and an owner decision history for each finding. |
+| **AI triage** | Codex (ChatGPT), Claude Code or a local GGUF model. The model reads bounded evidence and gives a verdict for each finding. A verdict is an assessment, not proof. |
+| **Dynamic test** | Runs one finding against WordPress in an offline sandbox. Captures the HTTP transcript, database query log and screenshots. |
+| **Projects** | Revisions, resubmission, comparison, storage quotas and cleanup. |
 
-In **Source**, click a PHP variable or highlight its name and choose **Trace variable**. Each block links to the selected occurrence in context. A read starts there, so choose the assignment to see its other uses. The graph can cross simple assignments, positional calls and matched returns. It stops at unsupported syntax. Use Back to return to the graph. On an older revision, open **Explore** and choose **Run review for this revision** to rebuild the index with its saved provider.
+## Architecture
 
-**Security** records PHP names, framework names and simple project wrappers. The model can confirm or question a sample of call patterns. The input map distinguishes observed filtering, validation and encoding from raw reads and missing evidence. Follow a call link in the trace to check the statement. **Result discarded** means the statement ignores the return value. A filter can apply to just one use of a value. Check the other uses separately.
+Docker Compose runs each responsibility in a separate container. Only the `web` service publishes a port, and only on `127.0.0.1`.
 
-In **Input map**, combine a category with **AI flagged** and open the file and line. **Back to input map** restores your filtered page. The reader keeps the scope search and wrap setting. On desktop, **Full width** hides both sidebars and **Show panels** brings them back.
-
-Each new report shows nearby handling when recognized. A default `filter_input` call alone gives no assurance of sanitization. A selected model suggests a follow-up for each sampled input based on the local observation. Check how the return value is used and what happens on failure. To collect functions on an older revision, open **Explore** and choose **Run review for this revision**. This reuses its saved review provider.
-
-Add a note beside the selected code or flow step. Each saved note links back to its evidence. Use **Projects** to revisit, resubmit, compare or delete saved revisions.
-
-Studio opens static results first and adds model guidance as it arrives. **Also build classic diagrams** waits for the selected model and diagrams before opening the revision. Adding diagrams later requires a new submission. Older indexes may need a fresh upload for Blocks. The [classic upload form](http://127.0.0.1:6969/classic) remains available.
-
-## Run on a shared workstation
-
-Set `CODEVISOR_SECRET_KEY` in your shell or a private Compose environment file. Use a random value of at least 32 characters and reuse it across web restarts. Keep it outside the checkout. From the checkout, run the isolated reference profile.
-
-```sh
-docker compose up -d --build
-docker compose ps
+```mermaid
+flowchart LR
+    browser([Browser]) -->|127.0.0.1:6969| web
+    web -->|jobs| redis[(Redis)]
+    redis --> worker
+    web & worker -->|Unix socket| broker[review-broker]
+    broker -->|Unix socket| accounts
+    broker -->|Unix socket| sandbox
+    accounts -->|signed-in CLIs| cloud([Codex / Claude])
+    sandbox -->|Docker socket| wp[[Disposable WordPress sandbox]]
+    broker -.optional.-> model[review-model]
 ```
 
-Open [the workbench](http://127.0.0.1:6969/). `CODEVISOR_PORT` changes the host port. Graphviz is the default renderer. Set `CODEVISOR_GRAPH_RENDERER=python_viz` for new interactive graphs. Resubmit a revision if its saved graphs use a different renderer or are missing. The isolated web service provides the saved graphs and revision review. The network-disabled worker processes new submissions. The Graphviz development image also supports source-line regeneration and legacy trace processing.
+| Service | Responsibility | Network |
+|---|---|---|
+| `web` | Flask application: upload, Studio reader, findings and projects | Localhost port only |
+| `worker` | RQ worker: compile-only analysis, indexing and graph rendering | None |
+| `redis` | Job queue on a Unix socket | None |
+| `review-broker` | Sends bounded review requests to the selected model or sandbox | None |
+| `accounts` | Codex and Claude Code CLI sign-in. Stores logins in a private volume | Outbound for sign-in and model calls |
+| `sandbox` | Builds and runs the offline WordPress sandboxes. The only service with the Docker socket | None |
+| `review-model` | Optional local `llama.cpp` server (`compose.ai.yaml`) | None |
 
-Choose **Explore** next to a completed revision. Search by scope name or file path, pin scopes you want to revisit, and follow caller, callee, and source-line links. Open **Input map** for source-linked markers of potential untrusted input, including headers, query and form data, cookies, raw bodies, file uploads, and supported WordPress hooks. For an older revision with saved instructions, choose **Prepare Explore index** if needed, then **Run review for this revision**. Completion notices link to the input map when it has markers and to the first flow lead's source and sink when a lead exists.
+## Repository layout
 
-On **Explore**, start with the potential input count, **HTTP header markers**, or **flagged by AI**. The input map shows how many markers the model reviewed and which ones fell outside the sample. A compiled read means VLD recorded the same global on that file and line. Inspect the linked source to check the key and how the application handles it. The map also recognizes literal header keys in `filter_input(INPUT_SERVER, …)` and single-argument `getenv` calls. A server may populate an environment variable itself.
-
-### Automatic local AI review
-
-Include `compose.ai.yaml` to add the local model on Linux amd64. Set `CODEVISOR_REVIEW_MODEL_FILE` to the absolute path of a local GGUF model. The verified setup uses [Qwen2.5-1.5B-Instruct Q4_K_M](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/blob/dd26da440ef0330c47919d1ecae0966d24022222/qwen2.5-1.5b-instruct-q4_k_m.gguf). Its SHA-256 is `6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e`. Keep the model file outside the checkout.
-
-```powershell
-$env:CODEVISOR_REVIEW_MODEL_FILE = "$env:LOCALAPPDATA/CodeVisualizer/models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
-docker compose --env-file "$env:LOCALAPPDATA/CodeVisualizer/compose.env" -f compose.yaml -f compose.ai.yaml up -d --build --wait
+```
+codevisor/            Python package
+  analysis/           Static PHP analysis: VLD, tree-sitter symbols, control flow, taint engine, entry points, input map
+  pipeline/           Upload intake, worker jobs, revision storage, indexing and graph rendering
+  review/             AI review: model protocols, broker, account connectors, finding triage and summaries
+  sandbox/            Dynamic test: sandbox service, WordPress environment, test harness and oracles
+  web/                Flask application, Studio view helpers, templates/ and static/
+docker/               Production Dockerfile, model Dockerfile, start scripts, sandbox images and probe plugin
+docs/                 Architecture, capabilities, roadmap, status, test records and the classic interface guide
+samples/              Sample PHP projects and public WordPress plugin archives (see PROVENANCE.md)
+tests/                Unit, integration, browser and benchmark tests, with fixtures
+compose.yaml          Reference stack. compose.ai.yaml adds the local model. compose.claude.yaml enables the legacy API adapter
+Dockerfile            Single-container development image (Flask, Redis and workers), also used to run the tests
 ```
 
-The upload and resubmit forms let you choose the review model or **Static analysis only**. When a model is selected, the worker requests guidance for up to eight saved flow leads and eight input markers per upload. **Input map** shows which markers the model flagged and the results of its selected local checks. The checks either verify the source bytes or also reparse the marked syntax. The markers identify places to inspect. Runtime reachability and control of particular values require further evidence. The input map and static flow results publish when model guidance is unavailable. Manual packet exchange remains available under **Manual review exchange and saved suggestions**.
+Runtime data is not in Git: `uploads/user_upload/` (revisions), `confirmations/` (dynamic test evidence) and `inputs/dependencies/` (plugin ZIPs that a sandbox needs).
 
-### Connect ChatGPT or Claude
+## Quick start
 
-Open [Connect accounts](http://127.0.0.1:6969/#connect-accounts) on the Studio home page or a resubmission. Choose **Connect** next to either provider. Standard Compose includes both CLIs. No host installation, command window or API key is required for these connections.
+Requirements: Docker Desktop or Docker Engine with Compose v2. The `accounts` service needs Linux amd64.
 
-- **ChatGPT (Codex)** — follow the OpenAI link and enter the displayed device code on OpenAI's page. Only do this for a login you just started. You may need to enable [device code login](https://developers.openai.com/codex/auth/#login-on-headless-devices) in your ChatGPT account or workspace.
-- **Claude Code** — follow the Claude link. If Claude gives you a one-time code, paste it into the same Studio panel and choose **Finish sign-in**. One connection serves Sonnet and Opus.
+1. Set a stable secret key of at least 32 random characters. Keep it outside the checkout and use the same value at each restart.
 
-Return to Studio to select the model. The picker updates automatically and keeps local or static review as the default. Codex receives categories, rules, handling labels, call patterns, operation summaries, call-transfer indicators and batch-local IDs. Claude can read code from the upload and sends what it reads to Anthropic.
+   ```powershell
+   $env:CODEVISOR_SECRET_KEY = "<random value, 32 characters or more>"
+   ```
 
-The Linux amd64 `accounts` service stores CLI logins in the private `account-home` Docker volume. Sign in once here even if you already use these tools on Windows. Restarts restore connected accounts. **Disconnect** disables that provider and leaves its CLI signed in for reuse. Anyone with access to the workbench can reconnect and use a saved plan. Use a trusted workstation and protect the volume like a password. Deleting the volume loses both sign-ins.
+2. Build and start the stack.
 
-The legacy Claude adapter is separate. Existing Claude deployments can append `-f compose.claude.yaml` after the base file to restore that broker's network access and existing Claude settings. The default profile leaves it disabled.
+   ```sh
+   docker compose up -d --build --wait
+   ```
 
-Named volumes preserve revisions and broker state when services restart. Use the maintenance command to reclaim abandoned revisions in bounded batches. Its JSON result reports how many revisions it examined and removed.
+3. Open <http://127.0.0.1:6969/>. Choose **Open sample** or **New review**, then upload a PHP file or a ZIP archive.
+
+Settings:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `CODEVISOR_PORT` | `6969` | Host port of the web service |
+| `CODEVISOR_GRAPH_RENDERER` | `dotgraph` | Set `python_viz` for interactive graphs |
+| `STORAGE_OWNER_LIMIT_BYTES` | 1 GiB | Storage quota for each owner |
+| `STORAGE_TOTAL_LIMIT_BYTES` | 8 GiB | Storage quota for all owners |
+
+Named volumes keep revisions, queue state and account sign-ins when services restart. To remove old, abandoned revisions:
 
 ```sh
 docker compose run --rm cleanup --limit 100 --min-age-seconds 3600
-docker compose down
 ```
 
-### Connect Claude
+## Optional services
 
-See [Connect ChatGPT or Claude](#connect-chatgpt-or-claude) for browser sign-in. Choose **Claude (Claude Code)** or **Claude Opus (Claude Code)** on the upload form.
+### Connect ChatGPT or Claude
 
-**Dynamic confirmation.** The offline WordPress sandbox runs as the Compose `sandbox` service, started with the rest of the stack. It is the only service with the Docker socket, so it is the only part that drives Docker. The first run for a WordPress/PHP pair builds the image, which needs network on this computer. Put ZIPs for plugins named in `Requires Plugins` in `inputs/dependencies/` as `<slug>.zip` or `<slug>.<version>.zip`. Evidence for each run is saved in `confirmations/<revision>/<finding>/<time>/`. Check it with `docker compose exec sandbox python -m connect_confirm --status`.
+1. Open **Settings → Connect accounts** in Studio.
+2. Choose **Connect** next to the provider.
+   - **ChatGPT (Codex):** enter the displayed device code on the OpenAI page. You may need to enable [device code login](https://developers.openai.com/codex/auth/#login-on-headless-devices) for your workspace.
+   - **Claude Code:** follow the Claude link. If Claude shows a one-time code, paste it into the panel and choose **Finish sign-in**.
+3. Select the model on the upload form.
 
-**Findings** opens with a **Summary**. The application counts the potential issues and the high, medium and low findings from the saved report. The model you chose writes a short overview and groups the findings into named issues with file and line. A Claude upload writes it automatically, and **Write a summary with Claude** reruns it. The model receives finding titles, severities and locations, not source code. It is an assessment, not proof.
+Data boundary:
 
-Choose Claude for an upload or resubmission. After the static revision publishes, Claude checks the top 20 findings one by one through read-only tools. **Findings** also has buttons to check the remaining findings or re-check one. Claude reads code from this upload, and what it reads is sent to Anthropic under your Claude plan. Local stays the default and cloud use is an explicit choice for each submission. The verdict is an assessment, not proof.
+- Codex receives categories, rules, handling labels, call patterns and operation summaries. It does not receive source code.
+- Claude reads code from the upload through read-only tools. Anthropic receives what Claude reads, under your Claude plan.
+- The summary model receives finding titles, severities and locations only.
 
-## Run the development image
+The private `account-home` volume keeps the CLI sign-ins. Protect this volume as you protect a password. Anyone with access to the workbench can use a connected plan.
 
-From the checkout, build the image and open the local interface.
+### Local AI model
+
+Add `compose.ai.yaml` to run a local model on Linux amd64. The verified model is [Qwen2.5-1.5B-Instruct Q4_K_M](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/blob/dd26da440ef0330c47919d1ecae0966d24022222/qwen2.5-1.5b-instruct-q4_k_m.gguf) (SHA-256 `6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e`). Keep the model file outside the checkout.
+
+```powershell
+$env:CODEVISOR_REVIEW_MODEL_FILE = "$env:LOCALAPPDATA/CodeVisualizer/models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+docker compose -f compose.yaml -f compose.ai.yaml up -d --build --wait
+```
+
+The model reviews up to eight flow leads and eight input markers for each upload. Static results publish when the model is not available.
+
+### Dynamic test
+
+The `sandbox` service starts with the stack. In a finding, choose **Run dynamic test**.
+
+- The first run for a WordPress and PHP pair builds its image. This build needs network access on the host.
+- Each sandbox has no outside network. The service deletes it after the test, unless you keep it for manual checks.
+- If the plugin declares `Requires Plugins`, put each dependency in `inputs/dependencies/` as `<slug>.zip` or `<slug>.<version>.zip`.
+- Evidence goes to `confirmations/<revision>/<finding>/<time>/`.
+
+Check the service:
+
+```sh
+docker compose exec sandbox python -m codevisor.sandbox.connect_confirm --status
+```
+
+## Development and tests
+
+The development image runs Flask, Redis and the workers in one container.
 
 ```sh
 docker build -t codevisor:local .
 docker run --rm -p 127.0.0.1:6969:5000 codevisor:local
 ```
 
-Open [the workbench](http://127.0.0.1:6969/) and submit a PHP file or ZIP. The image starts Flask, Redis and the RQ workers. The commands above create an ephemeral workspace. To keep projects across container replacement, mount a named volume at `/app/uploads/user_upload`, pass a stable random `SECRET_KEY` through the environment and retain the browser session cookie. Resubmission creates a new revision and preserves the previous project. Projects created by the older unsigned-cookie version require re-upload to establish ownership.
+This workspace is temporary. To keep projects, mount a volume at `/app/uploads/user_upload` and pass a stable `SECRET_KEY`.
 
-## Project guide
+Run the full test suite in the same image. It needs PHP, VLD and Graphviz, which the image contains.
 
-- [Status and changes](docs/STATUS.md)
-- [Architecture, security model and technical decisions](docs/ARCHITECTURE.md)
-- [Proposed application revamp and rollout gates](docs/ROADMAP.md#application-revamp-proposal)
-- [Capability matrix and analysis limitations](docs/CAPABILITIES.md)
-- [Roadmap and technical debt](docs/ROADMAP.md)
-- [Testing and benchmarks](docs/TESTING.md)
-- [Engineering instructions and reusable prompts](AGENTS.md)
-- [Original illustrated interface guide](usage.md)
+```sh
+docker run --rm --network none codevisor:local python -B -m unittest discover -s tests
+```
+
+Run the headless scanner on a file, folder or ZIP:
+
+```sh
+docker run --rm --network none -v "$PWD/samples:/samples:ro" codevisor:local python -m codevisor.analysis.scan /samples/php/examples/demo.php --format sarif
+```
+
+See [docs/TESTING.md](docs/TESTING.md) for smoke tests, browser tests, benchmarks and recorded results.
+
+## Security model
+
+- Uploaded code is data. Static analysis only compiles it (`php -l` with VLD). It never runs it.
+- The worker, broker, queue and sandbox service have no network. All containers drop Linux capabilities, use a read-only root file system and run as a non-root user.
+- Uploaded code runs only in a dynamic test, in a disposable WordPress sandbox with no outside network.
+- Each revision belongs to the browser session that uploaded it. Every route checks the owner.
+- Model output is validated against a fixed schema before Studio shows it.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and threat boundaries.
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [Architecture](docs/ARCHITECTURE.md) | Request lifecycle, storage format, security boundaries and design decisions |
+| [Capabilities](docs/CAPABILITIES.md) | What each area supports, how it is verified and its limits |
+| [Status](docs/STATUS.md) | Dated record of changes |
+| [Roadmap](docs/ROADMAP.md) | Planned work and technical debt |
+| [Testing](docs/TESTING.md) | Test commands and recorded results |
+| [Classic interface](docs/CLASSIC_INTERFACE.md) | Illustrated guide to the original upload and graph pages at `/classic` |
+| [Engineering guide](AGENTS.md) | Working rules for contributors and coding agents |

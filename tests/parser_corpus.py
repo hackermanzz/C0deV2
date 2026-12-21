@@ -5,8 +5,8 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import Backend
-from vld import VldError, generate_vld
+from codevisor.pipeline import backend
+from codevisor.analysis.vld import VldError, generate_vld
 
 
 CORPUS = Path(__file__).parent / "fixtures" / "parser_corpus"
@@ -115,16 +115,16 @@ def measure_case(root, case):
         source = project / source_name
         source.write_bytes((root / source_name).read_bytes())
         listing = source.with_suffix(".txt")
-        page_name = Backend.get_self_filename(str(source), True)
+        page_name = backend.get_self_filename(str(source), True)
         functions, findings = [], []
         error = None
         try:
             if malformed:
                 listing.write_text(expected_listing.replace(source_name, str(source)), encoding="utf-8")
-                Backend.generate_data(str(source), str(listing), project_root=project)
+                backend.generate_data(str(source), str(listing), project_root=project)
                 findings.append("accepted a malformed listing")
             else:
-                Backend.generate_data(str(source), generate_vld(source), project_root=project)
+                backend.generate_data(str(source), generate_vld(source), project_root=project)
         except (ValueError, IndexError) as exc:
             error = str(exc).replace(page_name, source_name).replace(str(source), source_name)
             error = error.replace(str(project), ".")

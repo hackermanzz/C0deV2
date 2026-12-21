@@ -11,12 +11,12 @@ import time
 import unittest
 from unittest.mock import patch
 
-import claude_link
-from confirm_protocol import SPEC_MAX_RESPONSE
-from claude_link import ClaudeLink, send_request
-from review_broker import ReviewBroker, configured_providers
-from summary_protocol import SUMMARY_MAX_RESPONSE, build_summary_input
-from triage_protocol import TRIAGE_MAX_REQUEST, TRIAGE_MAX_RESPONSE
+from codevisor.review import claude_link
+from codevisor.sandbox.confirm_protocol import SPEC_MAX_RESPONSE
+from codevisor.review.claude_link import ClaudeLink, send_request
+from codevisor.review.review_broker import ReviewBroker, configured_providers
+from codevisor.review.summary_protocol import SUMMARY_MAX_RESPONSE, build_summary_input
+from codevisor.review.triage_protocol import TRIAGE_MAX_REQUEST, TRIAGE_MAX_RESPONSE
 
 FACTS = [{"id": 1, "kind": "input", "category": "headers", "rule": "server_header"},
          {"id": 2, "kind": "control", "shape": "project_return", "operation": "escape"}]
@@ -78,9 +78,9 @@ class Environment:
             if address == claude_link.ADDRESSES["claude_code_opus"]:
                 raise ConnectionRefusedError  # only the Sonnet-channel helper is connected in this fixture
             return send_request(payload, address=self.address, **kw)
-        patcher = patch("review_broker.send_claude_request", relay)
+        patcher = patch("codevisor.review.review_broker.send_claude_request", relay)
         patcher.start()
-        no_codex = patch("review_broker.send_request", side_effect=ConnectionRefusedError)
+        no_codex = patch("codevisor.review.review_broker.send_request", side_effect=ConnectionRefusedError)
         no_codex.start()
         self.threads = [Thread(target=self.link.serve_forever, daemon=True),
                         Thread(target=self.broker.serve_forever, daemon=True)]
@@ -213,7 +213,7 @@ class LinkTests(unittest.TestCase):
         class Stdin:
             buffer = os.fdopen(read_fd, "rb")
 
-        with patch("claude_link.sys.stdin", Stdin), patch("claude_link.print", lambda *a, **k: output.append(a[0]),
+        with patch("codevisor.review.claude_link.sys.stdin", Stdin), patch("codevisor.review.claude_link.print", lambda *a, **k: output.append(a[0]),
                                                            create=True):
             os.write(write_fd, json.dumps(REVIEWS).encode() + b"\n")
             self.assertEqual(self.env.link.exchange({"kind": "facts", "facts": FACTS}, 2, 4096), REVIEWS)
@@ -233,7 +233,7 @@ class LinkTests(unittest.TestCase):
         class Stdin:
             buffer = os.fdopen(read_fd, "rb")
 
-        with patch("claude_link.sys.stdin", Stdin), patch("claude_link.print", lambda *a, **k: None, create=True):
+        with patch("codevisor.review.claude_link.sys.stdin", Stdin), patch("codevisor.review.claude_link.print", lambda *a, **k: None, create=True):
             started = time.monotonic()
             with self.assertRaises(ValueError):
                 self.env.link.exchange("status", 0.3)
@@ -262,21 +262,21 @@ class OpusTests(unittest.TestCase):
             Thread(target=link.serve_forever, daemon=True).start()
             self.addCleanup(lambda link=link: (link.shutdown(), link.server_close()))
         relay = lambda payload, address=None, **kw: send_request(payload, address=by_address[address], **kw)
-        no_codex = patch("review_broker.send_request", side_effect=ConnectionRefusedError)
-        with patch("review_broker.send_claude_request", relay), no_codex:
+        no_codex = patch("codevisor.review.review_broker.send_request", side_effect=ConnectionRefusedError)
+        with patch("codevisor.review.review_broker.send_claude_request", relay), no_codex:
             available = configured_providers()
             self.assertEqual(available["claude_code"], (None, "claude-sonnet-test"))
             self.assertEqual(available["claude_code_opus"], (None, "claude-opus-test"))
             opus_result = {**RESULT, "model": "claude-opus-test"}
             with patch.object(links["claude_code_opus"], "exchange", return_value=opus_result) as opus, \
                     patch.object(links["claude_code"], "exchange") as sonnet:
-                import review_broker
+                from codevisor.review import review_broker
                 self.assertEqual(review_broker.ask_triage("claude_code_opus", "claude-opus-test", BUNDLE), opus_result)
                 opus.assert_called_once()
                 sonnet.assert_not_called()
                 with self.assertRaises(ValueError):  # the Sonnet link refuses the Opus model name
                     review_broker.ask_triage("claude_code", "claude-opus-test", BUNDLE)
-        self.assertIn("claude_code_opus", __import__("review_protocol").PROVIDERS)
+        self.assertIn("claude_code_opus", __import__("codevisor.review.review_protocol").review.review_protocol.PROVIDERS)
         self.assertEqual(claude_link.ADDRESSES["claude_code_opus"], "\0codevisor-claude-opus")
         self.assertNotEqual(claude_link.ADDRESSES["claude_code"], claude_link.ADDRESSES["claude_code_opus"])
 
@@ -295,11 +295,11 @@ class BrokerRouteTests(unittest.TestCase):
         self.assertEqual(configured_providers()["claude_code"], (None, MODEL))
         self.env.link.shutdown()
         self.env.link.server_close()
-        with patch("review_broker.send_claude_request", side_effect=ConnectionRefusedError):
+        with patch("codevisor.review.review_broker.send_claude_request", side_effect=ConnectionRefusedError):
             self.assertNotIn("claude_code", configured_providers())
 
     def test_never_falls_back_to_an_api_key(self):
-        with patch("review_broker.send_claude_request", side_effect=ConnectionRefusedError), \
+        with patch("codevisor.review.review_broker.send_claude_request", side_effect=ConnectionRefusedError), \
                 patch.dict(os.environ, {"ANTHROPIC_API_KEY": "unused", "CODEVISOR_CLAUDE_MODEL": "claude-x"}):
             self.assertNotIn("claude_code", configured_providers())
             status, _ = self.env.request("POST", "/review/claude_code", FACTS)

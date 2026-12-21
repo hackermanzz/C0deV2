@@ -19,7 +19,7 @@ x-application-environment: &application-environment
 
 x-worker-build: &worker-build
   context: .
-  dockerfile: Dockerfile.prod
+  dockerfile: docker/Dockerfile.prod
   target: worker
 
 services:
@@ -27,7 +27,7 @@ services:
     <<: *service
     build:
       context: .
-      dockerfile: Dockerfile.prod
+      dockerfile: docker/Dockerfile.prod
       target: web
     ports:
       - "127.0.0.1:${CODEVISOR_PORT:-6969}:5000"
@@ -87,7 +87,7 @@ services:
     <<: *service
     build:
       context: .
-      dockerfile: Dockerfile.prod
+      dockerfile: docker/Dockerfile.prod
       target: redis
     network_mode: none
     volumes:
@@ -105,7 +105,7 @@ services:
     <<: *service
     build:
       context: .
-      dockerfile: Dockerfile.prod
+      dockerfile: docker/Dockerfile.prod
       target: accounts
     platform: linux/amd64
     volumes:
@@ -128,7 +128,7 @@ services:
     <<: *service
     build:
       context: .
-      dockerfile: Dockerfile.prod
+      dockerfile: docker/Dockerfile.prod
       target: sandbox
     network_mode: none
     # Docker Desktop's socket is root:root 0660; the service runs as uid 10001 with the root group only.
@@ -155,7 +155,7 @@ services:
         condition: service_started
     build:
       context: .
-      dockerfile: Dockerfile.prod
+      dockerfile: docker/Dockerfile.prod
       target: review-broker
     network_mode: none
     init: true
@@ -192,7 +192,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     mem_limit: 256m
     cpus: 0.5
-    entrypoint: ["python", "-m", "revision_store", "cleanup"]
+    entrypoint: ["python", "-m", "codevisor.pipeline.revision_store", "cleanup"]
     command: []
     depends_on:
       redis:

@@ -6,8 +6,8 @@ The snippets are only parsed; nothing here executes PHP.
 import json
 import unittest
 
-import taint_engine
-from taint_engine import scan_project
+from codevisor.analysis import taint_engine
+from codevisor.analysis.taint_engine import scan_project
 
 
 def scan(files, **kwargs):

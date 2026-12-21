@@ -13,11 +13,11 @@ from unittest import TestCase
 from unittest.mock import patch
 from zipfile import ZipFile
 
-import Backend
-import finding_summary
-from explorer_artifacts import FINDINGS_NAME
-from finding_summary import SUMMARY_NAME, read_summary, summarize_findings
-from summary_protocol import (MAX_ISSUES, SUMMARY_MAX_FINDINGS, build_summary_input, parse_summary,
+from codevisor.pipeline import backend
+from codevisor.review import finding_summary
+from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME
+from codevisor.review.finding_summary import SUMMARY_NAME, read_summary, summarize_findings
+from codevisor.review.summary_protocol import (MAX_ISSUES, SUMMARY_MAX_FINDINGS, build_summary_input, parse_summary,
                               parse_summary_result, summary_schema, validate_summary_input)
 
 PLUGIN = """<?php
@@ -170,7 +170,7 @@ class SummaryJobTests(TestCase):
         archive = folder / "plugin.zip"
         with ZipFile(archive, "w") as bundle:
             bundle.writestr("plugin.php", source)
-        Backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
+        backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
         return folder
 
     def broker(self, script):

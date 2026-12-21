@@ -7,8 +7,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from urllib.parse import quote_plus
 
-from instruction_model import InstructionModelError, build_model
-from vld import generate_vld
+from codevisor.analysis.instruction_model import InstructionModelError, build_model
+from codevisor.analysis.vld import generate_vld
 
 
 CORPUS = Path(__file__).parent / "fixtures" / "parser_corpus"

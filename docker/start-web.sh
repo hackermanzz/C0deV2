@@ -6,4 +6,4 @@ if [ "${#SECRET_KEY}" -lt 32 ]; then
     exit 2
 fi
 exec gunicorn --bind 0.0.0.0:5000 --workers 2 --threads 2 \
-    --worker-tmp-dir /tmp --timeout 90 --access-logfile - app:app
+    --worker-tmp-dir /tmp --timeout 90 --access-logfile - codevisor.web.app:app

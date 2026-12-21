@@ -11,11 +11,11 @@ import time
 from unittest import TestCase
 from unittest.mock import patch
 
-import account_service as service
-from app import app
-from automatic_review import _unix_json
-from codex_link import send_request
-from review_broker import ReviewBroker
+from codevisor.review import account_service as service
+from codevisor.web.app import app
+from codevisor.review.automatic_review import _unix_json
+from codevisor.review.codex_link import send_request
+from codevisor.review.review_broker import ReviewBroker
 
 
 LINK = "https://claude.ai/oauth/authorize?fixture"
@@ -38,7 +38,7 @@ class DockerAccountTests(TestCase):
         self.enterContext(patch.dict(os.environ, CODEVISOR_ACCOUNT_SOCKET=control,
                                     CODEVISOR_CLOUD_SOCKET=self.broker))
         self.accounts = {key: service.Account(key, self.home) for key in service.ACCOUNTS}
-        self.enterContext(patch("account_service.Account.signed_in",
+        self.enterContext(patch("codevisor.review.account_service.Account.signed_in",
                                 lambda account: (Path(self.home) / account.name).exists()))
         self.enterContext(patch.dict(service.COMMANDS, {
             "claude": [sys.executable, "-c", f"print({LINK!r}, flush=True); assert input() == {CODE!r}; "
@@ -53,8 +53,8 @@ class DockerAccountTests(TestCase):
             for provider in service.ACCOUNT_PROVIDERS[name]:
                 paths[provider] = self.home + "/" + provider + ".sock"
                 self.serve(service.ModelSocket(account, provider, paths[provider]))
-        self.enterContext(patch("review_broker.send_request", partial(send_request, address=paths.pop("codex"))))
-        self.enterContext(patch("review_broker.CLAUDE_ADDRESSES", paths))
+        self.enterContext(patch("codevisor.review.review_broker.send_request", partial(send_request, address=paths.pop("codex"))))
+        self.enterContext(patch("codevisor.review.review_broker.CLAUDE_ADDRESSES", paths))
         self.serve(ReviewBroker(self.broker))
         self.owner, self.other = app.test_client(), app.test_client()
         for client in (self.owner, self.other):
@@ -102,7 +102,7 @@ class DockerAccountTests(TestCase):
         self.assertNotIn("login", info)
         self.assertEqual(len(info["models"]), 2)
         self.assertEqual(self.post("claude/code", data).status_code, 503)
-        with patch("connect_claude.classify", return_value=ANSWER) as classify:
+        with patch("codevisor.review.connect_claude.classify", return_value=ANSWER) as classify:
             for key in ("claude_code", "claude_code_opus"):
                 self.assertEqual(_unix_json(self.broker, "/review/" + key, FACTS), ANSWER)
                 classify.assert_called_with("claude", service.MODEL_IDS[key], FACTS)
@@ -119,7 +119,7 @@ class DockerAccountTests(TestCase):
         (Path(self.home) / "codex").touch()
         self.post("codex/connect")
         self.assertEqual(self.wait("codex", "on")["models"], [service.MODEL_IDS["codex"]])
-        with patch("connect_codex.classify", return_value=ANSWER):
+        with patch("codevisor.review.connect_codex.classify", return_value=ANSWER):
             self.assertEqual(_unix_json(self.broker, "/review/codex", FACTS), ANSWER)
         restored = service.Account("codex", self.home)
         self.assertTrue(restored.marker.exists())
@@ -137,7 +137,7 @@ class DockerAccountTests(TestCase):
         with patch.dict(service.COMMANDS, codex=[sys.executable, "-c", "pass"]):
             self.post("codex/connect")
             self.assertFalse(self.wait("codex", "signed_out")["models"])
-        with patch("account_service.LOGIN_SECONDS", 0):
+        with patch("codevisor.review.account_service.LOGIN_SECONDS", 0):
             self.post("codex/connect")
             self.assertFalse(self.wait("codex", "signed_out")["models"])
         self.assertFalse(self.accounts["codex"].marker.exists())

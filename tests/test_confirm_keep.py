@@ -8,12 +8,12 @@ import threading
 import unittest
 from pathlib import Path
 
-import confirm_harness as harness
-import confirm_protocol as cp
-import confirm_runner
-import confirm_sandbox as cs
-import connect_confirm as cc
-from studio import confirm_attempts_view, confirm_sandbox_view
+from codevisor.sandbox import confirm_harness as harness
+from codevisor.sandbox import confirm_protocol as cp
+from codevisor.sandbox import confirm_runner
+from codevisor.sandbox import confirm_sandbox as cs
+from codevisor.sandbox import connect_confirm as cc
+from codevisor.web.studio import confirm_attempts_view, confirm_sandbox_view
 from tests.test_confirm_harness import FakeSandbox, finding, make_spec, respond
 from tests.test_connect_confirm import ENV, FakeBox, Harness, archive, request
 

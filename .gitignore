@@ -8,3 +8,4 @@ security.json
 dump.rdb
 confirmations/
 inputs/dependencies/*.zip
+.pytest_cache/

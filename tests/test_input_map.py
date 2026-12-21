@@ -9,11 +9,11 @@ from unittest.mock import patch
 
 from lxml import html
 
-import Backend
-from app import app, completed_status
-from automatic_review import _input_batch
-from input_inventory import Parser, syntax_markers, verify_inputs
-from review_protocol import (CATEGORIES, CONTROL_OPERATIONS, CONTROL_SHAPES, HANDLING_CHECKS,
+from codevisor.pipeline import backend
+from codevisor.web.app import app, completed_status
+from codevisor.review.automatic_review import _input_batch
+from codevisor.analysis.input_inventory import Parser, syntax_markers, verify_inputs
+from codevisor.review.review_protocol import (CATEGORIES, CONTROL_OPERATIONS, CONTROL_SHAPES, HANDLING_CHECKS,
                              parse_reviews, validate_facts)
 from tests.http_support import request_headers
 
@@ -65,10 +65,10 @@ class InputMapTests(TestCase):
         folder.mkdir()
         source = folder / "Card.php"
         source.write_bytes(b"<?php\n$title = $_GET['caption'];\n")
-        Backend.resubmit_file(str(source), owner="input-owner", review_provider="off", render_mode="studio")
+        backend.resubmit_file(str(source), owner="input-owner", review_provider="off", render_mode="studio")
         url = "/explore/labels/inputs?category=query"
         self.assertNotIn(b"data-review-status", self.client.get(url).data)
-        with patch("app.model_state", return_value={"state": "pending", "provider": "local"}):
+        with patch("codevisor.web.app.model_state", return_value={"state": "pending", "provider": "local"}):
             page = html.fromstring(self.client.get(url).data)
             [status] = page.xpath("//p[@role='status']/@data-review-status")
             self.assertEqual(self.client.get(status).get_json(), {"state": "pending"})
@@ -107,8 +107,8 @@ $callable = filter_var(...);
                     "followup": HANDLING_CHECKS[fact["handling"]][0]} for fact in facts} | controls
 
         with patch.dict("os.environ", {"CODEVISOR_REVIEW_SOCKET": "review.sock"}), \
-                patch("automatic_review._request_model", side_effect=review):
-            Backend.resubmit_file(str(source), owner="input-owner", review_provider="local", render_mode="studio")
+                patch("codevisor.review.automatic_review._request_model", side_effect=review):
+            backend.resubmit_file(str(source), owner="input-owner", review_provider="local", render_mode="studio")
         report = json.loads((folder / ".review-leads.json").read_bytes())
         inventory = report["inputs"]
         self.assertEqual([m["handling"]["kind"] for m in inventory["items"]], [
@@ -156,8 +156,8 @@ $callable = filter_var(...);
         folder.mkdir()
         source = folder / "Display.php"
         source.write_bytes(b"<?php\nhtmlentities('a');\nhtmlspecialchars('b');\n")
-        with patch("input_inventory.MAX_CONTROLS", 1):
-            Backend.resubmit_file(str(source), owner="input-owner", review_provider="off", render_mode="studio")
+        with patch("codevisor.analysis.input_inventory.MAX_CONTROLS", 1):
+            backend.resubmit_file(str(source), owner="input-owner", review_provider="off", render_mode="studio")
         url = "/studio/saved?view=security"
         self.assertIn(b"Showing links for the first 1", self.client.get(url).data)
         report = folder / ".review-leads.json"
@@ -192,8 +192,8 @@ $h = getenv(...);
         source = folder / "late.php"
         source.write_bytes(b"<?php\n" + b"$a = $_POST['label'];\n" * 5
                            + b"$b = filter_input(INPUT_SERVER, 'HTTP_X_LATE');\n")
-        with patch("input_inventory.MAX_MARKERS", 3):
-            Backend.resubmit_file(str(source), owner="input-owner", review_provider="off")
+        with patch("codevisor.analysis.input_inventory.MAX_MARKERS", 3):
+            backend.resubmit_file(str(source), owner="input-owner", review_provider="off")
         inventory = json.loads((folder / ".review-leads.json").read_bytes())["inputs"]
         self.assertEqual(inventory["counts"], {"form": 5, "headers": 1})
         self.assertTrue(inventory["truncated"])
@@ -224,8 +224,8 @@ $h = getenv(...);
         source = folder / "read.php"
         source.write_bytes(b"<?php\n$a = $_SERVER['HTTP_X_LABEL'];\n")
         locations = {"$_SERVER": {("other.php", 2), ("read.php", 3)}, "$_GET": {("read.php", 2)}}
-        with patch("explorer_artifacts.request_reference_locations", return_value=locations):
-            Backend.resubmit_file(str(source), owner="input-owner", review_provider="off")
+        with patch("codevisor.pipeline.explorer_artifacts.request_reference_locations", return_value=locations):
+            backend.resubmit_file(str(source), owner="input-owner", review_provider="off")
         page = self.client.get("/explore/mismatch/inputs")
         self.assertIn(b"No matching compiled read", page.data)
         self.assertIn(b"read.php:2", page.data)
@@ -247,10 +247,10 @@ $h = getenv(...);
 
         with (
             patch.dict("os.environ", {"CODEVISOR_REVIEW_SOCKET": "review.sock"}),
-            patch("automatic_review._request_model", side_effect=review),
-            patch("input_inventory.Parser", wraps=Parser) as parses,
+            patch("codevisor.review.automatic_review._request_model", side_effect=review),
+            patch("codevisor.analysis.input_inventory.Parser", wraps=Parser) as parses,
         ):
-            Backend.resubmit_file(str(source), owner="input-owner", review_provider="local")
+            backend.resubmit_file(str(source), owner="input-owner", review_provider="local")
         self.assertEqual(parses.call_count, 2)  # Inventory plus one independent check for this file.
         with app.test_request_context():
             result, _ = completed_status("triage", 1)
@@ -282,9 +282,9 @@ $h = getenv(...);
 
         with (
             patch.dict("os.environ", {"CODEVISOR_REVIEW_SOCKET": "review.sock"}),
-            patch("automatic_review._request_model", side_effect=review) as requested,
+            patch("codevisor.review.automatic_review._request_model", side_effect=review) as requested,
         ):
-            Backend.resubmit_file(str(source), owner="input-owner", review_provider="local")
+            backend.resubmit_file(str(source), owner="input-owner", review_provider="local")
         requested.assert_called_once()
         saved = json.loads((folder / ".review-leads.json").read_bytes())
         self.assertEqual(saved["items"], [])
@@ -302,7 +302,7 @@ $h = getenv(...);
 
     def test_upload_page_can_detect_a_late_codex_connection(self):
         with patch.dict("os.environ", {"CODEVISOR_CLOUD_SOCKET": "test.sock"}), \
-                patch("app.provider_options", side_effect=[
+                patch("codevisor.web.app.provider_options", side_effect=[
                     [{"id": "off", "model": "Static"}, {"id": "codex", "model": None}],
                     [{"id": "codex", "model": None}], [{"id": "codex", "model": "connected-model"}],
                 ]):
@@ -315,7 +315,7 @@ $h = getenv(...);
     def test_upload_queues_the_selected_option_and_rejects_unavailable(self):
         options = [{"id": "off", "model": "Static"}, {"id": "claude", "model": "claude-fixture"}]
         headers = request_headers(self.client)
-        with patch("app.provider_options", return_value=options), patch("app.high.enqueue_call") as enqueue:
+        with patch("codevisor.web.app.provider_options", return_value=options), patch("codevisor.web.app.high.enqueue_call") as enqueue:
             enqueue.return_value.get_id.return_value = "queued"
             for provider, status in (("codex", 422), ("claude", 202)):
                 response = self.client.post("/upload", data={
