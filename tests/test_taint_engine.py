@@ -927,5 +927,43 @@ class FetchedContentTests(unittest.TestCase):
                          ["php.path_traversal.file_get_contents"])
 
 
+class HookParameterSourceTests(unittest.TestCase):
+    LOGINIZER = (
+        "<?php\nadd_action('wp_login_failed', 'loginizer_login_failed');\n"
+        "function loginizer_login_failed($username){\n    global $wpdb;\n"
+        "    $wpdb->query(\"UPDATE t SET username = '\".$username.\"' WHERE ip = '1'\");\n}\n")
+
+    def test_loginizer_login_failed_username_reaches_query(self):
+        report, data = scan(self.LOGINIZER)
+        found = by_class(report, "sqli")
+        self.assertEqual(len(found), 1, rules(report))
+        f = found[0]
+        self.assertEqual(f["rule"], "php.sqli.wpdb_query")
+        self.assertEqual((f["source"]["kind"], f["confidence"]), ("wp_hook_param", "medium"))
+        self.assertEqual(slice_of(data, "a.php", f["source"]), "$username")
+        self.assertEqual(f["scope"]["name"], "loginizer_login_failed")
+
+    def test_method_and_closure_callbacks(self):
+        method = ("<?php\nclass L {\n  function __construct(){ add_filter('authenticate', array($this, 'auth'), 30, 3); }\n"
+                  "  function auth($user, $name, $pass){ global $wpdb;\n"
+                  "    $wpdb->query(\"SELECT 1 FROM t WHERE a = '$user' AND n = '$name'\"); return $user; }\n}\n")
+        report, data = scan(method)
+        self.assertEqual([slice_of(data, "a.php", f["source"]) for f in by_class(report, "sqli")], ["$name"])
+        closure = ("<?php\nadd_action('wp_authenticate', function($login, $pass){ global $wpdb;\n"
+                   "  $wpdb->query(\"DELETE FROM t WHERE u = '$login'\"); });\n")
+        report, data = scan(closure)
+        self.assertEqual([f["source"]["kind"] for f in by_class(report, "sqli")], ["wp_hook_param"])
+
+    def test_hook_not_in_table_is_not_a_source(self):
+        report, _ = scan(self.LOGINIZER.replace("wp_login_failed", "wp_login"))
+        self.assertEqual(report["findings"], [])
+
+    def test_prepare_neutralizes_hook_argument(self):
+        code = ("<?php\nadd_action('wp_login_failed', 'failed');\nfunction failed($username){ global $wpdb;\n"
+                "  $wpdb->query($wpdb->prepare(\"UPDATE t SET username = %s\", $username));\n}\n")
+        report, _ = scan(code)
+        self.assertEqual(report["findings"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

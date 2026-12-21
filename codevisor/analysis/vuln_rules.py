@@ -59,6 +59,13 @@ WP_REQUEST_METHODS = frozenset({
 FILTER_INPUT_FUNCTIONS = frozenset({"filter_input", "filter_input_array"})
 RAW_FILTERS = frozenset({"filter_unsafe_raw", "filter_default"})
 INPUT_STREAM = "php://input"
+# WordPress hooks whose callback arguments are unescaped visitor input:
+# hook name -> 0-based callback parameter positions.
+WP_HOOK_SOURCE_PARAMS = {
+    "wp_login_failed": (0,),   # ($username) typed on the login form
+    "authenticate": (1, 2),    # filter ($user, $username, $password)
+    "wp_authenticate": (0,),   # ($user_login, &$user_password)
+}
 
 
 def is_client_server_key(key):
@@ -299,7 +306,8 @@ LIMITATIONS = (
     "Path conditions are only recognised for simple type, in_array and literal "
     "comparison guards; other validation is not evaluated.",
     "Dynamic features (variable variables, callbacks held in strings or arrays, "
-    "dynamic includes of project files, hooks) are not followed.",
+    "dynamic includes of project files, hooks) are not followed. Arguments of the "
+    "WordPress login hooks are the only hook arguments treated as sources.",
     "Sanitizer effectiveness is context-insensitive (for example esc_html used "
     "inside a script or attribute context).",
 )

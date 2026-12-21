@@ -299,6 +299,7 @@ class Engine:
         self.deep_files = set()
         self.props = {}               # (class_key, prop) -> tainted facts written anywhere in the class
         self.prop_readers = {}        # (class_key, prop) -> decl ids that read it
+        self.hook_params = {}         # decl id -> {hook: source parameter positions}
         self.queue = deque()
         self.queued = set()
         self.counts = {}
@@ -307,6 +308,12 @@ class Engine:
         if did not in self.queued:
             self.queue.append(did)
             self.queued.add(did)
+
+    def add_hook_source(self, decl, hook, positions):
+        hooks = self.hook_params.setdefault(decl.id, {})
+        if hooks.get(hook) != positions:
+            hooks[hook] = positions
+            self.enqueue(decl.id)
 
     def add_prop_facts(self, key, facts):
         old = self.props.get(key, ())
@@ -650,6 +657,8 @@ class Engine:
                 if p.type == "property_promotion_parameter" and decl.class_key:
                     scope.store_prop(decl.class_key, name, st[name], p)
                 index += 1
+        for hook, positions in sorted(self.hook_params.get(decl.id, {}).items()):
+            scope.seed_hook_params(decl.node, hook, positions, st)
         body = decl.node.child_by_field_name("body")
         if body is not None:
             scope.ex_seq(body.children, st)
@@ -690,7 +699,10 @@ class Engine:
         if f.inter:
             limitations.append("Flow crosses a function boundary through call summaries; "
                                "reachability of the call site is not evaluated.")
-        if o.conf != "high":
+        if o.kind == "wp_hook_param":
+            limitations.append("Source is a WordPress hook argument; the hook is assumed "
+                               "to run with the visitor's request values.")
+        elif o.conf != "high":
             limitations.append("Source recognised by accessor name only.")
         for s in sanitizers:
             if s["effect"] == "weak":
@@ -910,6 +922,42 @@ class Scope:
         shown = re.sub(r"\s+", " ", label)[:100]
         origin = Origin(self.path, sp, kind, shown, conf, None, upload)
         return (Fact(origin, ((self.path, sp, "source " + shown),), neut, NONE, (), False),)
+
+    def seed_hook_params(self, node, hook, positions, st):
+        """Mark the parameters a WordPress hook fills with visitor input as sources."""
+        plist = node.child_by_field_name("parameters")
+        index = 0
+        for p in plist.named_children if plist is not None else ():
+            if p.type not in ("simple_parameter", "variadic_parameter", "property_promotion_parameter"):
+                continue
+            nm = p.child_by_field_name("name")
+            if nm is None:
+                continue
+            if index in positions:
+                name = self.vname(nm)
+                label = "$%s (%s hook argument %d)" % (name, hook, index + 1)
+                st[name] = t_join(st.get(name, ()), self.source(nm, "wp_hook_param", label, "medium"))
+            index += 1
+
+    def register_hook(self, args, st):
+        """add_action/add_filter: seed the callback's visitor-controlled parameters."""
+        hook = self.lit(args[0].node)
+        positions = vr.WP_HOOK_SOURCE_PARAMS.get(hook) if hook else None
+        callback = args[1].node
+        while callback is not None and callback.type == "parenthesized_expression":
+            callback = self.first_named(callback)
+        if not positions or callback is None:
+            return
+        if callback.type in ("anonymous_function", "arrow_function"):
+            seeds = ((hook, positions),)
+            if callback.type == "anonymous_function":
+                self.ev_closure(callback, st, seeds)
+            else:
+                self.ev_arrow(callback, st, seeds)
+            return
+        decl = self.callable_decl(callback)
+        if decl is not None:
+            self.eng.add_hook_source(decl, hook, positions)
 
     def report(self, sink, taint):
         eng = self.eng
@@ -1683,7 +1731,7 @@ class Scope:
         self.ev_default(node, st)
         return ()
 
-    def ev_closure(self, node, st):
+    def ev_closure(self, node, st, seeds=()):
         body = node.child_by_field_name("body")
         if body is None:
             return ()
@@ -1703,16 +1751,20 @@ class Scope:
                 cst[k] = v
         for p in params:
             cst.pop(p, None)
+        for hook, positions in seeds:
+            self.seed_hook_params(node, hook, positions, cst)
         self.run_child(node, cst, lambda child, state: child.ex_seq(body.children, state))
         return ()
 
-    def ev_arrow(self, node, st):
+    def ev_arrow(self, node, st, seeds=()):
         body = node.child_by_field_name("body")
         if body is None:
             return ()
         cst = dict(st)
         for p, _ in self.eng.params_of(self.data, node):
             cst.pop(p, None)
+        for hook, positions in seeds:
+            self.seed_hook_params(node, hook, positions, cst)
         self.run_child(node, cst, lambda child, state: child.ev(body, state))
         return ()
 
@@ -1793,6 +1845,9 @@ class Scope:
         handled = False
         if name in vr.HEADER_SOURCE_FUNCTIONS:
             return (self.source(node, "header_function", self.text(node)),)
+        if name in ("add_action", "add_filter") and n >= 2:
+            self.register_hook(args, st)
+            return ((),)
         if name in vr.WP_QUERY_VAR_FUNCTIONS:
             return (self.source(node, "wp_query_var", self.text(node), "medium"),)
         if name in vr.FILTER_INPUT_FUNCTIONS:
