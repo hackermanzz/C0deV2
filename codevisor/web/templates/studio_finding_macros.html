@@ -4,6 +4,17 @@
 {%- elif rec and rec.state=='failed' -%}<span class="ai-badge">AI check failed</span>
 {%- else -%}<span class="ai-badge">Not yet reviewed by AI</span>{%- endif -%}
 {%- endmacro %}
+{% macro suppressed_reason(item) -%}
+Suppressed because {% for entry in item.suppressed_by %}{{ entry.name }}(){% if not loop.last %} and {% endif %}{% endfor %} {{ 'was reviewed as a validator' if item.suppressed_by|length == 1 else 'were reviewed as validators' }}.
+{%- endmacro %}
+{% macro undo_form(item, back=none) %}
+<form method="post" action="{{ url_for('studio_validators_reject', filename=filename, **finding_filters) }}">
+    <input type="hidden" name="request_token" value="{{ request_token() }}">
+    {% for entry in item.suppressed_by %}<input type="hidden" name="function" value="{{ entry.function_id }}">{% endfor %}
+    <input type="hidden" name="{{ 'back' if back else 'finding' }}" value="{{ back or item.id }}">
+    <button class="tool"{% if validators_busy %} disabled{% endif %}>Undo</button>
+</form>
+{% endmacro %}
 {% macro confirm_badge(crec) -%}
 {%- set key = confirm_view(crec, confirmation.active).key if confirmation else none -%}
 {%- if key %} <span class="ai-badge confirm-badge confirm-{{ key }}" data-confirm="{{ key }}" title="Dynamic confirmation in a disposable offline sandbox">{{ confirm_labels[key] }}</span>{% endif -%}

@@ -35,11 +35,13 @@ Keep Flask/RQ, file-backed navigation and the compile-only VLD adapter. The mile
 | 28 | Ambiguous calls and receiver types | Engine version 3 takes the receiver class from `new` and follows up to 3 candidates of an ambiguous call as low-confidence assumptions. No proven finding changed on 41 sample archives. None of 15 sampled assumed findings was a confirmed flow. [Results](TESTING.md#ambiguous-calls-and-receiver-types) |
 | 29 | Exact traces | Engine version 4 follows each untrusted value on its array key path through assignments, checks, calls, returns and properties. Findings on 41 sample archives went from 1,576 to 1,164. 2 of 20 sampled assumed findings are real flows. [Results](TESTING.md#exact-traces) |
 | 30 | Checks, fixed keys and callbacks | Engine version 5 understands `array_map` callbacks, loops over fixed lists, simple project checks and registered WordPress callbacks. Findings on 41 sample archives went from 1,164 to 1,115. All 49 removed findings were read and were false. [Results](TESTING.md#checks-fixed-keys-and-callbacks) |
+| 31 | Project validators reviewed by Claude | A worker job asks Claude to review project validators. A second scan reads the saved reviews and moves covered findings to "Suppressed by validator". The scan without reviews is identical on 41 sample archives. The live review is open. [Results](TESTING.md#project-validators-reviewed-by-claude) |
 
 **Next refinements.**
 
 - Infer receiver types for typed parameters, typed properties and factory methods (`X::instance()`).
-- Review project validators that are more than one simple check (milestone B of the [plan](prompts/taint-gaps.md)).
+- After the user approves it, run the live review of milestone B and compare its answers with a hand review ([plan](prompts/taint-gaps.md)).
+- Follow a check result through a variable, a comparison with `true` or `false`, `&&` as a statement, `continue`, and a bare `die;`. [Known gaps](TESTING.md#project-validators-reviewed-by-claude)
 - Add second-order sources (`$wpdb->get_*` results, `get_option`, `get_post_meta`) as low-confidence sources.
 - Add framework packs: Laravel request and DB facades, Symfony, plain PDO applications.
 - Triage findings through the existing bounded review protocol, sending finding IDs and structural facts only.

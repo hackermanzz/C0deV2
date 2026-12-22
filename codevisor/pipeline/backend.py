@@ -18,6 +18,7 @@ from codevisor.pipeline.explorer_artifacts import enqueue_model_review, stage_mo
 from codevisor.review.finding_summary import enqueue_summary
 from codevisor.review.finding_triage import enqueue_triage
 from codevisor.review.review_protocol import CLAUDE_CODE_PROVIDERS
+from codevisor.review.validator_review import enqueue_validator_review
 from codevisor.analysis.review_model import build_review_model
 from codevisor.pipeline.rendering import GRAPH_LIBRARY, V_LIBRARY, aggregate_fits, aggregate_limit_marker, graph_ext
 from codevisor.pipeline.revision_store import RevisionError, RevisionInputError, RevisionStore, publish_owner
@@ -39,8 +40,10 @@ def resubmit_file(file, upload_folder=None, owner=None, revision_id=None, review
             enqueue_model_review(Path(destination), owner, ticket)
         if review_provider in CLAUDE_CODE_PROVIDERS and review_model:
             # The static revision and its findings are published. Triage is an explicit per-submission choice.
-            enqueue_summary(Path(destination), owner, review_provider, review_model)
-            enqueue_triage(Path(destination), owner, review_provider, review_model)
+            # The validator review runs first and starts the summary and triage when it ends.
+            if not enqueue_validator_review(Path(destination), owner, review_provider, review_model, chain=True):
+                enqueue_summary(Path(destination), owner, review_provider, review_model)
+                enqueue_triage(Path(destination), owner, review_provider, review_model)
         return destination
 
     destination = _analyze_upload(file, upload_folder, review_provider, render_mode)

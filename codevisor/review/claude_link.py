@@ -13,6 +13,8 @@ from codevisor.review.review_protocol import CLAUDE_CODE_TIMEOUT, MAX_BYTES, par
 from codevisor.review.summary_protocol import SUMMARY_MAX_RESPONSE, SUMMARY_TIMEOUT, parse_summary_result, validate_summary_input
 from codevisor.review.triage_protocol import (TRIAGE_MAX_REQUEST, TRIAGE_MAX_RESPONSE, TRIAGE_TIMEOUT,
                              parse_triage_result, validate_bundle)
+from codevisor.review.validator_protocol import (VALIDATOR_MAX_REQUEST, VALIDATOR_MAX_RESPONSE, VALIDATOR_TIMEOUT,
+                                parse_validator_result, validate_validator_bundle)
 
 
 # Abstract Unix sockets are local to this container's network namespace.
@@ -25,14 +27,15 @@ STATUS_LIMIT = 1024
 
 
 def send_request(payload, timeout=0.35, address=ADDRESS, limit=TRIAGE_MAX_REQUEST + ENVELOPE):
-    """Ask the link; the answer is bounded by the request kind (status, facts, triage)."""
+    """Ask the link; the answer is bounded by the request kind (status, facts, triage, ...)."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout)
         client.connect(address)
         client.sendall(json.dumps(payload, separators=(",", ":")).encode() + b"\n")
         with client.makefile("rb") as stream:
             reply_limit = {"triage": TRIAGE_LIMITS[1], "facts": MAX_BYTES,
-                           "summary": SUMMARY_MAX_RESPONSE, "spec": SPEC_MAX_RESPONSE}.get(_kind(payload), STATUS_LIMIT)
+                           "summary": SUMMARY_MAX_RESPONSE, "spec": SPEC_MAX_RESPONSE,
+                           "validator": VALIDATOR_MAX_RESPONSE}.get(_kind(payload), STATUS_LIMIT)
             return read_message(stream, reply_limit)
 
 
@@ -51,7 +54,7 @@ class LinkHandler(StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(10)
         try:
-            request = read_message(self.rfile, TRIAGE_MAX_REQUEST + ENVELOPE)
+            request = read_message(self.rfile, max(TRIAGE_MAX_REQUEST, VALIDATOR_MAX_REQUEST) + ENVELOPE)
             result = None
             server = self.server
             if request == "status":
@@ -68,6 +71,14 @@ class LinkHandler(StreamRequestHandler):
                     result = server.exchange({"kind": "triage", "model": server.model, "bundle": bundle},
                                              TRIAGE_TIMEOUT + 10, TRIAGE_MAX_RESPONSE)
                     result = parse_triage_result(bundle, result)
+                    if result["model"] != server.model:
+                        raise ValueError("Unexpected model")
+                elif request.keys() == {"kind", "bundle", "model"} and request["kind"] == "validator" \
+                        and validate_validator_bundle(request["bundle"]):
+                    bundle = request["bundle"]
+                    result = server.exchange({"kind": "validator", "model": server.model, "bundle": bundle},
+                                             VALIDATOR_TIMEOUT + 10, VALIDATOR_MAX_RESPONSE)
+                    result = parse_validator_result(bundle, result)
                     if result["model"] != server.model:
                         raise ValueError("Unexpected model")
                 elif request.keys() == {"kind", "input", "model"} and request["kind"] == "summary" \

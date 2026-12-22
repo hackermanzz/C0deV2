@@ -3,6 +3,7 @@
 import json
 import re
 
+from codevisor.analysis.taint_engine import function_id
 from codevisor.sandbox.confirm_protocol import PLACEHOLDER, SANDBOX_URL
 
 RADIUS = 10
@@ -289,3 +290,64 @@ def confirm_spec_summary(spec):
     return {"template": spec.get("template"), "role": spec.get("role"), "oracle": oracle.get("kind"),
             "fixtures": len(fixtures), "rationale": spec.get("rationale"), "watches": watches,
             "baseline": isinstance(oracle.get("baseline"), list)}
+
+
+VALIDATOR_KINDS = {"returns_clean": "Returns a safe value", "true_if_safe": "Returns true only for a safe value",
+                   "false_if_safe": "Returns false only for a safe value",
+                   "exits_if_unsafe": "Stops the request for an unsafe value", "not_a_validator": "Not a validator"}
+VALIDATOR_STATES = {"none": "Not reviewed", "queued": "Queued", "running": "Running", "failed": "Failed",
+                    "reviewed": "Reviewed", "rejected": "Rejected", "outdated": "Out of date"}
+
+
+def project_functions(db, query="", limit=-1, offset=0):
+    """Functions and methods of the explorer index, with the ids the taint engine uses."""
+    rows = db.execute("""
+        SELECT s.id, s.name, s.path, a.start_byte, a.start_line
+        FROM scopes s JOIN anchors a ON a.scope_id=s.id AND a.kind='declaration'
+        WHERE s.kind IN ('function','method') AND instr(s.search_text, ?)>0
+        ORDER BY s.path COLLATE BINARY, s.id LIMIT ? OFFSET ?""", (query.casefold(), limit, offset))
+    return [{"id": function_id(path, start), "scope_id": scope_id, "name": name, "path": path, "line": line}
+            for scope_id, name, path, start, line in rows]
+
+
+def validator_cards(ids, report, reviews, active, functions):
+    """One display card per function id. Model text stays plain text for the template to escape.
+
+    `functions` is the explorer index by function id; `active` says whether a validator review job is live.
+    """
+    validators = report.get("validators") or {}
+    known = {item["id"]: item for item in validators.get("functions", [])}
+    cards = []
+    for ident in ids:
+        record, function, indexed = reviews.get(ident) or {}, known.get(ident) or {}, functions.get(ident) or {}
+        review = record.get("review")
+        state = record.get("state")
+        if state in {"queued", "running"} and active:
+            shown = state
+        elif record.get("rejected"):
+            shown = "rejected"
+        elif state in {"queued", "running", "failed"}:
+            shown = "failed"
+        elif not review:
+            shown = "none"
+        elif ident in validators.get("ignored", []) or function.get("digest") not in (None, record.get("digest")):
+            shown = "outdated"
+        else:
+            shown = "reviewed"
+        parameter, names = (review or {}).get("parameter"), function.get("parameters") or []
+        if isinstance(parameter, int):
+            parameter = names[parameter] if 0 <= parameter < len(names) else "number %d" % (parameter + 1)
+        cards.append({
+            "id": ident, "state": shown, "label": VALIDATOR_STATES[shown], "review": review,
+            "kind": VALIDATOR_KINDS.get((review or {}).get("kind"), "Unknown"), "parameter": parameter,
+            "name": function.get("name") or record.get("name") or indexed.get("name") or ident,
+            "path": function.get("path") or record.get("path") or indexed.get("path") or "",
+            "line": (function.get("span") or {}).get("start_line") or record.get("line") or indexed.get("line"),
+            "scope_id": indexed.get("scope_id"), "model": record.get("model"),
+            "error": record.get("error_code") if shown == "failed" else None,
+            "suppresses": sum(any(entry["function_id"] == ident for entry in item.get("suppressed_by", []))
+                              for item in report.get("suppressed", [])),
+            # A rejected review that the last scan still used can be rejected again, which runs the scan again.
+            "can_reject": bool(review) and (not record.get("rejected") or ident in validators.get("applied", [])),
+        })
+    return cards

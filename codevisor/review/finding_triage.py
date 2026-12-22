@@ -18,6 +18,7 @@ from tempfile import TemporaryDirectory
 import rq
 from redis import RedisError
 
+from codevisor.analysis.vuln_scan import all_findings
 from codevisor.review.automatic_review import UnixModelConnection
 from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME
 from codevisor.review.review_protocol import CLAUDE_CODE_PROVIDERS
@@ -32,6 +33,7 @@ REMAINING_LIMIT = 100
 SOCKET_TIMEOUT = TRIAGE_TIMEOUT + 60
 PER_FINDING_SECONDS = 270
 RETRY_DELAY = 3.0
+ERROR_CODES = {404: "unavailable", 400: "rejected", 502: "provider_error", 503: "busy"}
 ACTIVE_JOBS = {"queued", "started", "deferred", "scheduled"}
 log = logging.getLogger(__name__)
 
@@ -67,20 +69,20 @@ def select_findings(report, triage, finding_ids=None, limit=TOP_LIMIT):
     return [item["id"] for item in ranked if item["id"] not in done][:limit]
 
 
-def request_triage(path, provider, model, bundle, timeout=SOCKET_TIMEOUT):
+def request_bundle(path, route, model, bundle, timeout=SOCKET_TIMEOUT, limit=TRIAGE_MAX_RESPONSE):
     """POST one bundle to the broker. Returns (status, payload); payload is None unless status is 200."""
     connection = UnixModelConnection(path, timeout)
     try:
         body = json.dumps({"bundle": bundle}, separators=(",", ":"))
-        connection.request("POST", f"/triage/{provider}", body,
+        connection.request("POST", route, body,
                            {"Content-Type": "application/json", "X-Codevisor-Model": model})
         with connection.getresponse() as response:
             status = response.status
-            content = response.read(TRIAGE_MAX_RESPONSE + 1)
+            content = response.read(limit + 1)
         if status != 200:
             return status, None
-        if len(content) > TRIAGE_MAX_RESPONSE:
-            raise ValueError("Triage response exceeded the supported size")
+        if len(content) > limit:
+            raise ValueError("Broker response exceeded the supported size")
         return status, json.loads(content)
     finally:
         connection.close()
@@ -92,7 +94,8 @@ class _Run:
         self.store = RevisionStore(self.folder.parent)
         self.report_bytes = (self.folder / FINDINGS_NAME).read_bytes()
         self.report = json.loads(self.report_bytes)
-        saved = read_triage(self.folder, {item["id"] for item in self.report.get("findings", [])})
+        # Suppressed findings keep their verdicts: a rejected validator review brings them back.
+        saved = read_triage(self.folder, {item["id"] for item in all_findings(self.report)})
         self.findings = dict(saved["findings"]) if saved else {}
         self.job = {"state": "running", "provider": provider, "model": model, "job": job,
                     "started": time.time(), "finished": None, "requested": 0, "done": 0, "failed": 0}
@@ -213,7 +216,7 @@ def _one(run, make, ident, socket_path, provider, model):
     deadline = started + TRIAGE_TIMEOUT
     while True:
         try:
-            status, payload = request_triage(socket_path, provider, model, bundle)
+            status, payload = request_bundle(socket_path, f"/triage/{provider}", model, bundle)
         except TimeoutError:
             run.mark(ident, "failed", error_code="timeout")
             return "failed"
@@ -227,7 +230,7 @@ def _one(run, make, ident, socket_path, provider, model):
     if status == 409:
         return "model_changed"
     if status != 200:
-        code = {404: "unavailable", 400: "rejected", 502: "provider_error", 503: "busy"}.get(status, "provider_error")
+        code = ERROR_CODES.get(status, "provider_error")
         run.mark(ident, "failed", error_code=code, duration_ms=elapsed)
         return "failed"
     try:

@@ -99,6 +99,36 @@ for (const form of document.querySelectorAll("form.remove")) {
     });
 }
 
+// Shared by the findings view and the validators page. `done` shows the finished state.
+let validatorTimer;
+function watchValidators(done) {
+    clearTimeout(validatorTimer);
+    const panel = document.querySelector("[data-validator-status]");
+    if (!panel) return;
+    async function check() {
+        try {
+            const response = await fetch(panel.dataset.validatorStatus);
+            if (!response.ok) throw new Error();
+            const status = await response.json();
+            if (!panel.isConnected) return;
+            if (status.state === "queued" || status.state === "running") {
+                panel.textContent = status.state === "queued" ? "Validator review queued"
+                    : !status.requested ? "Scanning again with the reviews"
+                    : "Reviewing validators " + Math.min(status.done + status.failed + 1, status.requested) +
+                        " of " + status.requested;
+                validatorTimer = setTimeout(check, document.hidden ? 8000 : 2500);
+                return;
+            }
+            await done(panel);
+        } catch {
+            panel.textContent = "Could not refresh the validator review. Reload to see its results.";
+        }
+    }
+    validatorTimer = setTimeout(check, 1500);
+}
+
+if (!document.querySelector(".work")) watchValidators(() => location.reload());
+
 if (document.querySelector(".work")) {
     const storageKey = "studio:" + location.pathname;
     const drafts = new Map();
@@ -249,6 +279,16 @@ if (document.querySelector(".work")) {
         watchTriage();
         watchSummary();
         watchConfirm();
+        watchReviews();
+    }
+
+    function watchReviews() {
+        watchValidators(async panel => {
+            const updated = await fetch(panel.dataset.refresh);
+            if (!updated.ok) throw new Error();
+            const fresh = new DOMParser().parseFromString(await updated.text(), "text/html");
+            if (panel.isConnected) refreshFindings(fresh);
+        });
     }
 
     function selectVariable(token) {
@@ -335,14 +375,18 @@ if (document.querySelector(".work")) {
         const offset = main.scrollTop;
         // Background model jobs must not replace the owner's form while they type.
         for (const selector of ["section.findings", "#finding-detail .finding-meta", "#finding-detail .finding-toolbar",
-                                "#finding-detail .ai-verdict", "#finding-detail .confirm-section"]) {
+                                "#finding-detail .ai-verdict", "#finding-detail .confirm-section",
+                                "#finding-detail .suppression", "#finding-detail .validators-section"]) {
             const next = fresh.querySelector(selector);
             const current = document.querySelector(selector);
             if (next && current) current.replaceWith(next);
         }
         main.scrollTop = offset;
         markViewed();
+        watchTriage();
+        watchSummary();
         watchConfirm();
+        watchReviews();
     }
 
     // Only reuse the reader for URLs in this revision. Every response still passes Flask's checks.

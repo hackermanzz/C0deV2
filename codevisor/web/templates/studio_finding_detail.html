@@ -1,4 +1,5 @@
-{% from 'studio_finding_macros.html' import ai_badge, confirm_badge with context %}
+{% from 'studio_finding_macros.html' import ai_badge, confirm_badge, suppressed_reason, undo_form with context %}
+{% from 'studio_validator_macros.html' import validator_card, review_notes with context %}
 {% set rec = triage.findings.get(finding.id) if triage else none %}
 {% set crec = confirmation.findings.get(finding.id) if confirmation else none %}
 {% set cview = confirm_view(crec, confirmation.active) if confirmation else none %}
@@ -23,30 +24,38 @@
         <span class="chip" title="{{ finding.rule }}">{{ finding.cwe }}</span>
         <span class="chip" title="Priority score, 0 to 100">P{{ finding.priority }}</span>
         {{ ai_badge(rec) }}{{ confirm_badge(crec) }}</p>
+    <div class="suppression">{% if finding.suppressed_by %}
+        <div class="notice">
+            <p>{{ suppressed_reason(finding) }}</p>
+            <p><small>Undo rejects the review. Other findings that the same review suppresses can come back.</small></p>
+            {{ undo_form(finding) }}
+        </div>
+    {% endif %}</div>
 
     <div class="finding-toolbar" role="toolbar" aria-label="Finding actions">
         <a class="tool" data-key="s" href="{{ url_for(link, view='source', finding=finding.id, at='sink', **navigation) }}" title="Open the sink: {{ finding.sink.path }}:{{ finding.sink.span.start_line }} (s)">{{ icon('sink') }}<span>Sink</span></a>
         <a class="tool" data-key="o" href="{{ url_for(link, view='source', finding=finding.id, at='source', **navigation) }}" title="Open the source: {{ finding.source.path }}:{{ finding.source.span.start_line }} (o)">{{ icon('input') }}<span>Source</span></a>
-        {% if claude_models %}
+        {% if claude_models and not finding.suppressed_by %}
         <form method="post" action="{{ url_for('studio_triage',filename=filename) }}" class="tool-form">
             <input type="hidden" name="request_token" value="{{ request_token() }}">
             {% if claude_models|length > 1 %}
             <select name="provider" aria-label="Claude model" class="tool-select">{% for option in claude_models %}<option value="{{ option.id }}">{{ option.label }} · {{ option.model }}</option>{% endfor %}</select>
             {% else %}<input type="hidden" name="provider" value="{{ claude_models[0].id }}">{% endif %}
             <input type="hidden" name="scope" value="finding"><input type="hidden" name="finding" value="{{ finding.id }}">
-            <button class="tool" title="Ask Claude to read the code again and judge this finding"{% if triage_busy %} disabled{% endif %}>{{ icon('spark') }}<span>Re-check with Claude</span></button>
+            <button class="tool" title="Ask Claude to read the code again and judge this finding"{% if triage_busy or validators_reviewing %} disabled{% endif %}>{{ icon('spark') }}<span>Re-check with Claude</span></button>
         </form>
         {% endif %}
         {% if confirm_action and confirm_action.show %}
         <form method="post" action="{{ url_for('studio_confirm',filename=filename) }}" class="confirm-actions">
             <input type="hidden" name="request_token" value="{{ request_token() }}">
             <input type="hidden" name="finding" value="{{ finding.id }}">
-            <button class="tool primary" title="Claude writes a test plan; it runs in a disposable offline WordPress sandbox on this computer."{% if not confirm_action.enabled %} disabled{% endif %}>{{ icon('flask') }}<span>{{ 'Run again' if ran else 'Run dynamic test' }}</span></button>
+            <button class="tool primary" title="Claude writes a test plan; it runs in a disposable offline WordPress sandbox on this computer."{% if not confirm_action.enabled or validators_reviewing %} disabled{% endif %}>{{ icon('flask') }}<span>{{ 'Run again' if ran else 'Run dynamic test' }}</span></button>
             <select name="php" class="tool-select" aria-label="PHP version for the sandbox" title="Auto: Claude picks a version when the finding depends on one, otherwise PHP 8.3 or what the plugin needs. Older PHP runs an older WordPress (7.4: up to 6.1, 8.0: up to 6.4). The first test on a version downloads its image, about a minute.">
                 <option value="">PHP: Auto</option>
                 {% for version in confirm_action.php_choices %}<option value="{{ version }}"{% if version == confirm_action.php %} selected{% endif %}>PHP {{ version }}</option>{% endfor %}
             </select>
-            {% if confirm_action.busy %}<small class="tool-hint">A dynamic test is already queued or running.</small>
+            {% if validators_reviewing %}<small class="tool-hint">A validator review is running.</small>
+            {% elif confirm_action.busy %}<small class="tool-hint">A dynamic test is already queued or running.</small>
             {% elif not confirm_action.connected %}<small class="tool-hint confirm-helper">Waiting for the sandbox. Check that the Docker sandbox service is running.</small>{% endif %}
         </form>
         {% endif %}
@@ -61,6 +70,16 @@
         {% else %}<li>No intermediate steps recorded.</li>{% endfor %}
         </ol>
     </section>
+
+    {% if validator_state %}
+    <section class="validators-section" aria-label="Validators on this path">
+        <h4>Validators on this path</h4>
+        {% if validator_cards %}{{ review_notes() }}{% endif %}
+        {% for card in validator_cards %}{{ validator_card(card, finding_filters, finding_id=finding.id) }}
+        {% else %}<p><small>No project function is recorded on this path.</small></p>{% endfor %}
+        <p><a href="{{ url_for('studio_validators', filename=filename) }}">Search all project functions</a></p>
+    </section>
+    {% endif %}
 
     <section class="ai-verdict" aria-label="AI assessment">
         <h4>{{ icon('spark') }} AI assessment {% if rec and rec.model %}<small><code>{{ rec.model }}</code></small>{% endif %}</h4>

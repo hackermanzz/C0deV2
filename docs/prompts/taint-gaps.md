@@ -12,7 +12,7 @@ Do one milestone at a time. After each milestone, report the results and wait fo
 | Milestone | Gap | Uses the model | Main files |
 |---|---|---|---|
 | A | `array_map` callbacks, keys from fixed lists, simple project checks, hook callbacks | No | `taint_engine.py`, `vuln_rules.py` |
-| B | Project validators, reviewed by Claude | Yes | New review job, `taint_engine.py`, Studio |
+| B (built; live review open) | Project validators, reviewed by Claude | Yes | New review job, `taint_engine.py`, Studio |
 | C | Exposure of assumed findings | No | `entry_points.py` |
 
 Section 7 lists the work that is not in this plan.
@@ -120,6 +120,8 @@ Add these to `test_taint_engine.py`, and add one unsafe and one `// expect-none`
 - No plugin becomes `truncated`, and the summed scan time does not grow by more than 50%.
 
 ## 5. Milestone B: project validators reviewed by Claude
+
+Built on 2026-12-22. [Results](../TESTING.md#project-validators-reviewed-by-claude). The live review in B7 and the comparison in B8 are open. They need the user's approval.
 
 Example: `getDupInstFolderName()` in `duplicator.5.3.0` validates `dup_folder`, and `validateIpAddress()` in `wp-gdpr-compliance.1.4.2` validates an IP address. Both cause many low-confidence findings. Use them as targets, but do not assume that they are safe. The review must decide.
 

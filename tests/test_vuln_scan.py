@@ -10,7 +10,8 @@ from unittest import TestCase
 from zipfile import ZipFile
 
 from codevisor.analysis import scan
-from codevisor.analysis.vuln_scan import LEVELS, run_scan, to_sarif
+from codevisor.analysis.taint_engine import describe_functions, function_id
+from codevisor.analysis.vuln_scan import LEVELS, all_findings, run_scan, to_sarif
 
 PLUGIN = b"""<?php
 add_action('wp_ajax_nopriv_cv_search', 'cv_search');
@@ -225,3 +226,43 @@ class CliTests(TestCase):
         paths = [path for path, _ in scan.read_directory(self.project)]
         self.assertEqual(paths, sorted(paths))
         self.assertEqual(set(paths), {"UPPER.PHP", "includes/safe.php", "plugin.php"})
+
+
+class ReviewedScanTests(TestCase):
+    CODE = (b"<?php\nadd_action('wp_ajax_nopriv_cv', 'cv');\nfunction cv_ok($v){ return lookup($v); }\n"
+            b"function cv(){ $v = $_GET['v']; if (cv_ok($v)) { echo $v; } }\n")
+
+    def setUp(self):
+        sources = [("p.php", self.CODE)]
+        fid = function_id("p.php", self.CODE.index(b"function cv_ok"))
+        digest = describe_functions(sources, [fid])[fid]["digest"]
+        self.review = {"function_id": fid, "kind": "true_if_safe", "parameter": 0, "classes": ["xss"],
+                       "digest": digest}
+        self.sources = sources
+
+    def test_suppressed_findings_are_annotated_and_not_counted(self):
+        plain = run_scan(self.sources)
+        self.assertNotIn("suppressed", plain)
+        self.assertNotIn("validators", plain)
+        self.assertEqual(all_findings(plain), plain["findings"])
+        report = run_scan(self.sources, reviews=[self.review])
+        (hidden,) = report["suppressed"]
+        self.assertEqual(hidden["class"], "xss")
+        self.assertEqual(hidden["reachability"]["exposure"], "unauthenticated")
+        self.assertIsInstance(hidden["priority"], int)
+        self.assertNotIn(hidden["id"], [f["id"] for f in report["findings"]])
+        self.assertNotIn("xss", report["counts"]["by_class"])
+        self.assertEqual(all_findings(report), [*report["findings"], hidden])
+        self.assertEqual(report["validators"]["applied"], [self.review["function_id"]])
+
+    def test_sarif_suppressions(self):
+        report = run_scan(self.sources, reviews=[self.review])
+        run = to_sarif(report, tool_version="1")["runs"][0]
+        results = {r["partialFingerprints"]["codeVisualizer/v1"]: r for r in run["results"]}
+        (hidden,) = report["suppressed"]
+        self.assertEqual(results[hidden["id"]]["suppressions"],
+                         [{"kind": "external", "justification": "Reviewed validator: cv_ok"}])
+        self.assertIn(hidden["rule"], [rule["id"] for rule in run["tool"]["driver"]["rules"]])
+        self.assertEqual([r for i, r in results.items() if i != hidden["id"] and "suppressions" in r], [])
+        plain = to_sarif(run_scan(self.sources), tool_version="1")["runs"][0]["results"]
+        self.assertFalse([r for r in plain if "suppressions" in r])

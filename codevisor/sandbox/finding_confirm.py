@@ -19,6 +19,8 @@ from tempfile import TemporaryDirectory
 import rq
 from redis import RedisError
 
+from codevisor.analysis.vuln_scan import all_findings
+from codevisor.pipeline import finding_evidence as evidence
 from codevisor.review.automatic_review import UnixModelConnection
 from codevisor.sandbox.confirm_protocol import (LIMITS, ARCHIVE_NAME, AUTO_LIMIT, CONFIRM_MAX_RESPONSE, CONFIRM_NAME, CONFIRM_TIMEOUT,
                               PHP_CHOICES, SANDBOXES_NAME, SHA256, SPEC_ATTEMPTS, SPEC_MAX_RESPONSE, SPEC_TIMEOUT,
@@ -116,9 +118,13 @@ class _Run:
         self.report_bytes = (self.folder / FINDINGS_NAME).read_bytes()
         self.report = json.loads(self.report_bytes)
         self.digest = sha256(self.report_bytes).hexdigest()
-        ids = {item["id"] for item in self.report.get("findings", [])}
-        saved = read_confirmation(self.folder, ids)
-        self.findings = dict(saved["findings"]) if saved and saved.get("report_digest") == self.digest else {}
+        # A validator review rewrites the report without a source change. Results stay with their findings,
+        # suppressed ones too.
+        self.sources_digest = evidence.source_key(self.report)
+        saved = read_confirmation(self.folder, {item["id"] for item in all_findings(self.report)})
+        same = saved and (saved.get("report_digest") == self.digest
+                          or saved.get("sources_digest") == self.sources_digest)
+        self.findings = dict(saved["findings"]) if same else {}
         self.job = {"state": "running", "provider": provider, "model": model, "job": job, "started": time.time(),
                     "finished": None, "requested": 0, "done": 0, "failed": 0, "trigger": trigger}
         self.helper = {"connected": False}
@@ -156,8 +162,8 @@ class _Run:
             log.warning("Could not save the test transcript (%s)", type(error).__name__)
 
     def persist(self):
-        document = {"schema": 1, "report_digest": self.digest, "job": self.job, "helper": self.helper,
-                    "findings": self.findings}
+        document = {"schema": 1, "report_digest": self.digest, "sources_digest": self.sources_digest,
+                    "job": self.job, "helper": self.helper, "findings": self.findings}
         with TemporaryDirectory(prefix=".confirm-stage-", dir=self.folder) as stage:
             (Path(stage) / CONFIRM_NAME).write_text(json.dumps(document, separators=(",", ":")), encoding="utf-8")
             return self.store.install_explorer_artifacts(

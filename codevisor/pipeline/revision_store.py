@@ -45,7 +45,8 @@ MAX_REVIEW_NOTE_BYTES = 128 * 1024
 FINDING_EVIDENCE_NAME = ".finding-evidence.json"
 # Owner-side state kept beside the worker's records: Ended sandboxes (web) and test transcripts (worker).
 NOTEBOOK_NAME = ".studio-notebook.txt"
-PRIVATE_UPDATABLE = (FINDING_EVIDENCE_NAME, ".findings-sandboxes.json", ".findings-transcripts.json", NOTEBOOK_NAME)
+PRIVATE_UPDATABLE = (FINDING_EVIDENCE_NAME, ".findings-sandboxes.json", ".findings-transcripts.json", NOTEBOOK_NAME,
+                     ".validators.json")
 
 
 def _read_review_notes(path):

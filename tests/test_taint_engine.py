@@ -4,6 +4,7 @@ The snippets are only parsed; nothing here executes PHP.
 """
 
 import json
+import re
 import unittest
 
 from codevisor.analysis import taint_engine
@@ -1768,6 +1769,372 @@ class HookParameterSourceTests(unittest.TestCase):
         report, _ = scan("<?php\necho sanitize_user($_GET['u']);\n")
         found = by_class(report, "xss")
         self.assertEqual([f["confidence"] for f in found], ["low"])
+
+
+# -------------------------------------------------------------- reviewed validators
+IP = "function ip($v){ return lookup($v); }\n"                          # true_if_safe
+BAD = "function bad($v){ return lookup($v); }\n"                        # false_if_safe
+MUST = "function must($v){ if (!lookup($v)) { wp_die(); } }\n"          # exits_if_unsafe
+CLEAN = "function clean($v){ return preg_replace('/[^0-9.]/', '', $v); }\n"  # returns_clean
+
+
+def as_files(code):
+    if not isinstance(code, str):
+        return code
+    return {"a.php": "<?php\n" + code}
+
+
+def function_ids(files, name):
+    """Ids of every declaration of ``function name(`` in the files."""
+    return [taint_engine.function_id(path, match.start()) for path, text in files.items()
+            for match in re.finditer(r"function %s\(" % name, text)]
+
+
+def reviews_of(files, specs):
+    """Engine review entries for (name, kind, parameter, classes) specs, with the current digests."""
+    sources = [(path, text.encode("utf-8")) for path, text in files.items()]
+    out = []
+    for name, kind, parameter, classes in specs:
+        found = taint_engine.describe_functions(sources, function_ids(files, name))
+        out.extend({"function_id": fid, "kind": kind, "parameter": parameter, "classes": list(classes.split()),
+                    "digest": item["digest"]} for fid, item in found.items())
+    return out
+
+
+def reviewed(code, *specs):
+    files = as_files(code)
+    return scan(files, reviews=reviews_of(files, specs))[0]
+
+
+def counts(report, cls="xss"):
+    """(listed, suppressed) findings of one class."""
+    return tuple(sum(f["class"] == cls for f in report[part]) for part in ("findings", "suppressed"))
+
+
+TRUE_IP = ("ip", "true_if_safe", 0, "xss")
+FALSE_BAD = ("bad", "false_if_safe", 0, "xss")
+EXITS_MUST = ("must", "exits_if_unsafe", 0, "xss")
+RETURNS_CLEAN = ("clean", "returns_clean", 0, "xss")
+
+
+class ReviewKindTests(unittest.TestCase):
+    def check(self, code, spec, expected=(0, 1)):
+        self.assertEqual(counts(reviewed(code, spec)), expected, code)
+
+    def test_true_if_safe(self):
+        self.check(IP + "$v = $_GET['v']; if (ip($v)) { echo $v; }\n", TRUE_IP)
+        self.check(IP + "$v = $_GET['v']; if (!ip($v)) { return; } echo $v;\n", TRUE_IP)
+        self.check(IP + "$v = $_GET['v']; echo ip($v) ? $v : '';\n", TRUE_IP)
+        self.check(IP + "$v = $_GET['v']; if (ip($v)) {} else { echo $v; }\n", TRUE_IP, (1, 0))
+        self.check(IP + "$v = $_GET['v']; if (ip($v)) {} echo $v;\n", TRUE_IP, (1, 0))
+
+    def test_false_if_safe(self):
+        self.check(BAD + "$v = $_GET['v']; if (bad($v)) { wp_die(); } echo $v;\n", FALSE_BAD)
+        self.check(BAD + "$v = $_GET['v']; if (bad($v)) { echo $v; }\n", FALSE_BAD, (1, 0))
+
+    def test_exits_if_unsafe(self):
+        self.check(MUST + "$v = $_GET['v']; must($v); echo $v;\n", EXITS_MUST)
+        self.check(MUST + "$v = $_GET['v']; (must($v)); echo $v;\n", EXITS_MUST)
+        self.check(MUST + "$v = $_GET['v']; echo $v; must($v);\n", EXITS_MUST, (1, 0))
+        for statement in ("$a && must($v);", "$x = must($v);", "if (must($v)) {}", "if ($a) { must($v); }"):
+            self.check(MUST + "$v = $_GET['v']; %s echo $v;\n" % statement, EXITS_MUST, (1, 0))
+
+    def test_returns_clean(self):
+        self.check(CLEAN + "echo clean($_GET['v']);\n", RETURNS_CLEAN)
+        self.check(CLEAN + "$v = clean($_GET['v']); echo \"<b>$v</b>\";\n", RETURNS_CLEAN)
+        self.check("function clean($a, $b){ return $a . $b; }\necho clean('', $_GET['v']);\n", RETURNS_CLEAN, (1, 0))
+        self.check("function clean($a){ return $a . $_GET['w']; }\necho clean($_GET['v']);\n", RETURNS_CLEAN, (1, 1))
+
+    def test_wrong_class_and_wrong_parameter_stay_findings(self):
+        self.check(IP + "$v = $_GET['v']; if (ip($v)) { echo $v; }\n", ("ip", "true_if_safe", 0, "sqli"), (1, 0))
+        two = "function ip($a, $b){ return lookup($a); }\n$v = $_GET['v']; if (ip(1, $v)) { echo $v; }\n"
+        self.check(two, TRUE_IP, (1, 0))
+        self.check(two, ("ip", "true_if_safe", 1, "xss"))
+
+    def test_class_of_each_sink_decides(self):
+        code = IP + "global $wpdb; $v = $_GET['v']; if (ip($v)) { echo $v; $wpdb->query(\"SELECT '$v'\"); }\n"
+        report = reviewed(code, TRUE_IP)
+        self.assertEqual((counts(report), counts(report, "sqli")), ((0, 1), (1, 0)))
+
+    def test_nullsafe_call_is_no_check(self):
+        code = ("class C { function ok($v){ return lookup($v); } }\n$c = new C; $v = $_GET['v'];\n"
+                "if (!$c?->ok($v)) {} else { echo $v; }\n")
+        self.check(code.replace("?->", "->"), ("ok", "true_if_safe", 0, "xss"))
+        self.check(code, ("ok", "true_if_safe", 0, "xss"), (1, 0))
+
+    def test_wrapper_passes_the_check_to_its_callers(self):
+        wrapper = IP + "function wrap($x){ return ip($x); }\n"
+        self.check(wrapper + "$v = $_GET['v']; if (wrap($v)) { echo $v; }\n", TRUE_IP)
+        self.check(CLEAN + "function wrap($x){ return clean($x); }\necho wrap($_GET['v']);\n", RETURNS_CLEAN)
+
+    def test_suppressed_finding_names_the_validator(self):
+        code = IP + "$v = $_GET['v']; if (ip($v)) { echo $v; }\n"
+        report = reviewed(code, TRUE_IP)
+        (finding,) = report["suppressed"]
+        (fid,) = function_ids(as_files(code), "ip")
+        self.assertEqual([(s["function_id"], s["name"], s["path"]) for s in finding["suppressed_by"]],
+                         [(fid, "ip", "a.php")])
+        self.assertEqual(finding["suppressed_by"][0]["span"]["start_line"], 2)
+        self.assertEqual((report["validators"]["applied"], report["validators"]["ignored"]), ([fid], []))
+        self.assertEqual(report["validators"]["by_finding"], {finding["id"]: [fid]})
+        unreviewed_id = scan(as_files(code))[0]["findings"][0]["id"]
+        self.assertEqual(finding["id"], unreviewed_id)
+
+
+class ReviewTraceTests(unittest.TestCase):
+    """A clean trace never hides an unclean one."""
+
+    def listed(self, code, *specs):
+        report = reviewed(code, *(specs or (RETURNS_CLEAN,)))
+        self.assertEqual(counts(report), (1, 0), code)
+
+    def hidden(self, code, *specs):
+        report = reviewed(code, *(specs or (RETURNS_CLEAN,)))
+        self.assertEqual(counts(report), (0, 1), code)
+
+    def test_clean_and_unclean_trace_to_one_sink(self):
+        both = ("if ($a) { $v = clean($x); } else { $v = $x; }", "if ($a) { $v = $x; } else { $v = clean($x); }",
+                "$v = $a ? clean($x) : $x;", "$v = $a ? $x : clean($x);")
+        for code in both:
+            self.listed(CLEAN + "$x = $_GET['v']; %s echo $v;\n" % code)
+        for values in ("clean($x), $x", "$x, clean($x)"):
+            # through a function summary
+            self.listed(CLEAN + "function out($v){ echo $v; }\n$x = $_GET['v'];\n" +
+                        "".join("out(%s);\n" % v.strip() for v in values.split(",")))
+            # through an array key
+            self.listed(CLEAN + "$x = $_GET['v']; $d = array();\n" +
+                        "".join("$d['k'] = %s; if ($a) " % v.strip() for v in values.split(",")) + "{} echo $d['k'];\n")
+            self.listed(CLEAN + "$x = $_GET['v']; list($p, $q) = array(%s); echo $p . $q;\n" % values)
+            # through a property
+            self.listed(CLEAN + "class C { function a(){ $x = $_GET['v']; $this->p = %s; $this->p = %s; }\n"
+                        "function c(){ echo $this->p; } }\n" % tuple(v.strip() for v in values.split(",")))
+        self.hidden(CLEAN + "class C { function a(){ $this->p = clean($_GET['v']); } "
+                    "function c(){ echo $this->p; } }\n")
+        self.hidden(CLEAN + "function out($v){ echo $v; }\nout(clean($_GET['v']));\n")
+
+    def test_check_marks_only_the_checked_key(self):
+        code = IP + "if (!ip($_GET['ip'])) { wp_die(); } echo $_GET['%s'];\n"
+        self.hidden(code % "ip", TRUE_IP)
+        self.listed(code % "other", TRUE_IP)
+        self.listed(IP + "if (!ip($_GET['ip'])) { wp_die(); } echo $_GET[$k];\n", TRUE_IP)
+        data = IP + "$d = array('a' => $_GET['a'], 'b' => $_GET['b']); if (ip($d['a'])) { echo $d['%s']; }\n"
+        self.hidden(data % "a", TRUE_IP)
+        self.listed(data % "b", TRUE_IP)
+        post = IP + "$d = $_POST; if (ip($d['a'])) { echo $d['%s']; }\n"
+        self.hidden(post % "a", TRUE_IP)
+        self.listed(post % "b", TRUE_IP)
+
+    def test_checked_parameter_key_inside_a_function(self):
+        code = IP + "function show($p){ if (ip($p['a'])) { echo $p['%s']; } }\nshow($_POST);\n"
+        self.hidden(code % "a", TRUE_IP)
+        self.listed(code % "b", TRUE_IP)
+
+    def test_value_changed_after_the_review(self):
+        changes = ("$v = urldecode($v);", "$v = str_replace('a', '<', $v);", "$v = stripslashes($v);",
+                   "$v = wp_parse_args($v);", "$v = array_map('urldecode', $v);",
+                   "$v = array_map(function($x){ return urldecode($x); }, $v);",
+                   "$v = array_map(function($x){ return mystery($x); }, $v);",
+                   "parse_str($v, $o); $v = $o;", "preg_match('/(.*)/', $v, $m); $v = $m;",
+                   "$v = filter_var($v, FILTER_CALLBACK, $o);", "$v = fix($v);", "$v = change($v);",
+                   "$v = sanitize_file_name($v);", "$v = array_map('basename', $v);",
+                   "normalize($v);", "array_walk($v, 'decode');", "foreach ($v as &$item) {}",
+                   "$v[] = mystery($v);")
+        helpers = ("function fix($s){ return urldecode($s); }\nfunction change($s){ $t = substr($s, 1); return $t; }\n"
+                   "function normalize(&$s){ $s = urldecode($s); }\n")
+        for change in changes:
+            self.listed(CLEAN + helpers + "$v = clean($_GET['v']); %s echo implode($v);\n" % change)
+        for keep in ("$v = trim($v);", "$v = strtolower($v);", "$v = array_map('trim', $v);", "$v = sprintf('x%s', $v);",
+                     "$v = 'a' . $v;", "$v = addslashes($v);", "$v = filter_var($v, FILTER_VALIDATE_URL);"):
+            self.hidden(CLEAN + "$v = clean($_GET['v']); %s echo implode($v);\n" % keep)
+
+    def test_review_of_the_argument_ends_when_the_callee_changes_it(self):
+        check = IP + "$v = $_GET['v']; if (ip($v)) { out($v); }\n"
+        self.hidden(check + "function out($s){ echo trim($s); }\n", TRUE_IP)
+        self.listed(check + "function out($s){ echo urldecode($s); }\n", TRUE_IP)
+        self.listed(check + "function out($s){ $t = urldecode($s); echo $t; }\n", TRUE_IP)
+        self.listed(check + "function out($s){ echo mid(urldecode($s)); } function mid($m){ return $m; }\n", TRUE_IP)
+        self.listed(check + "function out($s){ foreach ($s as $k => $x) { echo $k; } }\n", TRUE_IP)
+
+    def test_array_keys_are_not_reviewed(self):
+        self.listed(CLEAN + "$v = clean($_GET['v']); foreach ($v as $k => $x) { echo $k; }\n")
+        self.listed(IP + "$v = $_GET['v']; if (ip($v)) { echo array_keys($v)[0]; }\n", TRUE_IP)
+        self.listed(IP + "$v = $_GET['v']; if (ip($v)) { foreach (array_map('trim', $v) as $k => $x) echo $k; }\n",
+                    TRUE_IP)
+
+    def test_reassigned_variable(self):
+        self.listed(IP + "$v = $_GET['v']; if (ip($v)) { $v = $_GET['w']; echo $v; }\n", TRUE_IP)
+        self.listed(MUST + "$v = $_GET['v']; must($v); $v = $_GET['w']; echo $v;\n", EXITS_MUST)
+
+    def test_second_name_can_change_the_reviewed_variable(self):
+        code = IP + "%s $v = $_GET['v']; if (!ip($v)) { return; } %s echo $v;\n"
+        self.hidden(code % ("", "$r = $v; $r = $_GET['w'];"), TRUE_IP)
+        for before, after in (
+                ("$r = &$v;", "$r = $_GET['w'];"),
+                ("", "$r = &$v; $r = urldecode($r);"),
+                ("", "$all = array(&$v); $all[0] = $_GET['w'];"),
+                ("$f = function() use (&$v) { $v = $_GET['w']; };", "$f();"),
+                ("function set(){ global $a, $v; $v = $_GET['w']; }", "set();"),
+                ("function set(){ $GLOBALS['v'] = $_GET['w']; }", "set();"),
+                ("", "extract($_POST);"), ("$n = 'v';", "$$n = $_POST['v'];")):
+            self.listed(code % (before, after), TRUE_IP)
+        self.listed(CLEAN + "$v = clean($_GET['v']); $r = &$v; $r = $_GET['w']; echo $v;\n")
+        # The reference is in the function that gets the reviewed value.
+        out = IP + "$v = $_GET['v']; if (ip($v)) { out($v); }\nfunction out($s){ %s echo $s; }\n"
+        self.hidden(out % "$r = $s; $r = urldecode($r);", TRUE_IP)
+        self.listed(out % "$r = &$s; $r = urldecode($r);", TRUE_IP)
+
+    def test_exception_can_skip_the_validator(self):
+        must = MUST + "$v = $_GET['v']; %s echo $v;\n"
+        self.listed(must % "try { must($v); } catch (Exception $e) {}", EXITS_MUST)
+        self.listed(MUST + "try { $v = $_GET['v']; must($v); } catch (Exception $e) {} echo $v;\n", EXITS_MUST)
+        self.hidden(must % "try { must($v); } catch (Exception $e) { return; }", EXITS_MUST)
+        self.hidden(must % "must($v); try { run(); } catch (Exception $e) {}", EXITS_MUST)
+        self.hidden(must % "try { must($v); } finally { done(); }", EXITS_MUST)
+
+    def test_jump_can_skip_the_validator(self):
+        for loop in ("foreach ($list as $i) { $v = $_GET['v']; if ($i) continue; must($v); }",
+                     "while ($i) { $v = $_GET['v']; if ($i) break; must($v); }",
+                     "foreach (['a'] as $i) { $v = $_GET['v']; if ($x) break; must($v); }",
+                     "$v = $_GET['v']; switch ($m) { case 1: if ($x) { break; } must($v); break; "
+                     "default: must($v); }"):
+            self.listed(MUST + loop + " echo $v;\n", EXITS_MUST)
+        self.hidden(MUST + "$v = $_GET['v']; switch ($m) { case 1: must($v); break; default: must($v); } echo $v;\n",
+                    EXITS_MUST)
+
+
+class ReviewResolutionTests(unittest.TestCase):
+    TWICE = {"a.php": "<?php\nfunction ip($v){ return lookup($v); }\n",
+             "b.php": "<?php\nfunction ip($v){ return other($v); }\n",
+             "c.php": "<?php\n$v = $_GET['v']; if (ip($v)) { echo $v; }\n"}
+
+    def test_every_candidate_of_an_ambiguous_call_needs_a_review(self):
+        entries = reviews_of(self.TWICE, [("ip", "true_if_safe", 0, "xss sqli")])
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(counts(scan(self.TWICE, reviews=entries[:1])[0]), (1, 0))
+        report = scan(self.TWICE, reviews=entries)[0]
+        self.assertEqual(counts(report), (0, 1))
+        self.assertEqual(len(report["suppressed"][0]["suppressed_by"]), 2)
+        entries[1]["classes"] = ["sqli"]  # no class in common with xss
+        entries[0]["classes"] = ["xss"]
+        self.assertEqual(counts(scan(self.TWICE, reviews=entries)[0]), (1, 0))
+
+    def test_ambiguous_returns_clean(self):
+        files = dict(self.TWICE, **{"c.php": "<?php\necho ip($_GET['v']);\n",
+                                    "a.php": "<?php\nfunction ip($v){ return $v; }\n",
+                                    "b.php": "<?php\nfunction ip($v){ return trim($v); }\n"})
+        entries = reviews_of(files, [("ip", "returns_clean", 0, "xss")])
+        self.assertEqual(counts(scan(files, reviews=entries[:1])[0]), (1, 0))
+        self.assertEqual(counts(scan(files, reviews=entries)[0]), (0, 1))
+
+    def test_subclass_override_needs_its_own_review(self):
+        base = ("class A { function ok($v){ return lookup($v); }\n"
+                "  function run(){ $v = $_GET['v']; if ($this->ok($v)) { echo $v; } } }\n")
+        spec = ("ok", "true_if_safe", 0, "xss")
+        self.assertEqual(counts(reviewed(base, spec)), (0, 1))
+        files = as_files(base + "class B extends A { function ok($v){ return true; } }\n")
+        entries = reviews_of(files, [spec])
+        self.assertEqual(counts(scan(files, reviews=entries[:1])[0]), (1, 0))
+        self.assertEqual(counts(scan(files, reviews=entries)[0]), (0, 1))
+
+    def test_array_map_callback(self):
+        self.assertEqual(counts(reviewed(CLEAN + "echo implode(array_map('clean', $_GET['v']));\n", RETURNS_CLEAN)),
+                         (0, 1))
+        method = ("class C { function clean($v){ return $v; }\n"
+                  "function run(){ echo implode(array_map([$this, 'clean'], $_GET['v'])); } }\n")
+        self.assertEqual(counts(reviewed(method, RETURNS_CLEAN)), (1, 0))
+
+    def test_outdated_and_unknown_reviews_are_ignored(self):
+        code = ("function ip($v){ return helper($v); }\nfunction helper($v){ return lookup($v); }\n"
+                "$v = $_GET['v']; if (ip($v)) { echo $v; }\n")
+        files = as_files(code)
+        (entry,) = reviews_of(files, [TRUE_IP])
+        for changed in (code.replace("return helper($v)", "return !helper($v)"),
+                        code.replace("return lookup($v)", "return true")):
+            report = scan(as_files(changed), reviews=[entry])[0]
+            self.assertEqual(counts(report), (1, 0))
+            self.assertEqual((report["validators"]["applied"], report["validators"]["ignored"]),
+                             ([], [entry["function_id"]]))
+        bad = [dict(entry, function_id="V" + "0" * 16), dict(entry, kind="not_a_validator"),
+               dict(entry, classes=[]), dict(entry, classes=["nope"]), dict(entry, parameter=1),
+               dict(entry, parameter=None), dict(entry, parameter=True), {"function_id": entry["function_id"]}]
+        for wrong in bad:
+            report = scan(files, reviews=[wrong])[0]
+            self.assertEqual(counts(report), (1, 0), wrong)
+            self.assertEqual(report["validators"]["ignored"], [wrong["function_id"]])
+        self.assertEqual(scan(files, reviews=[None, "x", {}])[0]["validators"]["ignored"], [])
+
+    def test_digest_follows_callbacks_methods_and_constructors(self):
+        code = ("function ip($v){ array_filter($v, 'a'); $this->b(); new C(); return 1; }\n"
+                "function a(){ return 1; }\nclass D { function b(){ return 2; } }\n"
+                "class C { function __construct(){ return 3; } }\n")
+        files = as_files(code)
+        (entry,) = reviews_of(files, [TRUE_IP])
+        for part in ("return 1; }\nclass D", "return 2", "return 3"):
+            changed = as_files(code.replace(part, part.replace("return ", "return 9 + ")))
+            self.assertNotEqual(reviews_of(changed, [TRUE_IP])[0]["digest"], entry["digest"], part)
+
+    def test_describe_functions(self):
+        files = as_files("class C {\n  function ok($a, ...$b){ return 1; }\n}\n")
+        sources = [(path, text.encode()) for path, text in files.items()]
+        (fid,) = function_ids(files, "ok")
+        self.assertRegex(fid, r"\AV[0-9a-f]{16}\Z")
+        found = taint_engine.describe_functions(sources, [fid, "V" + "0" * 16])
+        self.assertEqual(list(found), [fid])
+        item = found[fid]
+        self.assertEqual(sorted(item), ["digest", "id", "name", "parameters", "path", "span"])
+        self.assertEqual((item["name"], item["parameters"], item["span"]["start_line"]), ("C::ok", ["a", "b"], 3))
+
+
+class ReviewCandidateTests(unittest.TestCase):
+    CODE = ("function show($s){ return $s; }\n"                                    # on the path
+            "function validate($s){ return lookup($s); }\n"                        # in a condition
+            "function unrelated($s){ return lookup($s); }\n"                       # other source
+            "function logit($s){ return 1; }\n"                                    # not in a condition
+            "function inner_check($s){ return lookup($s); }\n"
+            "function wrap($w){ return inner_check($w); }\n"
+            "function run(){ $v = $_GET['v']; if (!validate($_GET['v'])) { return; } $x = logit($v);\n"
+            "  if (wrap($v)) {} echo show($v); }\n"
+            "function elsewhere(){ if (unrelated($_GET['o'])) {} echo $_GET['z']; }\n")
+
+    def names(self, report):
+        return [f["name"] for f in report["validators"]["functions"]]
+
+    def test_candidates_of_a_finding(self):
+        report = scan(as_files(self.CODE), reviews=[])[0]
+        self.assertEqual(self.names(report), ["validate"] + sorted(
+            ["show", "wrap"], key=lambda name: function_ids(as_files(self.CODE), name)[0]))
+        for function in report["validators"]["functions"]:
+            self.assertEqual(function["findings"], 1)
+            self.assertEqual(sorted(function), ["digest", "findings", "id", "name", "parameters", "path", "span"])
+        (ids,) = report["validators"]["by_finding"].values()
+        self.assertEqual(ids, [f["id"] for f in report["validators"]["functions"]])
+
+    def test_source_reaches_a_validator_through_a_wrapper(self):
+        code = ("function inner_check($s){ return lookup($s); }\n"
+                "function wrap($w){ if (inner_check($w)) {} return $w; }\necho wrap($_GET['v']);\n")
+        report = scan(as_files(code), reviews=[])[0]
+        self.assertEqual(self.names(report), ["wrap"])  # no finding step or sink is inside wrap()
+        code = ("function inner_check($s){ return lookup($s); }\n"
+                "function wrap($w){ if (inner_check($w)) { echo $w; } }\nwrap($_GET['v']);\n")
+        report = scan(as_files(code), reviews=[])[0]
+        self.assertEqual(self.names(report), ["inner_check"])  # wrap() holds the sink
+
+    def test_order_by_name_then_findings(self):
+        code = ("function one($s){ return $s; }\nfunction two($s){ return $s; }\nfunction is_safe($s){ return 1; }\n"
+                "$a = $_GET['a']; if (is_safe($a)) {} echo two(one($a)); print two($a);\n")
+        report = scan(as_files(code), reviews=[])[0]
+        self.assertEqual(self.names(report), ["is_safe", "two", "one"])
+
+    def test_recording_does_not_change_findings(self):
+        for code in (self.CODE, IP + "$v = $_GET['v']; if (ip($v)) { echo $v; }\n"):
+            plain = scan(as_files(code))[0]
+            self.assertEqual(plain, scan(as_files(code), reviews=None)[0])
+            self.assertNotIn("suppressed", plain)
+            self.assertNotIn("validators", plain)
+            empty = scan(as_files(code), reviews=[])[0]
+            self.assertEqual(empty.pop("suppressed"), [])
+            empty.pop("validators")
+            self.assertEqual(empty, plain)
 
 
 if __name__ == "__main__":

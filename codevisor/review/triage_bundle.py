@@ -1,4 +1,4 @@
-"""Per-finding evidence bundle for read-only triage.
+"""Per-finding evidence bundle for read-only triage, and the bundle for one function review.
 
 The bundle is a self-contained JSON document: the finding, the source text that
 matters for it, the functions and project call graph around the sink, the
@@ -18,6 +18,7 @@ import re
 
 from codevisor.analysis import entry_points as ep
 from codevisor.analysis.input_inventory import source_bytes
+from codevisor.review.validator_protocol import MAX_CALL_SITES
 
 BUNDLE_SCHEMA = 1
 MAX_BUNDLE_BYTES = 4 * 1024 * 1024
@@ -334,6 +335,19 @@ class _Builder:
         return {"path": f.path, "line": node.start_point.row + 1, "scope": scope_key, "kind": "condition",
                 "text": text, "exits": False, "dominates_sink": bool(dominates), "_node": node}
 
+    def member_lines(self, unit) -> set:
+        """Lines of the constants and properties of the class that declares this method."""
+        f = self.project.files[unit[0]]
+        span = f.decls[unit[1]].span
+        node = f.root.descendant_for_byte_range(span["start_byte"], span["end_byte"])
+        while node is not None and node.type != "declaration_list":
+            node = node.parent
+        lines: set = set()
+        for child in node.named_children if node is not None else ():
+            if child.type in {"const_declaration", "property_declaration"}:
+                lines.update(range(child.start_point.row + 1, child.end_point.row + 2))
+        return lines
+
     # -- files ---------------------------------------------------------
     def file_order(self, entries: list[dict], units: list, scope_unit) -> list[str]:
         finding = self.finding
@@ -488,9 +502,15 @@ def _bundle(folder, findings_report: dict, finding_id: str, shared) -> dict:
         bundle["calls"] = bundle["calls"][: len(bundle["calls"]) // 2]
         truncated = True
 
-    remaining = MAX_BUNDLE_BYTES - _compact(bundle) - SAFETY
     relevant = builder.relevant_lines(entries, functions, guards)
-    order = builder.file_order(entries, units, scope_unit)
+    _add_files(bundle, builder, builder.file_order(entries, units, scope_unit), relevant, truncated)
+    return bundle
+
+
+def _add_files(bundle: dict, builder: _Builder, order: list, relevant: dict, truncated: bool) -> None:
+    """Fill ``bundle["files"]`` in ``order`` within the size cap and set ``truncated``."""
+    limitations = bundle["limitations"]
+    remaining = MAX_BUNDLE_BYTES - _compact(bundle) - SAFETY
     files = {}
     for path in order:
         item, cost = builder.build_file(path, relevant.get(path, set()), remaining)
@@ -512,4 +532,73 @@ def _bundle(folder, findings_report: dict, finding_id: str, shared) -> dict:
     while _compact(bundle) > MAX_BUNDLE_BYTES and bundle["files"]:
         bundle["files"].pop(sorted(bundle["files"])[-1])
         bundle["truncated"] = True
+
+
+def function_bundle_factory(folder, findings_report: dict):
+    """Return ``make(function)`` for an entry of ``describe_functions``; all calls share one project parse."""
+    shared = _shared_state(folder, findings_report)
+    return lambda function: _function_bundle(folder, findings_report, function, shared)
+
+
+def _function_bundle(folder, findings_report: dict, function: dict, shared: dict) -> dict:
+    """The evidence to review one function: the function, its callees and its call sites."""
+    builder = _Builder(folder, findings_report, {}, shared)
+    limitations = builder.limitations
+    path, span = function["path"], function["span"]
+    unit = builder.unit_at(path, span)
+    if unit is None:
+        limitations.append("The function could not be located in a verified, parseable source file.")
+
+    callees = [u for _, u in builder.hop_units(unit, "callees")] if unit is not None else []
+    sites = []
+    if unit is not None:
+        for caller in builder.reverse_graph().get(unit, ()):
+            sites.extend((caller[0], call.span["start_line"], caller)
+                         for target, call in builder.project.callees(caller) if target == unit)
+        sites = sorted(set(sites))[:MAX_CALL_SITES]
+        if not sites:
+            limitations.append("No call site of the function was resolved.")
+    units = list(dict.fromkeys(([unit] if unit is not None else []) + callees + [s[2] for s in sites]))
+    functions = builder.make_functions(units)
+
+    near = [unit, *(t for t, _ in builder.project.callees(unit))] if unit is not None else []
+    near += [t for u in near[1:] for t, _ in builder.project.callees(u)]
+    absent = sorted({builder.project.decl(u).name for u in near if u[1] and u not in builder.keys})
+    if absent:
+        limitations.append("Project callees that are not in the bundle: " + ", ".join(absent[:20])[:1000])
+
+    bundle = {
+        "schema": BUNDLE_SCHEMA,
+        "function": {"id": function["id"], "name": function["name"], "path": path, "span": span,
+                     "parameters": function["parameters"],
+                     "call_sites": [{"path": p, "line": line} for p, line, _ in sites]},
+        "files": {}, "functions": functions, "calls": builder.make_calls(units), "guards": [], "entries": [],
+        "scope_key": builder.keys.get(unit), "limitations": limitations, "truncated": False,
+    }
+    truncated = False
+    while _compact(bundle) > MAX_BUNDLE_BYTES // 2 and bundle["calls"]:
+        bundle["calls"] = bundle["calls"][: len(bundle["calls"]) // 2]
+        truncated = True
+
+    # Bodies of the function and of its callees must be complete, also in a partial file.
+    relevant = builder.relevant_lines([], functions, [])
+    bodies = [(builder.project.decl(u).name, u[0], builder.project.unit_span(u))
+              for u in units[:1 + len(callees)]]
+    for _, body_path, body in bodies:
+        relevant.setdefault(body_path, set()).update(range(body["start_line"], body["end_line"] + 1))
+    for site_path, line, _ in sites:
+        relevant.setdefault(site_path, set()).add(line)
+    if unit is not None:
+        relevant.setdefault(unit[0], set()).update(builder.member_lines(unit))
+    order = builder.file_order([], units, unit)
+    if path in builder.data and path not in order:
+        order.insert(0, path)
+    _add_files(bundle, builder, order, relevant, truncated)
+
+    missing = sorted({name for name, body_path, _ in bodies if body_path not in bundle["files"]})
+    if missing:
+        limitations.append("The source is not in the bundle for: " + ", ".join(missing[:20])[:1000])
+        bundle["truncated"] = True
+    while _compact(bundle) > MAX_BUNDLE_BYTES and bundle["files"]:
+        bundle["files"].pop(sorted(bundle["files"])[-1])
     return bundle

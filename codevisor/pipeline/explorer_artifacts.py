@@ -22,6 +22,7 @@ from codevisor.analysis.review_model import build_review_model
 from codevisor.pipeline.revision_store import RevisionError, RevisionStore
 from codevisor.analysis.variable_references import ReferenceBuilder
 from codevisor.analysis.vuln_scan import count_findings, run_scan
+from codevisor.review.validator_protocol import read_validators, usable_reviews
 
 
 LEADS_NAME = ".review-leads.json"
@@ -178,9 +179,13 @@ def _compile_skipped_limitation(source_folder):
             + (", ..." if total > 3 else ""))
 
 
-def write_findings(folder, source_folder, instructions):
-    """Scan the digest-verified sources. A failure is recorded and never fails the revision."""
-    sources, digests, skipped = [], {}, 0
+def write_findings(folder, source_folder, instructions, skipped=0):
+    """Scan the digest-verified sources with the saved validator reviews of the revision.
+
+    ``skipped`` counts files that an earlier pass already left out. A failure is recorded and never fails
+    the revision.
+    """
+    sources, digests = [], {}
     try:
         for entry in instructions["sources"]:
             data = source_bytes(source_folder, entry["path"], entry["sha256"])
@@ -189,7 +194,7 @@ def write_findings(folder, source_folder, instructions):
                 continue
             sources.append((entry["path"], data))
             digests[entry["path"]] = entry["sha256"]
-        report = run_scan(sources)
+        report = run_scan(sources, reviews=usable_reviews(read_validators(source_folder)))
         report.update(state="ready", sources=digests, skipped_files=skipped)
         if skipped:
             report["limitations"].append(f"{skipped} source file(s) were missing or did not match their saved digest.")

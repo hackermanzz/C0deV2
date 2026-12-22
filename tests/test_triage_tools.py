@@ -257,6 +257,27 @@ class ToolBehaviourTests(ToolsTestCase):
         self.assertTrue(self.client.tool("search_source", text="")["isError"])
 
 
+class FunctionBundleTests(unittest.TestCase):
+    def test_a_function_bundle_has_no_finding_tools(self):
+        bundle = make_bundle()
+        del bundle["finding"]
+        bundle["function"] = {"id": "V" + "0" * 16}
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "bundle.json"
+            path.write_text(json.dumps(bundle), encoding="utf-8")
+            requests = [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}] + [
+                {"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": name}}
+                for i, name in enumerate(("get_finding", "get_guards", "get_entry_points", "list_functions"), 2)]
+            done = subprocess.run([sys.executable, "-I", str(SERVER), "--bundle", str(path)], capture_output=True,
+                                  input="".join(json.dumps(r) + "\n" for r in requests).encode(), timeout=30)
+        replies = [json.loads(line) for line in done.stdout.splitlines()]
+        self.assertEqual([t["name"] for t in replies[0]["result"]["tools"]],
+                         ["read_source", "search_source", "list_functions", "get_function", "get_callers",
+                          "get_callees"])
+        self.assertEqual([r["error"]["code"] for r in replies[1:4]], [-32602] * 3)
+        self.assertIn("demo_run_query", replies[4]["result"]["content"][0]["text"])
+
+
 class BudgetTests(ToolsTestCase):
     def test_budget_exhaustion(self):
         for _ in range(20):

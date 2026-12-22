@@ -1,0 +1,30 @@
+{% extends 'studio_base.html' %}
+{% from 'studio_validator_macros.html' import validator_card, review_notes, progress with context %}
+{% block title %}Validators · {{ filename|studio_name }}{% endblock %}
+{% block content %}
+{% include 'studio_bar.html' %}
+{% set args = {'q': query or none, 'page': page if page > 1 else none} %}
+<main class="validators-page">
+    <h1>Reviewed functions</h1>
+    <p><a href="{{ url_for('studio_revision', filename=filename, view='findings') }}">Back to findings</a></p>
+    {{ review_notes() }}
+    {{ progress(validator_state, url_for('studio_validators', filename=filename, **args)) }}
+    <section aria-label="Saved reviews">
+        <h2>Saved reviews <span class="count">{{ cards|length }}</span></h2>
+        {% for card in cards %}{{ validator_card(card, args) }}{% else %}<p>No function has a review yet.</p>{% endfor %}
+    </section>
+    <section aria-label="Function search">
+        <h2>All project functions</h2>
+        <form method="get" action="{{ url_for('studio_validators', filename=filename) }}" class="function-search" role="search">
+            <input type="search" name="q" value="{{ query }}" maxlength="160" class="tool-select" aria-label="Search functions" placeholder="Function or file name">
+            <button class="tool">{{ icon('search') }}<span>Search</span></button>
+        </form>
+        <p><small>The list has the functions of the files that PHP could compile. A function in another file is not in the list.</small></p>
+        {% for card in results %}{{ validator_card(card, args, brief=true) }}{% else %}<p>No function matches.</p>{% endfor %}
+        <nav class="pager" aria-label="Function pages">
+            {% if page > 1 %}<a href="{{ url_for('studio_validators', filename=filename, q=query or none, page=page-1) }}">Previous functions</a>{% endif %}
+            {% if has_next %}<a href="{{ url_for('studio_validators', filename=filename, q=query or none, page=page+1) }}">Next functions</a>{% endif %}
+        </nav>
+    </section>
+</main>
+{% endblock %}

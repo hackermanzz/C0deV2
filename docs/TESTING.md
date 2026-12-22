@@ -697,6 +697,41 @@ Limits.
 - The samples do not show an effect of the callback rule. Only the unit tests and the corpus cover it.
 - Saved revisions keep their old findings until they are scanned again.
 
+## Project validators reviewed by Claude
+
+2026-12-22. Milestone B of the [plan](prompts/taint-gaps.md). The engine version stays 5. No live Claude review ran. All model answers in these checks are simulated or written by hand.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,014 tests OK, 0 skips. 927 before the change |
+| Corpus | 55 files: 91 true positives, 0 false positives, 0 false negatives. Not an independent benchmark |
+| Scan of 41 sample archives without reviews | 1,117 findings. Each report is byte-identical to the one before the change. No archive is truncated |
+| Scan time, sum over 41 archives, side by side with 6 workers each | 299 s before, 300 s after |
+| Scan time with an empty review list (candidates recorded) | 341 s before, 358 s after |
+| Candidate functions | 145 in 41 archives, at most 42 in one. 316 of 1,117 findings have a candidate |
+| Browser | Findings page, suppressed group, undo, exports, function search, live progress, and mobile width 375 px on `wp-gdpr-compliance.1.4.2`. The two reviews were test fixtures |
+
+**Hand review of the two example functions.**
+
+| Function | Answer | Effect of a hand-written review |
+|---|---|---|
+| `getDupInstFolderName()` in `duplicator.5.3.0` | Validator. It returns the value only if it matches `/^dup-installer(?:-[a-z0-9]{7,}-[0-9]{8})?$/D`. If not, it returns the default | 16 of 97 findings move to "Suppressed": 13 path traversal and 3 XSS, all from `dup_folder` |
+| `validateIpAddress()` in `wp-gdpr-compliance.1.4.2` | Not a validator. For text that is not an IP address, `ip2long()` returns `false`, the range checks do not run, and the function returns `true` | 0 of 27 findings move. A wrong review with high confidence and no gaps would move 14 XSS findings |
+
+The three protected findings of `duplicator.5.3.0` do not move. The other two protected findings are present.
+
+**Known gaps.**
+
+- These forms keep a false finding: the check result in a variable, a comparison with `true` or `false`, `ok($v) && f($v)` as a statement, `continue`, an object property, two different validators with `||`, `@check($v)`, and a function that calls an `exits_if_unsafe` validator.
+- The engine reads a bare `die;` as a constant, not as an exit. The sample archives contain 40. This gap is older than this milestone.
+- A function that reads the request itself has no parameter to review.
+- A write through a reference to an object property does not end the mark. This can hide a real flow.
+- If the receiver class is unknown, the engine uses the reviews of all project methods with that name. A library method with the same name is not considered.
+- The digest does not cover class constants, properties and global constants. The sources of a saved revision do not change.
+- A wrong review with high confidence hides real findings until the owner rejects it.
+- Function search does not list functions in files that PHP could not compile.
+- After a manual review, the saved findings summary is out of date and must be written again.
+
 ## Claude Opus and findings summary
 
 Verified 2026-12-15 in the Docker image (`codevisor:summary`, Python 3.11, PHP 8.2) with simulated brokers and one live run through the rebuilt Compose stack.

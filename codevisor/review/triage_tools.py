@@ -312,9 +312,14 @@ HANDLERS = {
 }
 
 
+# A function review has no finding, so these tools have nothing to serve.
+FINDING_TOOLS = frozenset({"get_finding", "get_guards", "get_entry_points"})
+
+
 class Server:
     def __init__(self, bundle: Bundle):
         self.bundle = bundle
+        self.hidden = FINDING_TOOLS if "function" in bundle.data else frozenset()
         self.calls = 0
 
     def reply(self, ident, result=None, error=None):
@@ -327,7 +332,7 @@ class Server:
 
     def call_tool(self, params):
         name = params.get("name")
-        if name not in HANDLERS:
+        if name not in HANDLERS or name in self.hidden:
             raise LookupError(f"unknown tool: {str(name)[:100]}")
         arguments = params.get("arguments") or {}
         if not isinstance(arguments, dict):
@@ -366,7 +371,7 @@ class Server:
         if method == "ping":
             return self.reply(ident, {})
         if method == "tools/list":
-            return self.reply(ident, {"tools": TOOLS})
+            return self.reply(ident, {"tools": [tool for tool in TOOLS if tool["name"] not in self.hidden]})
         if method == "tools/call":
             try:
                 return self.reply(ident, self.call_tool(params))

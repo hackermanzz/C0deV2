@@ -1,4 +1,4 @@
-"""Claude Code CLI calls for the Compose accounts service: review, triage, spec and summary.
+"""Claude Code CLI calls for the Compose accounts service: review, triage, spec, summary and validator.
 
 Authentication is only the CLI's claude.ai login: API keys and cloud-provider
 selectors in the environment are removed, and nothing falls back to them.
@@ -20,6 +20,8 @@ from codevisor.review.summary_protocol import (SUMMARY_SYSTEM, SUMMARY_TIMEOUT, 
                               validate_summary_input)
 from codevisor.review.triage_protocol import (ALLOWED_TOOLS, SERVER_NAME, TRIAGE_SYSTEM, TRIAGE_TIMEOUT, parse_verdict, triage_prompt,
                              validate_bundle, verdict_schema)
+from codevisor.review.validator_protocol import (VALIDATOR_SYSTEM, VALIDATOR_TIMEOUT, VALIDATOR_TOOLS, parse_review,
+                                review_schema, validate_validator_bundle, validator_prompt)
 
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
@@ -121,11 +123,10 @@ def classify(cli, model, facts):
     return payload
 
 
-def triage(cli, model, bundle, *, tools_path=None, timeout=TRIAGE_TIMEOUT):
-    if not validate_bundle(bundle) or not claude_login(cli):
-        raise ValueError("Expected a bounded triage bundle and a claude.ai sign-in")
+def run_with_tools(cli, model, bundle, *, kind, tools, system, schema, prompt, tools_path, timeout):
+    """One `claude -p` run over the read-only tool server of one bundle; return (payload, meta) with a duration."""
     started = time.monotonic()
-    with TemporaryDirectory(prefix="codevisor-triage-") as folder:
+    with TemporaryDirectory(prefix=f"codevisor-{kind}-") as folder:
         root = Path(folder)
         (root / "bundle.json").write_text(json.dumps(bundle, separators=(",", ":")), encoding="utf-8")
         config = {"mcpServers": {SERVER_NAME: {
@@ -135,14 +136,33 @@ def triage(cli, model, bundle, *, tools_path=None, timeout=TRIAGE_TIMEOUT):
         (root / "mcp.json").write_text(json.dumps(config), encoding="utf-8")
         command = [*_argv(cli), "-p", *COMMON_FLAGS, "--model", model,
                    "--mcp-config", str(root / "mcp.json"), "--tools", "",
-                   "--allowedTools", *ALLOWED_TOOLS,
-                   "--json-schema", json.dumps(verdict_schema(), separators=(",", ":")),
-                   "--system-prompt", TRIAGE_SYSTEM]
-        _, output = run_cli(command, cwd=folder, data=triage_prompt(bundle).encode(), timeout=timeout)
+                   "--allowedTools", *tools,
+                   "--json-schema", json.dumps(schema, separators=(",", ":")),
+                   "--system-prompt", system]
+        _, output = run_cli(command, cwd=folder, data=prompt.encode(), timeout=timeout)
     payload, meta = parse_cli_output(output)
-    verdict = parse_verdict(bundle, payload)
-    elapsed = int((time.monotonic() - started) * 1000)
-    return {"verdict": verdict, "model": model, "duration_ms": meta["duration_ms"] or elapsed,
+    meta["duration_ms"] = meta["duration_ms"] or int((time.monotonic() - started) * 1000)
+    return payload, meta
+
+
+def triage(cli, model, bundle, *, tools_path=None, timeout=TRIAGE_TIMEOUT):
+    if not validate_bundle(bundle) or not claude_login(cli):
+        raise ValueError("Expected a bounded triage bundle and a claude.ai sign-in")
+    payload, meta = run_with_tools(cli, model, bundle, kind="triage", tools=ALLOWED_TOOLS, system=TRIAGE_SYSTEM,
+                                   schema=verdict_schema(), prompt=triage_prompt(bundle), tools_path=tools_path,
+                                   timeout=timeout)
+    return {"verdict": parse_verdict(bundle, payload), "model": model, "duration_ms": meta["duration_ms"],
+            "tool_calls": meta["num_turns"]}
+
+
+def validator(cli, model, bundle, *, tools_path=None, timeout=VALIDATOR_TIMEOUT):
+    if not validate_validator_bundle(bundle) or not claude_login(cli):
+        raise ValueError("Expected a bounded function bundle and a claude.ai sign-in")
+    payload, meta = run_with_tools(cli, model, bundle, kind="validator",
+                                   tools=[f"mcp__{SERVER_NAME}__{name}" for name in VALIDATOR_TOOLS],
+                                   system=VALIDATOR_SYSTEM, schema=review_schema(), prompt=validator_prompt(bundle),
+                                   tools_path=tools_path, timeout=timeout)
+    return {"review": parse_review(bundle, payload), "model": model, "duration_ms": meta["duration_ms"],
             "tool_calls": meta["num_turns"]}
 
 
@@ -153,23 +173,10 @@ def spec(cli, model, request, *, tools_path=None, timeout=SPEC_TIMEOUT):
     """
     if not validate_spec_request(request) or not claude_login(cli):
         raise ValueError("Expected a bounded spec request and a claude.ai sign-in")
-    started = time.monotonic()
-    with TemporaryDirectory(prefix="codevisor-spec-") as folder:
-        root = Path(folder)
-        (root / "bundle.json").write_text(json.dumps(request["bundle"], separators=(",", ":")), encoding="utf-8")
-        config = {"mcpServers": {SERVER_NAME: {
-            "command": sys.executable,
-            "args": ["-I", str(Path(tools_path or TOOLS_SERVER).resolve()), "--bundle", str(root / "bundle.json")],
-        }}}
-        (root / "mcp.json").write_text(json.dumps(config), encoding="utf-8")
-        command = [*_argv(cli), "-p", *COMMON_FLAGS, "--model", model,
-                   "--mcp-config", str(root / "mcp.json"), "--tools", "",
-                   "--allowedTools", *ALLOWED_TOOLS,
-                   "--json-schema", json.dumps(spec_schema(), separators=(",", ":")),
-                   "--system-prompt", SPEC_SYSTEM]
-        _, output = run_cli(command, cwd=folder, data=spec_prompt(request).encode(), timeout=timeout)
-    payload, meta = parse_cli_output(output)
-    elapsed = meta["duration_ms"] or int((time.monotonic() - started) * 1000)
+    payload, meta = run_with_tools(cli, model, request["bundle"], kind="spec", tools=ALLOWED_TOOLS,
+                                   system=SPEC_SYSTEM, schema=spec_schema(), prompt=spec_prompt(request),
+                                   tools_path=tools_path, timeout=timeout)
+    elapsed = meta["duration_ms"]
     try:
         return {"spec": parse_spec(payload, request["finding"]), "model": model, "duration_ms": elapsed}
     except ValueError as error:
@@ -198,6 +205,9 @@ def handle(cli, model, request):
     if isinstance(request, dict) and request.keys() == {"kind", "model", "bundle"} \
             and request["kind"] == "triage" and request["model"] == model:
         return triage(cli, model, request["bundle"])
+    if isinstance(request, dict) and request.keys() == {"kind", "model", "bundle"} \
+            and request["kind"] == "validator" and request["model"] == model:
+        return validator(cli, model, request["bundle"])
     if isinstance(request, dict) and request.keys() == {"kind", "model", "input"} \
             and request["kind"] == "summary" and request["model"] == model:
         return summarize(cli, model, request["input"])

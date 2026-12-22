@@ -52,6 +52,17 @@ CSPEC = {"template": "wp_ajax", "entry_id": "E1", "role": "anonymous", "action":
 SPEC_REQUEST = {"finding": CFINDING, "bundle": BUNDLE, "rejections": []}
 SPEC_RESULT = {"spec": CSPEC, "model": MODEL, "duration_ms": 800}
 
+VID = "V" + "ef" * 8
+VBUNDLE = {"schema": 1, "function": {"id": VID, "name": "clean", "path": "a.php",
+                                     "span": {"start_line": 1, "end_line": 2}, "parameters": ["v"],
+                                     "call_sites": []},
+           "files": BUNDLE["files"], "functions": [], "calls": [], "guards": [], "entries": [], "limitations": [],
+           "truncated": False}
+REVIEW = {"function_id": VID, "kind": "returns_clean", "parameter": 0, "classes": ["xss"], "confidence": "high",
+          "gaps": [], "reasons": ["Encoded."],
+          "evidence": [{"path": "a.php", "start_line": 2, "end_line": 2, "note": "return"}]}
+VRESULT = {"review": REVIEW, "model": MODEL, "duration_ms": 600, "tool_calls": 2}
+
 
 class UnixHTTP(HTTPConnection):
     def __init__(self, path, timeout=30):
@@ -189,6 +200,23 @@ class LinkTests(unittest.TestCase):
             for bad in ({**SPEC_RESULT, "spec": {**CSPEC, "action": "wrong"}}, {**SPEC_RESULT, "model": "different"},
                         {**SPEC_RESULT, "rejection": "x"}, {"spec": None, "model": MODEL, "duration_ms": 1},
                         {"spec": CSPEC}, None):
+                exchange.return_value = bad
+                with self.assertRaises(ValueError):
+                    self.ask(request)
+
+    def test_validator_relay_validates_both_directions(self):
+        request = {"kind": "validator", "model": MODEL, "bundle": VBUNDLE}
+        with patch.object(self.env.link, "exchange", return_value=VRESULT) as exchange:
+            self.assertEqual(self.ask(request), VRESULT)
+            self.assertEqual(exchange.call_args.args[0], request)
+            self.assertGreaterEqual(exchange.call_args.args[1], 240)
+            self.assertEqual(exchange.call_args.args[2], TRIAGE_MAX_RESPONSE)
+            for bad in ({**request, "model": "other"}, {**request, "extra": 1}, {**request, "bundle": BUNDLE},
+                        {**request, "kind": "triage"}):
+                self.assertIsNone(self.ask(bad))
+            self.assertEqual(exchange.call_count, 1)
+            for bad in ({**VRESULT, "review": {**REVIEW, "function_id": "V" + "1" * 16}},
+                        {**VRESULT, "model": "different"}, {"review": REVIEW}, None):
                 exchange.return_value = bad
                 with self.assertRaises(ValueError):
                     self.ask(request)
@@ -360,6 +388,32 @@ class BrokerRouteTests(unittest.TestCase):
                 self.assertEqual(self.env.request("POST", "/spec/claude_code", body)[0], 503)
             finally:
                 self.env.broker.spec.release()
+
+    def test_validator_route(self):
+        body = {"bundle": VBUNDLE}
+
+        def post(payload=body, path="/validator/claude_code", headers=None):
+            return self.env.request("POST", path, payload, headers)
+
+        with patch.object(self.env.link, "exchange", return_value=VRESULT) as exchange:
+            self.assertEqual(post(headers={"X-Codevisor-Model": MODEL}), (200, VRESULT))
+            self.assertEqual(post(headers={"X-Codevisor-Model": "x"})[0], 409)
+            for bad in ({}, {"bundle": BUNDLE}, {**body, "x": 1}, VBUNDLE):
+                self.assertEqual(post(bad)[0], 400, str(bad)[:60])
+            for path in ("/validator/codex", "/validator/claude", "/validator/", "/validator/claude_code_opus"):
+                self.assertEqual(post(path=path)[0], 404, path)
+            self.assertEqual(exchange.call_count, 1)
+            self.assertTrue(self.env.broker.validator.acquire(blocking=False))
+            try:
+                self.assertEqual(post()[0], 503)
+                with patch.object(self.env.link, "exchange", return_value=RESULT):
+                    self.assertEqual(self.triage()[0], 200)  # a separate slot
+            finally:
+                self.env.broker.validator.release()
+            exchange.return_value = {**VRESULT, "model": "different"}
+            self.assertEqual(post()[0], 502)
+            exchange.return_value = VRESULT
+            self.assertEqual(post()[0], 200)
 
     def test_unknown_routes_and_providers_are_404(self):
         for path in ("/triage/codex", "/triage/claude", "/triage/", "/triage/claude_code/extra", "/triage/local"):

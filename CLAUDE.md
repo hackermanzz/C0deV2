@@ -37,12 +37,14 @@ The table below contains the categories, file paths and purpose to all files wit
 | Connector | `codevisor/review/account_service.py` | Compose `accounts` service: CLI sign-in and model sockets for Codex/Claude |
 | Connector | `codevisor/review/connect_codex.py`, `codevisor/review/connect_claude.py` | Codex and Claude Code CLI calls run by the `accounts` service |
 | Connector | `codevisor/review/codex_link.py`, `codevisor/review/claude_link.py` | Socket clients from the broker to the account model sockets |
-| Connector | `codevisor/review/review_broker.py` | Broker HTTP: `/confirm/status`, `/confirm/run`, `/confirm/close`, `/confirm/query-log`, `/spec`, plus review, triage and summary requests |
+| Connector | `codevisor/review/review_broker.py` | Broker HTTP: `/confirm/status`, `/confirm/run`, `/confirm/close`, `/confirm/query-log`, `/spec`, plus review, triage, summary and validator requests |
 | Connector | `codevisor/review/review_protocol.py` | Provider names and the tool-free model review protocol |
 | Connector | `codevisor/review/automatic_review.py` | Bounded model review of flow leads and input markers |
 | Connector | `codevisor/review/triage_protocol.py` | Per-finding triage contract: bundle, verdict schema, `TRIAGE_SYSTEM`; `WRITING_STYLE` (ASD-STE100 rule added to every model prompt that writes text for people) |
-| Connector | `codevisor/review/triage_bundle.py` | Per-finding evidence bundle for triage |
+| Connector | `codevisor/review/triage_bundle.py` | Per-finding evidence bundle for triage, and the bundle for one function review |
 | Connector | `codevisor/review/triage_tools.py` | Read-only MCP server (stdio) over one triage bundle |
+| Connector | `codevisor/review/validator_protocol.py` | Contract for the review of one project function: kinds, `VALIDATOR_SYSTEM`, validation, saved reviews (`.validators.json`) and the rule for which reviews the engine uses |
+| Connector | `codevisor/review/validator_review.py` | Worker job: reviews project validators one at a time, scans again with the usable reviews, then starts the summary and triage; also saves the owner's rejections |
 | Connector | `codevisor/review/finding_triage.py` | Worker job: triages saved findings one at a time |
 | Connector | `codevisor/review/summary_protocol.py` | Findings summary contract: digest, `SUMMARY_SYSTEM`, summary schema and validation |
 | Connector | `codevisor/review/finding_summary.py` | Worker job: writes the findings summary |
@@ -63,6 +65,7 @@ The table below contains the categories, file paths and purpose to all files wit
 | Studio | `codevisor/web/studio.py` | View helpers: `confirm_sandbox_view` (links, logins), `confirm_attempts_view` (transcript, screenshots), `confirm_manual_view` (manual steps with run values) |
 | Studio | `codevisor/web/templates/` | Jinja pages: Studio (`studio_*.html`), classic pages, explorer and review pages |
 | Studio | `codevisor/web/templates/studio_finding_detail.html` | Finding panel: Run dynamic test, sandbox links, Query log, End, "How to verify by hand", screenshots, "What the test used" |
+| Studio | `codevisor/web/templates/studio_validators.html`, `codevisor/web/templates/studio_validator_macros.html` | "Reviewed functions" page with the function search, and the review card it shares with the finding panel |
 | Studio | `codevisor/web/templates/connect_accounts.html`, `codevisor/web/static/connect_panel.js` | Connect accounts panel |
 | Studio | `codevisor/web/static/` | Studio and classic CSS/JavaScript, palette and bundled `svg-pan-zoom` |
 | Containers | `Dockerfile` | Single-container development and test image (Flask, Redis, RQ, PHP, VLD, Graphviz) |
@@ -74,7 +77,7 @@ The table below contains the categories, file paths and purpose to all files wit
 | Docs | `README.md`, `AGENTS.md`, `docs/*.md`, `docs/prompts/*.md` | Client overview, engineering rules, architecture, capabilities, status, roadmap, test records, reusable prompts |
 | Docs | `docs/taint-traces-lost-findings.md` | Reason for each finding that taint engine version 4 removed on the sample plugins |
 | Docs | `docs/taint-checks-lost-findings.md` | Reason for each finding that taint engine version 5 removed on the sample plugins |
-| Docs | `docs/prompts/taint-gaps.md` | Plan for the known gaps of the taint engine: milestones A (done), B and C |
+| Docs | `docs/prompts/taint-gaps.md` | Plan for the known gaps of the taint engine: milestones A (done), B (built, live review open) and C |
 | Docs | `docs/CLASSIC_INTERFACE.md`, `docs/images/` | Illustrated guide to the classic interface |
 | Samples | `samples/php/` | Historical PHP samples (`examples/`, `test-files/`) |
 | Samples | `samples/wordpress-plugins/` | Public plugin archives with `PROVENANCE.md` |

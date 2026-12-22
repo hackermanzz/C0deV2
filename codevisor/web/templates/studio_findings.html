@@ -1,5 +1,6 @@
 {% set report = findings_report %}
-{% from 'studio_finding_macros.html' import ai_badge, confirm_badge with context %}
+{% from 'studio_finding_macros.html' import ai_badge, confirm_badge, suppressed_reason, undo_form with context %}
+{% from 'studio_validator_macros.html' import progress with context %}
 {% macro row(item, check_first=false) %}
     {% set reach = item.reachability %}
     {% set rec = triage.findings.get(item.id) if triage else none %}
@@ -37,15 +38,15 @@
             {% if claude_models|length > 1 %}
             <select name="provider" aria-label="Claude model" class="tool-select">{% for option in claude_models %}<option value="{{ option.id }}">{{ option.label }} · {{ option.model }}</option>{% endfor %}</select>
             {% else %}<input type="hidden" name="provider" value="{{ claude_models[0].id }}">{% endif %}
-            <button class="tool" name="scope" value="top" title="Claude reads the code behind the 20 highest-priority findings and rates each one"{% if triage_state and triage_state.state in ['queued','running'] %} disabled{% endif %}>{{ icon('spark') }}<span>Check top 20</span></button>
-            <button class="tool" name="scope" value="remaining" title="Claude checks every finding it has not rated yet"{% if triage_state and triage_state.state in ['queued','running'] %} disabled{% endif %}>{{ icon('spark') }}<span>Check the rest</span></button>
+            <button class="tool" name="scope" value="top" title="Claude reads the code behind the 20 highest-priority findings and rates each one"{% if validators_reviewing or (triage_state and triage_state.state in ['queued','running']) %} disabled{% endif %}>{{ icon('spark') }}<span>Check top 20</span></button>
+            <button class="tool" name="scope" value="remaining" title="Claude checks every finding it has not rated yet"{% if validators_reviewing or (triage_state and triage_state.state in ['queued','running']) %} disabled{% endif %}>{{ icon('spark') }}<span>Check the rest</span></button>
             <small class="sr-only">Claude reads code from this revision through read-only tools. What it reads is sent to Anthropic under your Claude plan.</small>
         </form>
         {% endif %}
         {% if findings_view.test_provider %}
         <form method="post" action="{{ url_for('studio_confirm',filename=filename) }}" class="test-actions">
             <input type="hidden" name="request_token" value="{{ request_token() }}"><input type="hidden" name="scope" value="top">
-            <button class="tool primary" title="{% if findings_view.test_ready %}Run dynamic tests on the {{ findings_view.test_ready }} testable findings Claude rated likely real or needing your judgement{% else %}No finding rated likely real or needs your judgement is waiting for a test. Open any finding to test it on its own.{% endif %}"{% if not findings_view.test_ready or (confirm_state and confirm_state.state in ['queued','running']) %} disabled{% endif %}>{{ icon('flask') }}<span>Test likely-real <span class="count">{{ findings_view.test_ready }}</span></span></button>
+            <button class="tool primary" title="{% if findings_view.test_ready %}Run dynamic tests on the {{ findings_view.test_ready }} testable findings Claude rated likely real or needing your judgement{% else %}No finding rated likely real or needs your judgement is waiting for a test. Open any finding to test it on its own.{% endif %}"{% if validators_reviewing or not findings_view.test_ready or (confirm_state and confirm_state.state in ['queued','running']) %} disabled{% endif %}>{{ icon('flask') }}<span>Test likely-real <span class="count">{{ findings_view.test_ready }}</span></span></button>
         </form>
         {% endif %}
         <a class="tool" href="{{ url_for('studio_findings_json',filename=filename) }}" title="Download JSON">{{ icon('download') }}<span>JSON</span></a>
@@ -60,6 +61,10 @@
     <p class="findings-note"><small>Leads, not proof: static analysis, no PHP was run.{% if report.truncated %} The report reached its finding limit.{% endif %}
         <span class="ai-note">AI assessment, not proof; source comments can mislead it.</span>
         {% if claude_models %}Claude&rsquo;s checks and tests send the code they read to Anthropic under your Claude plan.{% else %}Claude is not connected. Connect it in Settings, then choose Claude for this revision.{% endif %}</small></p>
+    {% if validator_state %}
+    <p><a href="{{ url_for('studio_validators', filename=filename) }}">Reviewed functions</a></p>
+    {{ progress(validator_state, url_for(link, view='findings', finding=finding.id if finding else none, **dict(navigation, **finding_filters))) }}
+    {% endif %}
     {% if triage_state and triage_state.state in ['queued','running'] %}
     <p role="status" id="triage-progress" data-triage-status="{{ url_for('studio_triage_status',filename=filename) }}" data-refresh="{{ url_for(link,view='findings',finding=finding.id if finding else none,**dict(navigation, **finding_filters)) }}">
         {% if triage_state.state=='queued' %}Claude check queued{% else %}Claude is checking {{ [triage_state.done + triage_state.failed + 1, triage_state.requested]|min }} of {{ triage_state.requested }}{% endif %}</p>
@@ -108,7 +113,7 @@
             {% if claude_models|length > 1 %}
             <label>Model <select name="provider">{% for option in claude_models %}<option value="{{ option.id }}">{{ option.label }} &middot; {{ option.model }}</option>{% endfor %}</select></label>
             {% else %}<input type="hidden" name="provider" value="{{ claude_models[0].id }}">{% endif %}
-            <button{% if summary_busy %} disabled{% endif %}>{{ 'Rewrite the summary' if summary.state=='done' else 'Write a summary with Claude' }}</button>
+            <button{% if summary_busy or validators_reviewing %} disabled{% endif %}>{{ 'Rewrite the summary' if summary.state=='done' else 'Write a summary with Claude' }}</button>
             <small>Sends finding titles and locations, not source code, to Anthropic under your Claude plan.</small>
         </form>
         {% endif %}
@@ -155,6 +160,21 @@
         <summary>Probably safe to skip (AI) <span class="count">{{ findings_view.skipped_total }}</span></summary>
         {% for item in findings_view.skipped %}{{ row(item) }}{% endfor %}
         {% if findings_view.skipped_total > findings_view.skipped|length %}<a href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, ai='skip'))) }}">Show all {{ findings_view.skipped_total }}</a>{% endif %}
+    </details>
+    {% endif %}
+    {% if findings_view.suppressed %}
+    <details class="skip-section suppressed-section">
+        <summary>Suppressed by validator ({{ findings_view.suppressed_total }})</summary>
+        <p><small>Undo rejects the review of the function. Other findings that the same review suppresses can come back.</small></p>
+        {% for item in findings_view.suppressed %}
+        <article class="control-row suppressed-row" data-finding="{{ item.id }}">
+            <a class="finding-title" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, finding=item.id))) }}#finding-detail">{{ item.title }}</a>
+            <small>{{ item.sink.path }}:{{ item.sink.span.start_line }}</small>
+            <small>{{ suppressed_reason(item) }}</small>
+            {{ undo_form(item, back='findings') }}
+        </article>
+        {% endfor %}
+        {% if findings_view.suppressed_total > findings_view.suppressed|length %}<p><small>Only the first {{ findings_view.suppressed|length }} are shown. Use the filters to see the others.</small></p>{% endif %}
     </details>
     {% endif %}
     {% if report.limitations %}<details><summary>Scan limitations</summary><ul>{% for text in report.limitations %}<li>{{ text }}</li>{% endfor %}</ul></details>{% endif %}

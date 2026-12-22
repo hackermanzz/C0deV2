@@ -24,11 +24,14 @@ CLASS_LABELS = {"missing_authorization": "Missing authorization", "csrf": "Missi
 MAX_DIAGNOSTICS = 300
 
 
-def run_scan(sources, *, max_findings=2000):
-    """Return the merged, prioritized report for ``sources``."""
+def run_scan(sources, *, max_findings=2000, reviews=None):
+    """Return the merged, prioritized report for ``sources``.
+
+    With ``reviews`` (also an empty list) the report has ``suppressed`` findings and ``validators`` candidates.
+    """
     started = time.monotonic()
     sources = list(sources)
-    taint = scan_project(sources, max_findings=max_findings)
+    taint = scan_project(sources, max_findings=max_findings, reviews=reviews)
     entries = discover_entry_points(sources)
     authorization = authorization_findings(sources, entries)
     content = content_findings(sources, entries)
@@ -49,10 +52,15 @@ def run_scan(sources, *, max_findings=2000):
             limitations.append(text)
     if truncated:
         limitations.append(f"The report was limited to {max_findings} findings; lower-priority results were dropped.")
+    extra = {}
+    if reviews is not None:
+        suppressed = annotate_findings({"findings": taint["suppressed"]}, entries)["findings"]
+        extra = {"suppressed": suppressed, "validators": taint["validators"]}
     return {
         "schema": SCHEMA,
         "engines": {"taint": taint["engine_version"], "entry_points": entries["schema"]},
         "findings": findings,
+        **extra,
         "coverage": {**taint["coverage"], "entries": len(entries["entries"]),
                      "handlers_unresolved": entries["handlers_unresolved"]},
         "entry_summary": report["entry_summary"],
@@ -62,6 +70,11 @@ def run_scan(sources, *, max_findings=2000):
         "truncated": truncated,
         "elapsed_ms": int((time.monotonic() - started) * 1000),
     }
+
+
+def all_findings(report):
+    """The listed findings and the findings that a reviewed validator suppressed."""
+    return [*report["findings"], *report.get("suppressed", [])]
 
 
 def count_findings(findings):
@@ -102,7 +115,7 @@ def _rule_text(finding):
 def to_sarif(report, *, tool_version, triage=None, confirmation=None):
     """Build a SARIF 2.1.0 log. Messages use the engines' titles and labels, never source lines."""
     rules, indexes = [], {}
-    for finding in report["findings"]:
+    for finding in all_findings(report):
         if finding["rule"] in indexes:
             continue
         indexes[finding["rule"]] = len(rules)
@@ -113,7 +126,7 @@ def to_sarif(report, *, tool_version, triage=None, confirmation=None):
             "properties": {"tags": [finding["cwe"], finding["class"]]},
         })
     results = []
-    for finding in report["findings"]:
+    for finding in all_findings(report):
         reach = finding.get("reachability", {})
         flow = [{"location": _location(step["path"], step["span"], step["reason"])}
                 for step in finding["steps"]]
@@ -139,6 +152,9 @@ def to_sarif(report, *, tool_version, triage=None, confirmation=None):
                 "evidence_path": confirmed.get("evidence_path")}
         if flow:
             result["codeFlows"] = [{"threadFlows": [{"locations": flow}]}]
+        if finding.get("suppressed_by"):
+            names = ", ".join(validator["name"] for validator in finding["suppressed_by"])
+            result["suppressions"] = [{"kind": "external", "justification": f"Reviewed validator: {names}"}]
         results.append(result)
     return {
         "$schema": SARIF_SCHEMA,

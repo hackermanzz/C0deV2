@@ -103,27 +103,35 @@ def validate_bundle(bundle):
         if not isinstance(finding, dict) or not isinstance(finding.get("id"), str) \
                 or not FINDING_ID.fullmatch(finding["id"]):
             return False
-        files = bundle.get("files")
-        if not isinstance(files, dict) or len(files) > MAX_BUNDLE_FILES:
-            return False
-        for path, entry in files.items():
-            if not isinstance(path, str) or not 0 < len(path) <= MAX_PATH or not isinstance(entry, dict) \
-                    or not isinstance(entry.get("text"), str):
-                return False
-            lines = entry.get("lines")
-            if lines is not None and (type(lines) is not int or lines < 0):
-                return False
-        for key in ("functions", "calls", "guards", "entries", "limitations"):
-            if key in bundle and not isinstance(bundle[key], list):
-                return False
-        if "truncated" in bundle and not isinstance(bundle["truncated"], bool):
-            return False
-        return len(json.dumps(bundle, separators=(",", ":"))) <= TRIAGE_MAX_BUNDLE
+        return valid_evidence(bundle)
     except (TypeError, ValueError, RecursionError):
         return False
 
 
-def _clean(value, limit, name, required=False):
+def valid_evidence(bundle):
+    """The part of a bundle that every contract has: files, lists, the truncated flag and the size.
+
+    Raises TypeError, ValueError or RecursionError for a value that JSON cannot hold.
+    """
+    files = bundle.get("files")
+    if not isinstance(files, dict) or len(files) > MAX_BUNDLE_FILES:
+        return False
+    for path, entry in files.items():
+        if not isinstance(path, str) or not 0 < len(path) <= MAX_PATH or not isinstance(entry, dict) \
+                or not isinstance(entry.get("text"), str):
+            return False
+        lines = entry.get("lines")
+        if lines is not None and (type(lines) is not int or lines < 0):
+            return False
+    for key in ("functions", "calls", "guards", "entries", "limitations"):
+        if key in bundle and not isinstance(bundle[key], list):
+            return False
+    if "truncated" in bundle and not isinstance(bundle["truncated"], bool):
+        return False
+    return len(json.dumps(bundle, separators=(",", ":"))) <= TRIAGE_MAX_BUNDLE
+
+
+def clean_text(value, limit, name, required=False):
     if not isinstance(value, str):
         raise ValueError(f"{name} must be a string")
     text = "".join(" " if ch in "\r\n\t" else ch for ch in value
@@ -131,6 +139,11 @@ def _clean(value, limit, name, required=False):
     if len(text) > limit or (required and not text.strip()):
         raise ValueError(f"{name} has an invalid length")
     return text
+
+
+def check_list(value, limit, name):
+    if not isinstance(value, list) or len(value) > limit:
+        raise ValueError("Malformed " + name)
 
 
 def _line_count(entry):
@@ -153,6 +166,28 @@ def _windows(entry):
     return result
 
 
+def clean_evidence(bundle, evidence):
+    """Evidence items that cite only text that the bundle holds."""
+    check_list(evidence, MAX_EVIDENCE, "evidence")
+    cleaned = []
+    for item in evidence:
+        if not isinstance(item, dict) or set(item) != {"path", "start_line", "end_line", "note"}:
+            raise ValueError("Malformed evidence item")
+        path, start, end = item["path"], item["start_line"], item["end_line"]
+        entry = bundle["files"].get(path) if isinstance(path, str) else None
+        if entry is None:
+            raise ValueError("Evidence cites a file outside the bundle")
+        if type(start) is not int or type(end) is not int or not 1 <= start <= end <= _line_count(entry):
+            raise ValueError("Evidence lines are out of range")
+        if entry.get("partial"):
+            windows = _windows(entry)
+            if not any(lo <= start and end <= hi for lo, hi in windows):
+                raise ValueError("Evidence lines fall outside the provided windows")
+        cleaned.append({"path": path, "start_line": start, "end_line": end,
+                        "note": clean_text(item["note"], LIMITS["note"], "note")})
+    return cleaned
+
+
 def parse_verdict(bundle, payload):
     """Strictly validate a model verdict against its bundle; raise ValueError otherwise."""
     if not validate_bundle(bundle):
@@ -172,47 +207,33 @@ def parse_verdict(bundle, payload):
     if (verdict == "likely_false_positive") != (cause is not None):
         raise ValueError("fp_cause must be set exactly for likely_false_positive")
     reasons = payload["reasons"]
-    if not isinstance(reasons, list) or len(reasons) > MAX_REASONS:
-        raise ValueError("Malformed reasons")
-    evidence = payload["evidence"]
-    if not isinstance(evidence, list) or len(evidence) > MAX_EVIDENCE:
-        raise ValueError("Malformed evidence")
-    cleaned = []
-    for item in evidence:
-        if not isinstance(item, dict) or set(item) != {"path", "start_line", "end_line", "note"}:
-            raise ValueError("Malformed evidence item")
-        path, start, end = item["path"], item["start_line"], item["end_line"]
-        entry = bundle["files"].get(path) if isinstance(path, str) else None
-        if entry is None:
-            raise ValueError("Evidence cites a file outside the bundle")
-        if type(start) is not int or type(end) is not int or not 1 <= start <= end <= _line_count(entry):
-            raise ValueError("Evidence lines are out of range")
-        if entry.get("partial"):
-            windows = _windows(entry)
-            if not any(lo <= start and end <= hi for lo, hi in windows):
-                raise ValueError("Evidence lines fall outside the provided windows")
-        cleaned.append({"path": path, "start_line": start, "end_line": end,
-                        "note": _clean(item["note"], LIMITS["note"], "note")})
+    check_list(reasons, MAX_REASONS, "reasons")
+    cleaned = clean_evidence(bundle, payload["evidence"])
     return {
         "finding_id": payload["finding_id"],
         "verdict": verdict,
         "confidence": confidence,
-        "summary": _clean(payload["summary"], LIMITS["summary"], "summary", required=True),
-        "reasons": [_clean(reason, LIMITS["reason"], "reason") for reason in reasons],
+        "summary": clean_text(payload["summary"], LIMITS["summary"], "summary", required=True),
+        "reasons": [clean_text(reason, LIMITS["reason"], "reason") for reason in reasons],
         "evidence": cleaned,
-        "check_first": _clean(payload["check_first"], LIMITS["check_first"], "check_first"),
+        "check_first": clean_text(payload["check_first"], LIMITS["check_first"], "check_first"),
         "fp_cause": cause,
     }
 
 
 def parse_triage_result(bundle, result):
     """Validate the broker/accounts-service envelope {"verdict", "model", "duration_ms", "tool_calls"}."""
-    if not isinstance(result, dict) or set(result) != {"verdict", "model", "duration_ms", "tool_calls"}:
-        raise ValueError("Malformed triage result")
+    check_envelope(result, "verdict", "triage")
+    return {**result, "verdict": parse_verdict(bundle, result["verdict"])}
+
+
+def check_envelope(result, key, kind):
+    """Validate the envelope around a model reply; the caller validates ``result[key]``."""
+    if not isinstance(result, dict) or set(result) != {key, "model", "duration_ms", "tool_calls"}:
+        raise ValueError(f"Malformed {kind} result")
     if not isinstance(result["model"], str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", result["model"]):
         raise ValueError("Malformed model id")
-    for key in ("duration_ms", "tool_calls"):
-        value = result[key]
+    for name in ("duration_ms", "tool_calls"):
+        value = result[name]
         if value is not None and (type(value) is not int or not 0 <= value <= 10 ** 9):
-            raise ValueError("Malformed " + key)
-    return {**result, "verdict": parse_verdict(bundle, result["verdict"])}
+            raise ValueError("Malformed " + name)

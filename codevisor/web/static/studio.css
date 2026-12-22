@@ -446,3 +446,15 @@ a.block:hover,.call-card:hover { border-color:var(--teal); text-decoration:none 
 .confirm-more summary,.ai-verdict details summary,.finding-limits summary { color:var(--teal); font-weight:600; cursor:pointer; padding:4px 0 }
 .finding-toolbar .tool-hint,.findings-toolbar .tool-hint { order:10 }
 @media(max-width:1180px) { .tabs .tree-toggle .ico { display:inline-block } }
+
+/* Validator reviews, in the finding panel and on their own page. */
+.validator-card { margin-top:8px; padding:10px 12px; border:1px solid var(--line); border-radius:8px; background:var(--panel); overflow-wrap:anywhere }
+.validator-card h5 { display:flex; align-items:center; gap:6px; margin:0 0 4px; font-size:13px }
+.validator-card h5 .chip { flex:none }
+.validators-page { width:min(960px,92%); margin:32px auto; overflow-wrap:anywhere }
+.validators-page h2 { margin-top:24px }
+.validator-facts { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:2px 10px; margin:6px 0; font-size:13px }
+.validator-facts dt { color:var(--muted) }
+.validator-facts dd { margin:0 }
+.validator-actions,.validator-form,.function-search { display:flex; flex-wrap:wrap; gap:6px; align-items:center }
+.validator-actions { margin-top:8px }

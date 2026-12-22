@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from codevisor.review import connect_claude as cc
+from codevisor.review import validator_protocol as vp
 from codevisor.review.review_protocol import SYSTEM, response_schema
 from codevisor.review.summary_protocol import SUMMARY_SYSTEM, build_summary_input, summary_schema
 from codevisor.sandbox import confirm_protocol as cp
@@ -254,6 +255,53 @@ class TriageTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 2.9)
         time.sleep(3)
         self.assertFalse((fake.dir / "finished").exists())
+
+
+VID = "V" + "ef" * 8
+VBUNDLE = {"schema": 1, "function": {"id": VID, "name": "clean", "path": "a.php",
+                                     "span": {"start_line": 1, "end_line": 2}, "parameters": ["v"],
+                                     "call_sites": []},
+           "files": BUNDLE["files"], "functions": [], "calls": [], "guards": [], "entries": [], "limitations": [],
+           "truncated": False}
+REVIEW = {"function_id": VID, "kind": "returns_clean", "parameter": 0, "classes": ["xss"], "confidence": "high",
+          "gaps": [], "reasons": ["Encoded."],
+          "evidence": [{"path": "a.php", "start_line": 2, "end_line": 2, "note": "return"}]}
+
+
+class ValidatorTests(unittest.TestCase):
+    def test_flags_tools_and_validated_result(self):
+        fake = FakeClaude(self, output=envelope(REVIEW))
+        result = cc.handle(fake.cli, "m", {"kind": "validator", "model": "m", "bundle": VBUNDLE})
+        self.assertEqual(result, {"review": REVIEW, "model": "m", "duration_ms": 4321, "tool_calls": 4})
+        (call,) = fake.calls()
+        args = call["argv"]
+        self.assertEqual(flag(args, "--system-prompt"), vp.VALIDATOR_SYSTEM)
+        self.assertEqual(json.loads(flag(args, "--json-schema")), vp.review_schema())
+        self.assertEqual(flag(args, "--tools"), "")
+        self.assertEqual(flag(args, "--permission-mode"), "dontAsk")
+        self.assertEqual(flag_values(args, "--allowedTools"),
+                         ["mcp__codevisor__" + name for name in vp.VALIDATOR_TOOLS])
+        self.assertEqual(json.loads(call["bundle"]), VBUNDLE)
+        self.assertEqual(call["stdin"], vp.validator_prompt(VBUNDLE))
+        self.assertFalse(Path(call["cwd"]).exists())
+
+    def test_invalid_request_reply_and_login_are_errors(self):
+        fake = FakeClaude(self, output=envelope(REVIEW))
+        for request in ({"kind": "validator", "model": "other", "bundle": VBUNDLE},
+                        {"kind": "validator", "model": "m", "bundle": BUNDLE}, {"kind": "validator", "model": "m"}):
+            with self.assertRaises(ValueError):
+                cc.handle(fake.cli, "m", request)
+        self.assertEqual(fake.calls(), [])
+        for output in (envelope({**REVIEW, "kind": "safe"}), envelope(None, result="Reviewed, safe."),
+                       envelope({**REVIEW, "extra": 1}), "garbage"):
+            fake.set(output=output)
+            with self.assertRaises(ValueError):
+                cc.validator(fake.cli, "m", VBUNDLE)
+        fake.set(login={"loggedIn": False}, output=envelope(REVIEW))
+        calls = len(fake.calls())
+        with self.assertRaises(ValueError):
+            cc.validator(fake.cli, "m", VBUNDLE)
+        self.assertEqual(len(fake.calls()), calls)
 
 
 DIGEST = build_summary_input({"findings": [

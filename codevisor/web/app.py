@@ -63,17 +63,21 @@ from codevisor.pipeline import finding_evidence as evidence
 
 from codevisor.pipeline.rendering import GRAPH_LIBRARY, V_LIBRARY, aggregate_limit_marker
 from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME, LEADS_NAME, REVIEW_VERSION, prepare_explorer
-from codevisor.analysis.explorer_index import open_explorer_index
+from codevisor.analysis.explorer_index import PAGE_SIZE, open_explorer_index
 from codevisor.web.studio import (CONFIRM_GROUPS, CONFIRM_LABELS, CONFIRM_REASON_TEXT, annotate_variables, block_previews,
                     confirm_attempts_view, confirm_environment, confirm_group, confirm_key, confirm_manual_view,
                     confirm_sandbox_view,
-                    confirm_spec_summary, source_window)
+                    confirm_spec_summary, project_functions, source_window, validator_cards)
 from codevisor.sandbox import confirm_protocol
 from codevisor.sandbox.finding_confirm import (close_sandbox, confirmation_active, enqueue_confirmation, helper_connected,
                              mark_sandbox_closed, read_closed_sandboxes, read_confirmation, read_query_log,
                              read_transcripts, select_candidates)
 from codevisor.analysis import vuln_rules
-from codevisor.analysis.vuln_scan import CONFIDENCES, EXPOSURES, SEVERITIES, TOOL_VERSION, ai_summary, to_sarif
+from codevisor.analysis.vuln_scan import (CONFIDENCES, EXPOSURES, SEVERITIES, TOOL_VERSION, ai_summary, all_findings,
+                             to_sarif)
+from codevisor.review.validator_protocol import FUNCTION_ID, read_validators
+from codevisor.review.validator_review import (enqueue_validator_review, other_jobs_active, reject_reviews,
+                             validators_active)
 from codevisor.review.finding_summary import enqueue_summary, read_summary, summary_active
 from codevisor.review.finding_triage import (REMAINING_LIMIT, TOP_LIMIT, TRIAGE_PROVIDERS, enqueue_triage, read_triage,
                             triage_active)
@@ -627,7 +631,7 @@ def studio_triage_status(filename):
 
 def confirmation_for(filename, folder, report):
     """Saved confirmation document with a live ``active`` flag. Queued or running records of a dead job are marked."""
-    ids = {item["id"] for item in (report or {}).get("findings", [])}
+    ids = {item["id"] for item in all_findings(report)} if report else set()
     document = (read_confirmation(folder, ids) if report else None) or {}
     try:
         active = confirmation_active(enqueue_connection, filename)
@@ -679,6 +683,7 @@ def studio_confirm(filename):
     report = read_revision_model(folder, FINDINGS_NAME)
     if report is None or report.get("state") != "ready":
         abort(409, description="This revision has no usable findings. Run review for this revision first.")
+    refuse_during_validator_review(filename)
     confirmation, triage = confirmation_for(filename, folder, report), triage_for(folder, report)
     chosen = confirm_provider(confirmation, triage)
     if request.form.get("scope") == "top":
@@ -692,6 +697,7 @@ def studio_confirm(filename):
         ident = request.form.get("finding", "")
         if not FINDING_ID.match(ident):
             abort(404)
+        refuse_suppressed(report, ident)
         ids = [ident]
     # Only a single finding's test takes the operator's PHP version; empty means Auto.
     php = request.form.get("php", "") if ident else ""
@@ -852,6 +858,7 @@ def studio_summary(filename):
     report = read_revision_model(folder, FINDINGS_NAME)
     if report is None or report.get("state") != "ready":
         abort(409, description="This revision has no usable findings. Run review for this revision first.")
+    refuse_during_validator_review(filename)
     connected = claude_connected()
     if not connected:
         abort(409, description="Claude is not connected. Connect Claude Code on the host first.")
@@ -875,6 +882,7 @@ def studio_triage(filename):
     report = read_revision_model(folder, FINDINGS_NAME)
     if report is None or report.get("state") != "ready":
         abort(409, description="This revision has no usable findings. Run review for this revision first.")
+    refuse_during_validator_review(filename)
     connected = claude_connected()
     if not connected:
         abort(409, description="Claude is not connected. Connect Claude Code on the host first.")
@@ -887,6 +895,7 @@ def studio_triage(filename):
     ids, limit = None, TOP_LIMIT
     if scope == "finding":
         ident = request.form.get("finding", "")
+        refuse_suppressed(report, ident)
         if not FINDING_ID.match(ident) or not any(item["id"] == ident for item in report["findings"]):
             abort(404)
         ids, limit = [ident], 1
@@ -905,6 +914,165 @@ def studio_triage(filename):
         key: value for key, value in finding_filters().items()}), code=303)
 
 
+def job_activity(filename):
+    """(validator review active, triage, summary or dynamic test active). Without Redis the enqueue reports the error."""
+    try:
+        return validators_active(enqueue_connection, filename), other_jobs_active(enqueue_connection, filename)
+    except RedisError:
+        return False, False
+
+
+def refuse_during_validator_review(filename):
+    if job_activity(filename)[0]:
+        abort(409, description="A validator review is running for this revision. Try again when it finishes.")
+
+
+def refuse_suppressed(report, ident):
+    if any(item["id"] == ident for item in report.get("suppressed", [])):
+        abort(409, description="A validator review suppresses this finding. Press Undo on the finding first.")
+
+
+def refuse_while_busy(filename):
+    if any(job_activity(filename)):
+        abort(409, description="Another check is running for this revision. Try again when it finishes.")
+
+
+def validator_report(folder):
+    report = read_revision_model(folder, FINDINGS_NAME)
+    if report is None or report.get("state") != "ready":
+        abort(409, description="This revision has no usable findings. Run review for this revision first.")
+    return report
+
+
+def saved_reviews(folder):
+    return (read_validators(folder) or {}).get("reviews") or {}
+
+
+def posted_function_ids(folder, report, reviews):
+    """The posted function ids, each known from the report, the saved reviews or the explorer index."""
+    ids = list(dict.fromkeys(request.form.getlist("function")))
+    if not 1 <= len(ids) <= VALIDATOR_REQUEST_LIMIT:
+        abort(400, description="Choose 1 to %d functions." % VALIDATOR_REQUEST_LIMIT)
+    if not all(FUNCTION_ID.fullmatch(ident) for ident in ids):
+        abort(404)
+    unknown = set(ids) - set(reviews) - {item["id"] for item in report.get("validators", {}).get("functions", [])}
+    if unknown:
+        with open_explorer_index(folder) as index:
+            if index is None or unknown - {item["id"] for item in project_functions(index.db)}:
+                abort(404)
+    return ids
+
+
+def validator_redirect(filename, report):
+    """Back to the finding, the findings list or the validators page. The target is always a fixed route."""
+    finding = request.form.get("finding", "")
+    if FINDING_ID.match(finding) and any(item["id"] == finding for item in all_findings(report)):
+        target = url_for("studio_revision", filename=filename, view="findings", finding=finding,
+                         **finding_filters()) + "#finding-detail"
+    elif request.form.get("back") == "findings":
+        target = url_for("studio_revision", filename=filename, view="findings", **finding_filters())
+    else:
+        page = explorer_page_arg("page")
+        target = url_for("studio_validators", filename=filename, q=request.args.get("q", "")[:160] or None,
+                         page=page if page > 1 else None)
+    return redirect(target, code=303)
+
+
+def validator_status(filename, folder):
+    """Job summary for polling: queued, running or the saved final state."""
+    job = (read_validators(folder) or {}).get("job") or {}
+    state = job.get("state", "none")
+    if job_activity(filename)[0]:
+        state = "running" if state == "running" else "queued"
+    elif state == "running":
+        state = "interrupted"
+    return {"state": state, "requested": job.get("requested", 0), "done": job.get("done", 0),
+            "failed": job.get("failed", 0), "model": job.get("model")}
+
+
+@app.get("/studio/<filename>/validators/status")
+def studio_validators_status(filename):
+    return validator_status(filename, owned_revision_folder(filename))
+
+
+@app.get("/studio/<filename>/validators")
+def studio_validators(filename):
+    folder = owned_revision_folder(filename)
+    report = read_revision_model(folder, FINDINGS_NAME) or {}
+    reviews = saved_reviews(folder)
+    query = request.args.get("q", "").strip()[:160]
+    page = explorer_page_arg("page")
+    with open_explorer_index(folder) as index:
+        if index is None:
+            return redirect(url_for("explore_revision", filename=filename))
+        functions = {item["id"]: item for item in project_functions(index.db)}
+        found = project_functions(index.db, query, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE)
+    reviewing, other = job_activity(filename)
+    cards = validator_cards(reviews, report, reviews, reviewing, functions)
+    return render_template(
+        "studio_validators.html", filename=filename, mode="validators", query=query, page=page,
+        cards=sorted(cards, key=lambda card: (card["name"], card["id"])),
+        results=validator_cards([item["id"] for item in found[:PAGE_SIZE]], report, reviews, reviewing, functions),
+        has_next=len(found) > PAGE_SIZE, usable=report.get("state") == "ready",
+        validator_state=validator_status(filename, folder), validators_busy=reviewing or other,
+        claude_models=claude_connected())
+
+
+@app.post("/studio/<filename>/validators/review")
+def studio_validators_review(filename):
+    folder = owned_revision_folder(filename)
+    report = validator_report(folder)
+    ids = posted_function_ids(folder, report, saved_reviews(folder))
+    refuse_while_busy(filename)
+    connected = claude_connected()
+    if not connected:
+        abort(409, description="Claude is not connected. Connect Claude Code on the host first.")
+    provider = request.form.get("provider") or connected[0]["id"]
+    chosen = next((item for item in connected if item["id"] == provider), None)
+    if chosen is None:
+        abort(409, description="That Claude model is not connected.")
+    try:
+        queued = enqueue_validator_review(folder, session["owner"], provider, chosen["model"], queue=low,
+                                          function_ids=ids)
+    except RedisError:
+        abort(503, description="Could not confirm that the validator review was queued.")
+    if not queued:
+        abort(409, description="Another check is running for this revision. Try again when it finishes.")
+    return validator_redirect(filename, report)
+
+
+@app.post("/studio/<filename>/validators/reject")
+def studio_validators_reject(filename):
+    """Save the rejection, then scan again. This needs no Claude connection."""
+    folder = owned_revision_folder(filename)
+    report = validator_report(folder)
+    document = read_validators(folder) or {}
+    reviews = document.get("reviews") or {}
+    ids = posted_function_ids(folder, report, reviews)
+    if not all("review" in reviews.get(ident, {}) for ident in ids):
+        abort(404)
+    refuse_while_busy(filename)
+    try:
+        reject_reviews(revision_store(), filename, session["owner"], ids)
+    except PermissionError:
+        abort(403)
+    except StorageLimitExceeded as exc:
+        return str(exc), 507, {"Content-Type": "text/plain; charset=utf-8"}
+    except (RevisionError, OSError, ValueError):
+        abort(409, description="The rejection could not be saved. Reload and try again.")
+    job = document.get("job") or {}
+    try:
+        queued = enqueue_validator_review(folder, session["owner"], job.get("provider"), job.get("model"), queue=low,
+                                          function_ids=[])
+    except RedisError:
+        abort(503, description="The rejection is saved. The new scan did not start, because the task queue is not "
+                               "reachable. Press Reject review or Undo again to run it.")
+    if not queued:
+        abort(409, description="The rejection is saved. Another check is running. Press Reject review or Undo again "
+                               "when it finishes.")
+    return validator_redirect(filename, report)
+
+
 @app.get("/studio/<filename>/findings.json")
 def studio_findings_json(filename):
     folder = owned_revision_folder(filename)
@@ -913,9 +1081,10 @@ def studio_findings_json(filename):
         abort(404, description="This revision has no saved findings. Run review for this revision.")
     triage = triage_for(folder, report)
     if triage:
-        report = {**report, "findings": [
+        report = {**report, **{key: [
             {**item, "aiTriage": ai_summary(triage["findings"][item["id"]])}
-            if triage["findings"].get(item["id"], {}).get("verdict") else item for item in report["findings"]]}
+            if triage["findings"].get(item["id"], {}).get("verdict") else item for item in report[key]]
+            for key in ("findings", "suppressed") if key in report}}
     response = Response(json.dumps(report, indent=2), mimetype="application/json")
     response.headers["Content-Disposition"] = 'attachment; filename="findings.json"'
     response.headers["Cache-Control"] = "no-store"
@@ -923,7 +1092,7 @@ def studio_findings_json(filename):
 
 
 def sarif_confirmation(folder, report):
-    ids = {item["id"] for item in report["findings"]}
+    ids = {item["id"] for item in all_findings(report)}
     return read_confirmation(folder, ids)
 
 
@@ -956,6 +1125,10 @@ FINDING_CLASSES = (*vuln_rules.CLASSES, "missing_authorization", "csrf", "protec
 FINDING_FILTERS = {"class": FINDING_CLASSES, "severity": SEVERITIES, "confidence": CONFIDENCES,
                    "exposure": EXPOSURES, "ai": ("real", "human", "untriaged", "skip"), "confirm": CONFIRM_GROUPS}
 FINDING_ID = re.compile(r"^[A-Za-z0-9]{1,40}$")
+# Most functions one review or reject request can name.
+VALIDATOR_REQUEST_LIMIT = 20
+# Filters that apply to suppressed findings. AI review and sandbox filters describe only the listed findings.
+SUPPRESSED_FILTERS = ("class", "severity", "confidence", "exposure")
 FINDING_AT = re.compile(r"^(sink|source|s[0-9]{1,3}|e[0-9]{1,2})$")
 AI_GROUPS = {"real": "likely_true_positive", "human": "needs_human", "skip": "likely_false_positive",
              "untriaged": None}
@@ -1001,12 +1174,13 @@ def rank_findings(findings, triage):
 
 
 def triage_for(folder, report):
-    ids = {item["id"] for item in (report or {}).get("findings", [])}
-    return read_triage(folder, ids) if report else None
+    return read_triage(folder, {item["id"] for item in all_findings(report)}) if report else None
 
 
 def confirm_action(confirmation, triage, finding):
     """What the detail panel offers: no button, a disabled one (sandbox service down or busy) or a usable one."""
+    if "suppressed_by" in finding:
+        return {"show": False, "reason": "suppressed"}
     if not confirm_protocol.is_testable(finding):
         return {"show": False, "reason": "untestable"}
     if confirm_provider(confirmation, triage) is None:
@@ -1085,7 +1259,7 @@ def selected_finding(report, folder=None, triage=None):
         return None, None
     if not FINDING_ID.match(ident):
         abort(404)
-    finding = next((item for item in (report or {}).get("findings", []) if item["id"] == ident), None)
+    finding = next((item for item in (all_findings(report) if report else []) if item["id"] == ident), None)
     if finding is None:
         abort(404)
     at = request.args.get("at", "sink")
@@ -1130,7 +1304,7 @@ def evidence_view(folder, report, finding):
         return dict(view, error="Run review for this revision to attach evidence.")
     sources = evidence.source_key(report)
     last = {entry["finding"]: entry for entry in entries}
-    for item in report["findings"]:
+    for item in all_findings(report):
         entry = last.get(item["id"])
         if entry and entry["key"] == evidence.finding_key(folder.name, sources, item):
             view["latest"][item["id"]] = entry
@@ -1283,6 +1457,13 @@ def studio_revision(filename):
     confirmation = confirmation_for(filename, folder, findings_report) if mode == "findings" else None
     confirmed = confirmation or {"findings": {}, "active": False}
     finding, finding_point = selected_finding(findings_report, folder, triage)
+    validators = (findings_report or {}).get("validators")
+    reviews, functions, candidates = {}, {}, []
+    if mode == "findings" and validators:
+        reviews = saved_reviews(folder)
+        if finding:
+            candidates = list(dict.fromkeys([*validators["by_finding"].get(finding["id"], []),
+                                             *(item["function_id"] for item in finding.get("suppressed_by", []))]))
     inventory = leads.get("inputs", {})
     markers = inventory.get("items", [])
     category, focus = input_filter()
@@ -1431,6 +1612,8 @@ def studio_revision(filename):
         if scope and mode == "blocks" and blocks and blocks["current"]["first_instruction"] is not None:
             note_anchor = f"instruction:{blocks['current']['first_instruction']}"
         counts = index.counts()
+        if candidates:
+            functions = {item["id"]: item for item in project_functions(index.db)}
     try:
         notes = [note for note in revision_store().review_notes(filename, session["owner"])
                  if scope and note["anchor"]["scope_id"] == scope["id"]]
@@ -1462,6 +1645,9 @@ def studio_revision(filename):
                                  triage)
         skipped = [item for item in matching if finding_ai_group(triage, item["id"]) == "likely_false_positive"]
         shown = matching if filters.get("ai") == "skip" else [item for item in matching if item not in skipped]
+        narrowed = {key: value for key, value in filters.items() if key in SUPPRESSED_FILTERS}
+        hidden = sorted((item for item in findings_report.get("suppressed", []) if finding_matches(item, narrowed)),
+                        key=lambda item: (-item.get("priority", 0), item["id"]))
         number = explorer_page_arg("findings")
         begin = (number - 1) * 24
         ranked = rank_findings(everything, triage)
@@ -1470,6 +1656,7 @@ def studio_revision(filename):
                          "has_next": begin + 24 < len(shown), "check_first": top,
                          "skipped": [] if filters.get("ai") == "skip" else skipped[:50],
                          "skipped_total": len(skipped),
+                         "suppressed": hidden[:50], "suppressed_total": len(hidden),
                          "ai_counts": {name: sum(finding_ai_group(triage, item["id"]) == value for item in everything)
                                        for name, value in AI_GROUPS.items()},
                          "confirm_counts": {name: sum(confirm_group(confirmed["findings"].get(item["id"]),
@@ -1479,6 +1666,7 @@ def studio_revision(filename):
                          "test_ready": len(select_candidates(findings_report, triage, confirmation))
                          if confirmation is not None else 0,
                          "test_provider": confirm_provider(confirmation, triage) is not None}
+    reviewing, other = job_activity(filename) if mode == "findings" and validators else (False, False)
     return render_template(
         "studio_revision.html", filename=filename, mode=mode, scopes=scopes, scope=scope, query=query,
         selection=selection, findings_report=findings_report, findings_view=findings_view,
@@ -1497,6 +1685,10 @@ def studio_revision(filename):
                         "model_changed": "the connected model changed", "rejected": "the request was rejected",
                         "interrupted": "the job was interrupted"},
         claude_models=claude_connected() if mode == "findings" else [],
+        validator_cards=validator_cards(candidates, findings_report or {}, reviews, reviewing, functions),
+        validator_state=validator_status(filename, folder) if mode == "findings" and validators else None,
+        validators_reviewing=reviewing, validators_busy=reviewing or other,
+        usable=(findings_report or {}).get("state") == "ready",
         ai_verdicts=AI_VERDICT_LABELS, fp_causes=FP_CAUSE_LABELS,
         finding_total=len(findings_report.get("findings", [])) if findings_report else None,
         matrix=matrix, paths=paths, flow=flow, step=step, lead_number=lead_number, step_number=step_number,

@@ -1,0 +1,70 @@
+{% macro action_form(endpoint, card, finding_id, args) %}
+<form method="post" action="{{ url_for(endpoint, filename=filename, **args) }}" class="validator-form">
+    <input type="hidden" name="request_token" value="{{ request_token() }}">
+    <input type="hidden" name="function" value="{{ card.id }}">
+    {% if finding_id %}<input type="hidden" name="finding" value="{{ finding_id }}">{% endif %}
+    {{ caller() }}
+</form>
+{% endmacro %}
+
+{# Every value from the review is model text: rely on autoescaping, and keep it out of URLs and attributes. #}
+{% macro validator_card(card, args, finding_id=none, brief=false) %}
+<article class="validator-card" data-function="{{ card.id }}" data-state="{{ card.state }}">
+    <h5><code>{{ card.name }}()</code> <span class="chip">{{ card.label }}</span></h5>
+    <small>{% if card.scope_id is not none %}<a href="{{ url_for('studio_revision', filename=filename, view='source', scope=card.scope_id) }}">{{ card.path }}:{{ card.line }}</a>{% else %}{{ card.path }}:{{ card.line }}{% endif %}</small>
+    {% if card.error %}<p><small>The review did not finish ({{ card.error }}).</small></p>{% endif %}
+    {% set review = card.review %}
+    {% if review and not brief %}
+    <dl class="validator-facts">
+        <dt>Kind</dt><dd>{{ card.kind }}</dd>
+        {% if card.parameter is not none %}<dt>Parameter</dt><dd><code>{{ card.parameter }}</code></dd>{% endif %}
+        {% if review.classes %}<dt>Safe for</dt><dd>{{ review.classes|join(', ') }}</dd>{% endif %}
+        <dt>Confidence</dt><dd>{{ review.confidence }}</dd>
+        {% if card.model %}<dt>Model</dt><dd><code>{{ card.model }}</code></dd>{% endif %}
+        <dt>Findings suppressed</dt><dd>{{ card.suppresses }}</dd>
+    </dl>
+    {% if review.gaps %}<p><strong>Inputs that get through</strong></p><ul class="validator-gaps">{% for text in review.gaps %}<li>{{ text }}</li>{% endfor %}</ul>{% endif %}
+    {% if review.reasons or review.evidence %}
+    <details><summary>Reasons and evidence</summary>
+        {% if review.reasons %}<ul>{% for text in review.reasons %}<li>{{ text }}</li>{% endfor %}</ul>{% endif %}
+        {% if review.evidence %}<ul class="finding-evidence">{% for item in review.evidence %}<li>
+            {% if card.scope_id is not none and item.path == card.path %}<a href="{{ url_for('studio_revision', filename=filename, view='source', scope=card.scope_id, line=item.start_line) }}">{{ item.path }}:{{ item.start_line }}{% if item.end_line != item.start_line %}-{{ item.end_line }}{% endif %}</a>
+            {% else %}<code>{{ item.path }}:{{ item.start_line }}{% if item.end_line != item.start_line %}-{{ item.end_line }}{% endif %}</code>{% endif %}
+            {{ item.note }}</li>{% endfor %}</ul>{% endif %}
+    </details>
+    {% endif %}
+    {% endif %}
+    <div class="validator-actions">
+        {% call action_form('studio_validators_review', card, finding_id, args) %}
+            {% if claude_models|length > 1 %}
+            <select name="provider" aria-label="Claude model" class="tool-select">{% for option in claude_models %}<option value="{{ option.id }}">{{ option.label }} · {{ option.model }}</option>{% endfor %}</select>
+            {% endif %}
+            <button class="tool"{% if not claude_models or validators_busy or not usable %} disabled{% endif %}>{{ 'Review again' if review else 'Review this function' }}</button>
+        {% endcall %}
+        {% if card.can_reject %}
+        {% call action_form('studio_validators_reject', card, finding_id, args) %}
+            <button class="tool danger"{% if validators_busy or not usable %} disabled{% endif %}>Reject review</button>
+        {% endcall %}
+        {% endif %}
+    </div>
+</article>
+{% endmacro %}
+
+{% macro review_notes() %}
+<p><small>A review with gaps, or with less than high confidence, does not suppress findings. Claude reads the code of the function. The code goes to Anthropic under your Claude plan.</small></p>
+{% if not usable %}<p class="validator-reason"><small>This revision has no usable findings. Run review for this revision first.</small></p>
+{% elif not claude_models %}<p class="validator-reason"><small>Review is not available, because Claude is not connected.</small></p>
+{% elif validators_busy %}<p class="validator-reason"><small>Another check is running. Wait until it finishes.</small></p>{% endif %}
+{% endmacro %}
+
+{% macro progress(state, refresh) %}
+{% if state.state in ['queued','running'] %}
+<p role="status" data-validator-status="{{ url_for('studio_validators_status', filename=filename) }}" data-refresh="{{ refresh }}">
+    {% if state.state == 'queued' %}Validator review queued{% elif not state.requested %}Scanning again with the reviews{% else %}Reviewing validators {{ [state.done + state.failed + 1, state.requested]|min }} of {{ state.requested }}{% endif %}</p>
+{% elif state.state in ['stale','model_changed','scan_failed','interrupted'] %}
+<p class="notice" role="status">{{ {'stale': 'The revision changed during the validator review, so the review stopped.',
+    'model_changed': 'The connected Claude model changed, so the validator review stopped.',
+    'scan_failed': 'The scan with the reviews failed. The earlier findings stay.',
+    'interrupted': 'The validator review was interrupted. Results so far are kept.'}[state.state] }}</p>
+{% endif %}
+{% endmacro %}

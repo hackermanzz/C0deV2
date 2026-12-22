@@ -25,7 +25,7 @@
     </nav>
     {% endif %}
     <div class="bar-actions">
-        {% if filename and mode!='notes' %}
+        {% if filename and mode not in ['notes','validators'] %}
         <button type="button" id="tree-toggle" class="tree-toggle" aria-controls="studio-tree" aria-expanded="{{ 'false' if mode=='findings' else 'true' }}" title="Inputs and scopes">{{ icon('panel') }}<span class="sr-only">Inputs and scopes</span></button>
         {% endif %}
         <button type="button" class="primary" data-panel="new-review">{{ icon('plus') }}New review</button>

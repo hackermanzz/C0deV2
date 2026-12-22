@@ -29,7 +29,8 @@ RUN useradd --create-home --uid 10001 visor \
 COPY --from=account-tools /tools /tools
 WORKDIR /app
 COPY codevisor/__init__.py codevisor/
-COPY codevisor/review/__init__.py codevisor/review/account_service.py codevisor/review/connect_codex.py codevisor/review/connect_claude.py codevisor/review/codex_link.py codevisor/review/claude_link.py codevisor/review/connector_protocol.py codevisor/review/review_protocol.py codevisor/review/triage_protocol.py codevisor/review/triage_tools.py codevisor/review/summary_protocol.py codevisor/review/
+COPY codevisor/review/__init__.py codevisor/review/account_service.py codevisor/review/connect_codex.py codevisor/review/connect_claude.py codevisor/review/codex_link.py codevisor/review/claude_link.py codevisor/review/connector_protocol.py codevisor/review/review_protocol.py codevisor/review/triage_protocol.py codevisor/review/triage_tools.py codevisor/review/summary_protocol.py codevisor/review/validator_protocol.py codevisor/review/
+COPY codevisor/analysis/__init__.py codevisor/analysis/vuln_rules.py codevisor/analysis/
 COPY codevisor/sandbox/__init__.py codevisor/sandbox/confirm_protocol.py codevisor/sandbox/
 USER visor
 CMD ["python", "-m", "codevisor.review.account_service"]
@@ -39,7 +40,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 RUN useradd --uid 10001 --no-create-home visor && install -d -m 0700 -o visor -g visor /run/codevisor-cloud
 COPY codevisor/__init__.py codevisor/
-COPY codevisor/review/__init__.py codevisor/review/review_protocol.py codevisor/review/review_broker.py codevisor/review/codex_link.py codevisor/review/claude_link.py codevisor/review/triage_protocol.py codevisor/review/summary_protocol.py codevisor/review/connector_protocol.py codevisor/review/
+COPY codevisor/review/__init__.py codevisor/review/review_protocol.py codevisor/review/review_broker.py codevisor/review/codex_link.py codevisor/review/claude_link.py codevisor/review/triage_protocol.py codevisor/review/summary_protocol.py codevisor/review/connector_protocol.py codevisor/review/validator_protocol.py codevisor/review/
+COPY codevisor/analysis/__init__.py codevisor/analysis/vuln_rules.py codevisor/analysis/
 COPY codevisor/sandbox/__init__.py codevisor/sandbox/confirm_protocol.py codevisor/sandbox/confirm_link.py codevisor/sandbox/
 USER visor
 CMD ["python", "-m", "codevisor.review.review_broker"]

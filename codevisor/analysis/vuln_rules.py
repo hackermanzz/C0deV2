@@ -277,6 +277,23 @@ _pass("substr_replace array_combine", (0, 1))
 _pass("sprintf vsprintf implode join array_merge array_replace wp_parse_args", None)
 _pass("array_map", ("from", 1))
 
+# Passthrough functions that neither decode, replace nor insert text. After any other one, a review of a project
+# validator no longer holds. array_map keeps it only with one of these as its callback.
+REVIEW_KEEPING = frozenset(
+    "trim ltrim rtrim chop strtolower strtoupper strval array_values current reset end array_pop array_shift "
+    "array_slice array_filter array_unique array_reverse array_merge array_replace array_column sprintf vsprintf "
+    "implode join".split())
+# Sanitizers that delete text. The rest can form a text that the validator refused: "..<b>/" gives "../".
+REVIEW_ENDING = frozenset(
+    "strip_tags wp_kses wp_kses_post sanitize_text_field sanitize_user sanitize_file_name esc_url basename".split())
+# Builtins that change the value of their argument in place.
+VALUE_CHANGES = frozenset({"array_walk", "array_walk_recursive", "array_splice", "settype"})
+
+# Parts of a function name that suggest a validator. They only order the review candidates.
+VALIDATOR_NAME_WORDS = (
+    "valid", "sanit", "filter", "check", "clean", "esc", "secur", "verify", "safe", "allow", "normal",
+)
+
 # What a function does with the array keys of its arguments. The other passthrough functions keep them.
 ANY_KEY_FUNCTIONS = frozenset({"array_values", "array_slice", "array_map", "array_reverse"})
 RENUMBER_FUNCTIONS = frozenset({"array_merge", "wp_parse_args"})  # string keys stay, integer keys change

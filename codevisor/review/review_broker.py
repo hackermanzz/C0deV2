@@ -21,6 +21,8 @@ from codevisor.review.review_protocol import (CLAUDE_CODE_PROVIDERS, CLAUDE_CODE
 from codevisor.review.summary_protocol import (SUMMARY_MAX_REQUEST, SUMMARY_TIMEOUT, parse_summary_result,
                               validate_summary_input)
 from codevisor.review.triage_protocol import TRIAGE_MAX_REQUEST, TRIAGE_TIMEOUT, parse_triage_result, validate_bundle
+from codevisor.review.validator_protocol import (VALIDATOR_MAX_REQUEST, VALIDATOR_TIMEOUT, parse_validator_result,
+                                validate_validator_bundle)
 
 
 SOCKET_PATH = "/run/codevisor-cloud/review.sock"
@@ -117,6 +119,12 @@ def ask_spec(provider, model, request):
     return parse_spec_result(request, result)
 
 
+def ask_validator(provider, model, bundle):
+    result = send_claude_request({"kind": "validator", "model": model, "bundle": bundle},
+                                 timeout=VALIDATOR_TIMEOUT + 15, address=CLAUDE_ADDRESSES[provider])
+    return parse_validator_result(bundle, result)
+
+
 def confirm_connected():
     try:
         return send_confirm_request("status", timeout=1) == CONFIRM_HELPER
@@ -151,8 +159,9 @@ class ReviewHandler(BaseHTTPRequestHandler):
         else:
             self.reply(404, {})
 
-    def do_triage(self):
-        provider = self.path.removeprefix("/triage/")
+    def do_model(self, prefix, key, valid, limit, timeout, slot, ask):
+        """One bounded request to a Claude Code model: ``{key: value}`` in, the validated model result out."""
+        provider = self.path.removeprefix(prefix)
         options = configured_providers()
         if provider not in CLAUDE_CODE_PROVIDERS or provider not in options:
             self.reply(404, {})
@@ -162,93 +171,27 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.reply(409, {})
             return
         try:
-            # The helper may spend TRIAGE_TIMEOUT on one finding; allow the whole round trip for this route.
-            self.request.settimeout(TRIAGE_TIMEOUT + 30)
+            # The helper may spend `timeout` on one request; allow the whole round trip for this route.
+            self.request.settimeout(timeout + 30)
             size = int(self.headers.get("Content-Length", "0"))
-            if not 1 <= size <= TRIAGE_MAX_REQUEST:
+            if not 1 <= size <= limit:
                 raise ValueError("Invalid request size")
             body = json.loads(self.rfile.read(size))
-            if not isinstance(body, dict) or body.keys() != {"bundle"} or not validate_bundle(body["bundle"]):
-                raise ValueError("Invalid triage bundle")
+            if not isinstance(body, dict) or body.keys() != {key} or not valid(body[key]):
+                raise ValueError("Invalid request body")
         except (OSError, ValueError, RecursionError):
             self.reply(400, {})
             return
-        if not self.server.triage.acquire(blocking=False):
+        if not slot.acquire(blocking=False):
             self.reply(503, {})
             return
         try:
-            result = ask_triage(provider, options[provider][1], body["bundle"])
+            result = ask(provider, options[provider][1], body[key])
         except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError, RecursionError):
             self.reply(502, {})
             return
         finally:
-            self.server.triage.release()
-        self.reply(200, result)
-
-    def do_summary(self):
-        provider = self.path.removeprefix("/summary/")
-        options = configured_providers()
-        if provider not in CLAUDE_CODE_PROVIDERS or provider not in options:
-            self.reply(404, {})
-            return
-        expected = self.headers.get("X-Codevisor-Model")
-        if expected is not None and expected != options[provider][1]:
-            self.reply(409, {})
-            return
-        try:
-            self.request.settimeout(SUMMARY_TIMEOUT + 30)
-            size = int(self.headers.get("Content-Length", "0"))
-            if not 1 <= size <= SUMMARY_MAX_REQUEST:
-                raise ValueError("Invalid request size")
-            body = json.loads(self.rfile.read(size))
-            if not isinstance(body, dict) or body.keys() != {"input"} or not validate_summary_input(body["input"]):
-                raise ValueError("Invalid summary input")
-        except (OSError, ValueError, RecursionError):
-            self.reply(400, {})
-            return
-        if not self.server.summary.acquire(blocking=False):
-            self.reply(503, {})
-            return
-        try:
-            result = ask_summary(provider, options[provider][1], body["input"])
-        except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError, RecursionError):
-            self.reply(502, {})
-            return
-        finally:
-            self.server.summary.release()
-        self.reply(200, result)
-
-    def do_spec(self):
-        provider = self.path.removeprefix("/spec/")
-        options = configured_providers()
-        if provider not in CLAUDE_CODE_PROVIDERS or provider not in options:
-            self.reply(404, {})
-            return
-        expected = self.headers.get("X-Codevisor-Model")
-        if expected is not None and expected != options[provider][1]:
-            self.reply(409, {})
-            return
-        try:
-            self.request.settimeout(SPEC_TIMEOUT + 30)
-            size = int(self.headers.get("Content-Length", "0"))
-            if not 1 <= size <= TRIAGE_MAX_REQUEST:
-                raise ValueError("Invalid request size")
-            body = json.loads(self.rfile.read(size))
-            if not isinstance(body, dict) or body.keys() != {"request"} or not validate_spec_request(body["request"]):
-                raise ValueError("Invalid spec request")
-        except (OSError, ValueError, RecursionError):
-            self.reply(400, {})
-            return
-        if not self.server.spec.acquire(blocking=False):
-            self.reply(503, {})
-            return
-        try:
-            result = ask_spec(provider, options[provider][1], body["request"])
-        except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError, RecursionError):
-            self.reply(502, {})
-            return
-        finally:
-            self.server.spec.release()
+            slot.release()
         self.reply(200, result)
 
     def do_confirm(self):
@@ -357,13 +300,20 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.do_confirm_query_log()
             return
         if self.path.startswith("/spec/"):
-            self.do_spec()
+            self.do_model("/spec/", "request", validate_spec_request, TRIAGE_MAX_REQUEST, SPEC_TIMEOUT,
+                          self.server.spec, ask_spec)
             return
         if self.path.startswith("/summary/"):
-            self.do_summary()
+            self.do_model("/summary/", "input", validate_summary_input, SUMMARY_MAX_REQUEST, SUMMARY_TIMEOUT,
+                          self.server.summary, ask_summary)
             return
         if self.path.startswith("/triage/"):
-            self.do_triage()
+            self.do_model("/triage/", "bundle", validate_bundle, TRIAGE_MAX_REQUEST, TRIAGE_TIMEOUT,
+                          self.server.triage, ask_triage)
+            return
+        if self.path.startswith("/validator/"):
+            self.do_model("/validator/", "bundle", validate_validator_bundle, VALIDATOR_MAX_REQUEST,
+                          VALIDATOR_TIMEOUT, self.server.validator, ask_validator)
             return
         provider = self.path.removeprefix("/review/")
         options = configured_providers()
@@ -405,6 +355,7 @@ class ReviewBroker(ThreadingMixIn, UnixStreamServer):
         self.triage = BoundedSemaphore(1)
         self.summary = BoundedSemaphore(1)
         self.spec = BoundedSemaphore(1)
+        self.validator = BoundedSemaphore(1)
         self.confirm = BoundedSemaphore(1)
         super().__init__(path, handler)
 

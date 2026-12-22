@@ -35,8 +35,9 @@ def source_key(report):
 
 def finding_key(filename, sources, finding):
     # Exclude scan timings and AI opinion. A change to the finding or any reported
-    # source digest makes earlier decisions historical.
-    return fingerprint([filename, sources, finding])
+    # source digest makes earlier decisions historical. A validator review that
+    # suppresses a finding does not change the finding.
+    return fingerprint([filename, sources, {key: value for key, value in finding.items() if key != "suppressed_by"}])
 
 
 def fields(form):

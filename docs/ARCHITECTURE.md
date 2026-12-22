@@ -254,6 +254,27 @@ Keys and checks (engine version 5).
 
 Boundaries. `$this->p` and static property writes from any method, constructor argument or setter feed a per-class summary read by every method of that class and its project subclasses. This is a may-analysis per class, not per instance, so property flows are at most medium confidence. Within one method a direct property assignment is a strong update for later reads. `$obj->p` and `$this->other->p` are unsupported. Unknown non-project functions do not propagate taint. `$var = new Name` in the same scope gives the receiver class. Another ambiguous method or function call is followed into each project declaration of that name, up to `MAX_CANDIDATES` (3). The assumed target travels through call summaries, the finding has low confidence, and a proven flow with the same ID replaces it. Guards are simple and sanitizers are context-insensitive. WordPress hooks are not followed as data flow. Findings are leads for review, not proof of exploitability.
 
+### Project validator reviews
+
+Order. `backend.resubmit_file` queues `validator_review.review_validators` (queue `low`, job `validators-<hash>`) when the upload selects a Claude provider. The job reviews at most 20 candidates, saves each review, scans again and installs the new `.findings.json`. Then it starts the summary and triage. If the review fails, the current findings stay and the next jobs still start. The model never runs in the engine.
+
+Contract. One bundle holds one function, its project callees and at most 5 call sites. It goes to the broker at `POST /validator/<provider>`. The answer has a kind (`returns_clean`, `true_if_safe`, `false_if_safe`, `exits_if_unsafe`, `not_a_validator`), one parameter index, attack classes, confidence, gaps, reasons and evidence. The accounts service, the broker and the worker each validate it with `validator_protocol.parse_review`. The bundle goes to Anthropic under the owner's Claude plan, as in triage.
+
+Use. `validator_protocol.usable` accepts only high confidence, an empty gap list and no rejection. The engine then compares the digest. The digest covers the function and every project function that it can call. An ambiguous call needs a review for each candidate.
+
+Second pass. `run_scan(..., reviews=[...])` marks a fact with the reviewed function and its classes. It does not drop the fact. A finding moves to `suppressed` only if every trace to it has a mark for its class. The mark ends when:
+
+- a function decodes, replaces or deletes text;
+- the variable has a second name (reference, `global`, `$GLOBALS`);
+- the scope writes to unknown variables (`extract`, `$$name`);
+- a jump or an exception can skip the validator.
+
+Without the `reviews` argument, the output is the same as before. `scan.py` has no reviews.
+
+Storage. `.validators.json` holds the job state and the reviews. Writes use the revision lock, owner check, quota and expected digests. The routes are `/studio/<file>/validators`, `/validators/review`, `/validators/reject` and `/validators/status`. A POST needs the owner and the request token. A validator review, triage, summary and dynamic test of one revision exclude each other. Finding IDs do not change, so saved triage, tests and QA decisions stay with their findings.
+
+Prompt injection. Code and comments are untrusted data. The prompt states this, the tools are read-only, and the answer has a fixed schema. A hostile comment can still influence a review. Thus a suppressed finding stays visible in its group and in the exports, and the owner can reject the review.
+
 ### Dynamic hook registrations
 
 Many plugins register handlers from tables, for example `foreach ( self::$actions as $action => $data ) self::register( $action, … )`. The hook name is then `$prefix . 'nopriv_' . $action` and the callback is a singleton from `call_user_func( array( $class, 'getInstance' ) )`. Before this change, `entry_points._register` accepted only literal hook names or a literal `wp_ajax_` prefix, so these handlers were invisible to the authorization rules and to reachability.
