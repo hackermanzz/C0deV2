@@ -1699,5 +1699,76 @@ class CheckAndKeyTests(unittest.TestCase):
         self.assertEqual(json.dumps(first, sort_keys=True), json.dumps(second, sort_keys=True))
 
 
+class HookParameterSourceTests(unittest.TestCase):
+    LOGINIZER = (
+        "<?php\nadd_action('wp_login_failed', 'loginizer_login_failed');\n"
+        "function loginizer_login_failed($username){\n    global $wpdb;\n"
+        "    $wpdb->query(\"UPDATE t SET username = '\".$username.\"' WHERE ip = '1'\");\n}\n")
+
+    def test_loginizer_login_failed_username_reaches_query(self):
+        report, data = scan(self.LOGINIZER)
+        found = by_class(report, "sqli")
+        self.assertEqual(len(found), 1, rules(report))
+        f = found[0]
+        self.assertEqual(f["rule"], "php.sqli.wpdb_query")
+        self.assertEqual((f["source"]["kind"], f["confidence"]), ("wp_hook_param", "medium"))
+        self.assertEqual(slice_of(data, "a.php", f["source"]), "$username")
+        self.assertEqual(f["scope"]["name"], "loginizer_login_failed")
+
+    def test_method_and_closure_callbacks(self):
+        method = ("<?php\nclass L {\n  function __construct(){ add_filter('authenticate', array($this, 'auth'), 30, 3); }\n"
+                  "  function auth($user, $name, $pass){ global $wpdb;\n"
+                  "    $wpdb->query(\"SELECT 1 FROM t WHERE a = '$user' AND n = '$name'\"); return $user; }\n}\n")
+        report, data = scan(method)
+        self.assertEqual([slice_of(data, "a.php", f["source"]) for f in by_class(report, "sqli")], ["$name"])
+        closure = ("<?php\nadd_action('wp_authenticate', function($login, $pass){ global $wpdb;\n"
+                   "  $wpdb->query(\"DELETE FROM t WHERE u = '$login'\"); });\n")
+        report, data = scan(closure)
+        self.assertEqual([f["source"]["kind"] for f in by_class(report, "sqli")], ["wp_hook_param"])
+
+    def test_hook_not_in_table_is_not_a_source(self):
+        report, _ = scan(self.LOGINIZER.replace("wp_login_failed", "wp_login"))
+        self.assertEqual(report["findings"], [])
+
+    def test_prepare_neutralizes_hook_argument(self):
+        code = ("<?php\nadd_action('wp_login_failed', 'failed');\nfunction failed($username){ global $wpdb;\n"
+                "  $wpdb->query($wpdb->prepare(\"UPDATE t SET username = %s\", $username));\n}\n")
+        report, _ = scan(code)
+        self.assertEqual(report["findings"], [])
+
+    @staticmethod
+    def auth_plugin(registration):
+        return ("<?php\n" + registration + "\nfunction auth($user, $name, $pass){ global $wpdb;\n"
+                "  $wpdb->query(\"SELECT 1 FROM t WHERE n = '$name'\"); return $user; }\n")
+
+    def test_accepted_args_limits_seeded_positions(self):
+        for registration, expected in (
+                ("add_filter('authenticate', 'auth');", 0),
+                ("add_filter('authenticate', 'auth', 10, 1);", 0),
+                ("add_filter('authenticate', 'auth', 10, 2);", 1),
+                ("add_filter('authenticate', 'auth', 10, 3);", 1),
+                ("add_filter('authenticate', 'auth', accepted_args: 3);", 1),
+                ("add_filter('authenticate', 'auth', 10, $n);", 0)):
+            report, _ = scan(self.auth_plugin(registration))
+            self.assertEqual(len(by_class(report, "sqli")), expected, registration)
+
+    def test_core_sanitize_user_lowers_xss_confidence(self):
+        code = ("<?php\nadd_action('wp_login_failed', 'failed');\n"
+                "function failed($username){ echo $username; }\n")
+        report, _ = scan(code)
+        found = by_class(report, "xss")
+        self.assertEqual(len(found), 1, rules(report))
+        self.assertEqual(found[0]["confidence"], "low")
+        self.assertIn(("sanitize_user", "weak"),
+                      [(s["name"], s["effect"]) for s in found[0]["sanitizers"]])
+        report, _ = scan(self.LOGINIZER)
+        self.assertEqual(by_class(report, "sqli")[0]["confidence"], "medium")
+
+    def test_plugin_sanitize_user_is_weak_for_xss(self):
+        report, _ = scan("<?php\necho sanitize_user($_GET['u']);\n")
+        found = by_class(report, "xss")
+        self.assertEqual([f["confidence"] for f in found], ["low"])
+
+
 if __name__ == "__main__":
     unittest.main()

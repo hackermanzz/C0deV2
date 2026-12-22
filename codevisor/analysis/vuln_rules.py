@@ -59,6 +59,16 @@ WP_REQUEST_METHODS = frozenset({
 FILTER_INPUT_FUNCTIONS = frozenset({"filter_input", "filter_input_array"})
 RAW_FILTERS = frozenset({"filter_unsafe_raw", "filter_default"})
 INPUT_STREAM = "php://input"
+# WordPress hooks whose callback arguments are unescaped visitor input:
+# hook name -> {0-based callback parameter position: sanitizer core applied first, or None}.
+WP_HOOK_SOURCE_PARAMS = {
+    # wp-includes/pluggable.php wp_authenticate(): fires with sanitize_user($username).
+    "wp_login_failed": {0: "sanitize_user"},
+    # wp_authenticate(): filter ($user, sanitized $username, trimmed $password).
+    "authenticate": {1: "sanitize_user", 2: None},
+    # wp-includes/user.php wp_signon(): fires with the raw login and password.
+    "wp_authenticate": {0: None},
+}
 
 
 def is_client_server_key(key):
@@ -194,6 +204,7 @@ _register("esc_html esc_attr esc_textarea esc_js wp_kses wp_kses_post htmlspecia
           "htmlentities strip_tags", {"xss"})
 _register("sanitize_text_field", {"xss", "header_injection"})
 _register("esc_url", {"xss"})
+_register("sanitize_user", weak={"xss"})  # keeps quotes: attribute breakout still works
 _register("urlencode rawurlencode", {"xss", "sqli", "cmdi", "header_injection",
                                       "open_redirect", "ssrf", "path_traversal"})
 # Escaping protects a value only inside SQL quotes; the engine decides per position.
@@ -339,7 +350,8 @@ LIMITATIONS = (
     "comparison guards of a variable or of a literal array key, and for project functions that only "
     "return such a guard; other validation is not evaluated.",
     "Dynamic features (variable variables, callbacks other than those of array_map, "
-    "dynamic includes of project files, values passed through hooks) are not followed.",
+    "dynamic includes of project files, values passed through hooks) are not followed. Arguments of the "
+    "WordPress login hooks are the only hook arguments treated as sources.",
     "Sanitizer effectiveness is context-insensitive (for example esc_html used "
     "inside a script or attribute context).",
 )
