@@ -294,8 +294,10 @@ LIMITATIONS = (
     "class (may-analysis, not per instance) and shared with subclasses; properties of "
     "other objects ($obj->p, $this->other->p) are not followed.",
     "Calls to unknown non-project functions do not propagate taint (precision first).",
-    "Method calls on receivers other than $this, self, static and parent are not "
-    "resolved to project code.",
+    "A method call on a receiver of unknown class, or a call to a function with several "
+    "declarations, is followed into each project declaration of that name. These findings "
+    "have low confidence and name the assumed target. A call with more than 3 candidates "
+    "is not followed.",
     "Path conditions are only recognised for simple type, in_array and literal "
     "comparison guards; other validation is not evaluated.",
     "Dynamic features (variable variables, callbacks held in strings or arrays, "

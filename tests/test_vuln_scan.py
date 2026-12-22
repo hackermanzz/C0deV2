@@ -52,7 +52,7 @@ class FacadeTests(TestCase):
     def test_merges_engines_and_counts(self):
         report = self.report
         self.assertEqual(report["schema"], 1)
-        self.assertEqual(report["engines"], {"taint": 2, "entry_points": 1})
+        self.assertEqual(report["engines"], {"taint": 3, "entry_points": 1})
         classes = {item["class"] for item in report["findings"]}
         self.assertIn("sqli", classes)
         self.assertIn("missing_authorization", classes)
@@ -165,7 +165,7 @@ class CliTests(TestCase):
         self.assertIn("Coverage: 2 files", out)
         code, out, _ = run_cli(str(self.project), "--format", "json", "--fail-on", "none")
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)["engines"], {"taint": 2, "entry_points": 1})
+        self.assertEqual(json.loads(out)["engines"], {"taint": 3, "entry_points": 1})
         target = self.root / "out.sarif"
         code, out, _ = run_cli(str(self.project), "--format", "sarif", "--output", str(target), "--fail-on", "low")
         self.assertEqual((code, out), (1, ""))

@@ -32,10 +32,11 @@ Keep Flask/RQ, file-backed navigation and the compile-only VLD adapter. The mile
 | 25 | Property taint across methods | Engine version 2 follows `$this` and static properties across methods, constructors, setters, promoted parameters and project subclasses. [Results](TESTING.md#property-flows-across-methods) |
 | 26 | Claude Code provider through the host sign-in | Picker, broker, helper and isolation flags. Simulated broker checks pass. Live sign-in run pending. [Checks](TESTING.md#claude-code-provider-and-ai-finding-triage) |
 | 27 | AI triage and check-first ranking | Worker job, progressive results, ranked Findings view, exports. Simulated broker checks pass. Live Claude run and precision against a labeled benchmark pending. [Checks](TESTING.md#claude-code-provider-and-ai-finding-triage) |
+| 28 | Ambiguous calls and receiver types | Engine version 3 takes the receiver class from `new` and follows up to 3 candidates of an ambiguous call as low-confidence assumptions. No proven finding changed on 41 sample archives. None of 15 sampled assumed findings was a confirmed flow. [Results](TESTING.md#ambiguous-calls-and-receiver-types) |
 
 **Next refinements.**
 
-- Infer receiver types for `$obj = new C; $obj->m()` and typed parameters.
+- Infer receiver types for typed parameters, typed properties and factory methods (`X::instance()`).
 - Learn custom guard and sanitizer wrappers, as `variable_references` does for control wrappers.
 - Add second-order sources (`$wpdb->get_*` results, `get_option`, `get_post_meta`) as low-confidence sources.
 - Add framework packs: Laravel request and DB facades, Symfony, plain PDO applications.

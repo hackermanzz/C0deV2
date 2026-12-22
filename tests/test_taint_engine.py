@@ -26,6 +26,10 @@ def by_class(report, cls):
     return [f for f in report["findings"] if f["class"] == cls]
 
 
+def assumptions(finding):
+    return [text for text in finding["limitations"] if text.startswith("The engine assumed")]
+
+
 def slice_of(data, path, part):
     span = part["span"]
     return data[path][span["start_byte"]:span["end_byte"]].decode("utf-8", "replace")
@@ -440,12 +444,15 @@ class D extends Base { function go() { $this->inherited($_GET['q']); } }
                          ["php.code_injection.eval", "php.xss.echo", "php.xss.echo"])
         self.assertEqual(report["coverage"]["project_calls_resolved"], 3)
 
-    def test_unresolved_receiver_does_not_propagate(self):
+    def test_new_receiver_is_proven_and_unknown_receiver_is_assumed(self):
         report, _ = scan({
             "a.php": "<?php\nclass K { function show($v) { echo $v; } }\n",
             "b.php": "<?php\n$k = new K();\n$k->show($_GET['x']);\n$other->show($_GET['y']);\n",
         })
-        self.assertEqual(report["findings"], [])
+        found = {f["source"]["span"]["start_line"]: (f["confidence"], assumptions(f)) for f in report["findings"]}
+        self.assertEqual(found, {
+            3: ("medium", []),
+            4: ("low", ["The engine assumed that this call runs K::show(). The receiver class is unknown."])})
 
     def test_array_map_callable_uses_callee_summary(self):
         code = """<?php
@@ -473,14 +480,187 @@ class M {
         report, _ = scan("<?php\nclass W { function __construct($c) { system($c); } }\nnew W($_GET['c']);\n")
         self.assertEqual(rules(report), ["php.cmdi.system"])
 
-    def test_ambiguous_function_is_not_resolved(self):
+    def test_ambiguous_function_follows_each_declaration(self):
         report, _ = scan({
             "a.php": "<?php\nfunction dup($v) { echo $v; }\n",
             "b.php": "<?php\nfunction dup($v) { echo $v; }\n",
             "c.php": "<?php\ndup($_GET['x']);\n",
         })
+        self.assertEqual([(f["sink"]["path"], f["confidence"]) for f in report["findings"]],
+                         [("a.php", "low"), ("b.php", "low")])
+        for f in report["findings"]:
+            self.assertEqual(assumptions(f), ["The engine assumed that this call runs dup(). "
+                                              "The project declares the function more than once."])
+        self.assertEqual(report["coverage"]["forked_calls"], 1)
+        self.assertEqual(report["coverage"]["project_calls_resolved"], 0)
+        self.assertEqual(report["diagnostics"], [])
+
+
+class CallForkingTests(unittest.TestCase):
+    """Calls with several possible targets, and receivers whose class comes from `new`."""
+
+    @staticmethod
+    def shows(*bodies):
+        """One class C0, C1, ... per body, each with a method show($v)."""
+        return "<?php\n" + "".join("class C%d { function show($v) { %s } }\n" % (i, body)
+                                   for i, body in enumerate(bodies))
+
+    def outcome(self, use, lib=None):
+        """(sink scope, confidence, is assumed) of each finding, and the report."""
+        report, _ = scan({"lib.php": lib or self.shows("echo $v;", "print($v);"), "use.php": "<?php\n" + use})
+        return sorted((f["scope"]["name"], f["confidence"], bool(assumptions(f)))
+                      for f in report["findings"]), report
+
+    def test_unknown_receiver_with_one_candidate(self):
+        found, report = self.outcome("$o->show($_GET['x']);", self.shows("echo $v;"))
+        self.assertEqual(found, [("C0::show", "low", True)])
+        self.assertEqual(assumptions(report["findings"][0]),
+                         ["The engine assumed that this call runs C0::show(). The receiver class is unknown."])
+
+    def test_dynamic_class_is_an_unknown_receiver(self):
+        lib = "<?php\nclass S { static function show($v) { echo $v; } }\n"
+        found, _ = self.outcome("$cls::show($_GET['x']);", lib)
+        self.assertEqual(found, [("S::show", "low", True)])
+
+    def test_only_the_unsafe_candidate_reports(self):
+        found, _ = self.outcome("$o->show($_GET['x']);",
+                                self.shows("return 1;", "echo esc_html($v);", "echo $v;"))
+        self.assertEqual(found, [("C2::show", "low", True)])
+
+    def test_cap_counts_every_declaration(self):
+        found, report = self.outcome("$o->show($_GET['x']);",
+                                     self.shows("return 1;", "return 2;", "return 3;", "echo $v;"))
+        self.assertEqual(found, [])
+        self.assertEqual([d["code"] for d in report["diagnostics"]], ["fork_cap_exceeded"])
+        self.assertEqual(report["coverage"]["forked_calls"], 0)
+
+    def test_cap_applies_to_functions(self):
+        files = {"%d.php" % i: "<?php\nfunction dup($v) { echo $v; }\n" for i in range(4)}
+        report, _ = scan({**files, "use.php": "<?php\ndup($_GET['x']);\n"})
         self.assertEqual(report["findings"], [])
-        self.assertIn("ambiguous_calls", [d["code"] for d in report["diagnostics"]])
+        self.assertEqual([d["code"] for d in report["diagnostics"]], ["fork_cap_exceeded"])
+
+    def test_new_selects_the_class(self):
+        for use in ("$o = new C1();\n$o->show($_GET['x']);", "(new C1())->show($_GET['x']);",
+                    "$o = new C1();\n$o::show($_GET['x']);",
+                    "function f() { $o = new C1(); $o->show($_GET['x']); }"):
+            found, report = self.outcome(use)
+            self.assertEqual(found, [("C1::show", "medium", False)], use)
+            self.assertEqual(report["coverage"]["forked_calls"], 0)
+
+    def test_several_new_classes_are_each_followed(self):
+        found, _ = self.outcome("if ($a) { $o = new C0(); } else { $o = new C1(); }\n$o->show($_GET['x']);",
+                                self.shows("echo $v;", "print($v);", "die($v);"))
+        self.assertEqual(found, [("C0::show", "medium", False), ("C1::show", "medium", False)])
+
+    def test_new_with_an_external_class_or_missing_method_is_not_followed(self):
+        for use in ("$o = new PDO();\n$o->show($_GET['x']);", "(new Vendor\\X())->show($_GET['x']);",
+                    "class E {}\n$o = new E();\n$o->show($_GET['x']);"):
+            found, report = self.outcome(use)
+            self.assertEqual(found, [], use)
+            self.assertEqual(report["coverage"]["forked_calls"], 0, use)
+
+    def test_any_other_write_makes_the_class_unknown(self):
+        for write in ("$o = make();", "$o = &$p;", "$p = &$o;", "foreach ($list as $o) {}", "[$o] = make();",
+                      "global $o;", "static $o;", "$o ??= make();", "try { f(); } catch (E $o) {}"):
+            found, _ = self.outcome("function f() { $o = new C1(); %s $o->show($_GET['x']); }" % write)
+            self.assertEqual(found, [("C0::show", "low", True), ("C1::show", "low", True)], write)
+
+    def test_parameters_and_captured_variables_have_an_unknown_class(self):
+        for use in ("function f($o) { $o = new C1(); $o->show($_GET['x']); }",
+                    "$o = new C1();\n$f = function () use ($o) { $o->show($_GET['x']); };",
+                    "$f = function ($o) { $o = new C1(); $o->show($_GET['x']); };",
+                    "$f = fn($o) => $o->show($_GET['x']);"):
+            found, _ = self.outcome(use)
+            self.assertEqual(found, [("C0::show", "low", True), ("C1::show", "low", True)], use)
+
+    def test_write_at_the_end_of_a_loop_reaches_the_next_iteration(self):
+        found, _ = self.outcome("$o = new C1();\nwhile ($a) { $o->show($_GET['x']); $o = make(); }")
+        self.assertEqual(found, [("C0::show", "low", True), ("C1::show", "medium", False)])
+
+    def test_return_value_of_a_candidate_reaches_a_later_sink(self):
+        lib = ("<?php\nclass R { function load() { return $_GET['x']; } }\n"
+               "class T { function pass($v) { return trim($v); } }\n")
+        found, _ = self.outcome("echo $o->load();\nsystem($p->pass($_POST['y']));", lib)
+        self.assertEqual(found, [("{main}", "low", True), ("{main}", "low", True)])
+
+    def test_mark_survives_a_wrapper(self):
+        found, report = self.outcome("function wrap($o, $v) { $o->show($v); }\nwrap($o, $_GET['x']);",
+                                     self.shows("echo $v;"))
+        self.assertEqual(found, [("C0::show", "low", True)])
+        self.assertIn("C0::show()", assumptions(report["findings"][0])[0])
+
+    def test_mark_survives_a_property(self):
+        lib = ("<?php\nclass P { private $p; function set_p($v) { $this->p = $v; }\n"
+               "function out() { echo $this->p; } }\n")
+        found, _ = self.outcome("$o->set_p($_GET['x']);", lib)
+        self.assertEqual(found, [("P::out", "low", True)])
+
+    def test_proven_flow_wins_over_an_assumed_flow(self):
+        lib = self.shows("echo $v;")
+        proven = "function a($v) { $o = new C0(); $o->show($v); }\n"
+        guessed = "function b($o, $v) { $o->show($v); }\n"
+        for order in ("a($x); b($o, $x);", "b($o, $x); a($x);"):
+            for first, second in ((proven, guessed), (guessed, proven)):
+                report, _ = scan({"a.php": "<?php\n" + first, "b.php": lib, "c.php": "<?php\n" + second,
+                                  "d.php": "<?php\n$x = $_GET['x'];\n" + order})
+                (f,) = report["findings"]
+                self.assertEqual((f["confidence"], assumptions(f)), ("medium", []), (order, first))
+
+    def test_weak_proven_flow_wins_over_an_assumed_flow(self):
+        lib = "<?php\nclass Q { function run($v) { mysqli_query($c, \"SELECT '$v'\"); } }\n"
+        proven = "$q = new Q();\n$q->run(addslashes($x));\n"
+        guessed = "$other->run($x);\n"
+        for order in (proven + guessed, guessed + proven):
+            report, _ = scan({"lib.php": lib, "use.php": "<?php\n$x = $_GET['x'];\n" + order})
+            (f,) = report["findings"]
+            self.assertEqual((f["confidence"], assumptions(f)), ("low", []), order)
+
+    def test_full_lists_keep_proven_entries(self):
+        guessed = "".join("$o->many%d($v);\n" % i for i in range(20))
+        lib = "<?php\nclass M {\n" + "".join(
+            "function many%d($v) { echo $v; }\n" % i for i in range(20)) + "}\n"
+        use = "function all($o, $v) {\n" + guessed + "system($v);\n}\nall($o, $_GET['x']);"
+        found, _ = self.outcome(use, lib)
+        self.assertIn(("all", "medium", False), found)
+        self.assertEqual(len(found), taint_engine.MAX_HITS_PER_PARAM)
+
+    def test_max_findings_keeps_proven_findings(self):
+        lib = "<?php\n" + "".join("class C%d { function run%d($v) { system($v); } }\n" % (i, i) for i in range(9))
+        use = "<?php\n" + "".join("$o->run%d($_GET['x']);\n" % i for i in range(9)) + "echo $_GET['y'];\n"
+        report, _ = scan({"lib.php": lib, "use.php": use}, max_findings=2)
+        self.assertEqual([(f["class"], bool(assumptions(f))) for f in report["findings"]],
+                         [("cmdi", True), ("xss", False)])
+
+    def test_external_static_call_and_missing_this_method_do_not_fork(self):
+        for use in ("Vendor::show($_GET['x']);", "class E { function go() { $this->show($_GET['x']); } }",
+                    "class E { function go() { self::show($_GET['x']); parent::show($_GET['x']); } }"):
+            found, report = self.outcome(use)
+            self.assertEqual(found, [], use)
+            self.assertEqual(report["coverage"]["forked_calls"], 0, use)
+
+    def test_array_map_callback_keeps_single_declaration_resolution(self):
+        files = {name: "<?php\nfunction dup($v) { echo $v; return $v; }\n" for name in ("a.php", "b.php")}
+        report, _ = scan({**files, "use.php": "<?php\narray_map('dup', $_GET);\n"})
+        self.assertEqual(report["findings"], [])
+        self.assertEqual([d["code"] for d in report["diagnostics"]], ["ambiguous_calls"])
+
+    def test_recursion_through_a_forked_call_terminates(self):
+        found, _ = self.outcome("$o->walk($_GET['x']);",
+                                "<?php\nclass N { function walk($v) { $this->next->walk($v); echo $v; } }\n")
+        self.assertEqual(found, [("N::walk", "low", True)])
+
+    def test_file_order_does_not_change_the_output(self):
+        files = {
+            "a.php": self.shows("echo $v;", "print($v); return $v;"),
+            "b.php": "<?php\nfunction dup($v) { system($v); }\n",
+            "c.php": "<?php\nfunction dup($v) { eval($v); }\nfunction w($o, $v) { return $o->show($v); }\n",
+            "d.php": "<?php\ndup($_GET['a']);\necho w($o, $_GET['b']);\n$k = new C0();\n$k->show($_GET['b']);\n",
+        }
+        first, _ = scan(files)
+        second, _ = scan(dict(reversed(list(files.items()))))
+        self.assertGreater(len(first["findings"]), 4)
+        self.assertEqual(json.dumps(first, sort_keys=True), json.dumps(second, sort_keys=True))
 
 
 class PropertyTests(unittest.TestCase):
@@ -650,7 +830,7 @@ class Q {
 
     def test_engine_version_and_limitations(self):
         report, _ = scan("<?php\n")
-        self.assertEqual(report["engine_version"], 2)
+        self.assertEqual(report["engine_version"], 3)
         self.assertEqual(report["coverage"]["property_flows"], 0)
         self.assertFalse(any("only followed inside one method" in x for x in report["limitations"]))
 

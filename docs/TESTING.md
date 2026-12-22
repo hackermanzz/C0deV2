@@ -534,6 +534,50 @@ docker run --rm --network none codevisor:findings python -m unittest discover -s
 
 Limits. Properties are per class, so a value written for one instance can appear on another. A path that skips a strong local write in one branch does not see class-level facts. `new $var`, receiver type inference and properties of other objects remain open.
 
+## Ambiguous calls and receiver types
+
+2026-12-22. Taint engine version 3. The commands are in the [task plan](prompts/taint-call-forking.md#8-commands). The suite ran as parallel module shards in separate containers.
+
+| Check | Result |
+|---|---|
+| Full suite | 838 tests OK, 0 skips. 816 tests OK before the change |
+| New tests | 22 `CallForkingTests` in `test_taint_engine.py`. Two older tests that stated the previous behaviour have new expectations |
+| Corpus | 41 files, including five new fixtures: 78 true positives, 0 false positives, 0 false negatives. Not an independent benchmark |
+| Proven findings on 41 sample archives | All 1,101 earlier findings are present with identical content. No archive is truncated |
+| New findings on the sample archives | 475: 430 assumed (all low confidence) and 45 from `new` receiver types. 26 archives have no new finding |
+| Scan time, sum over 41 archives | 256.0 s before, 269.6 s after. The maximum is 40.6 s (`duplicator.5.3.0`) |
+| Calls | 16,950 call sites followed as assumptions. 6,602 call sites over the cap |
+| Assumed findings by cap | Cap 1: 360. Cap 2: 394. Cap 3: 430 |
+
+| Plugin | Before | After | Assumed | From `new` | Seconds before, after |
+|---|---|---|---|---|---|
+| `ajax-search-lite.4.14.10` | 11 | 35 | 24 | 0 | 5.8, 5.1 |
+| `duplicator.1.3.26` | 132 | 133 | 0 | 1 | 7.1, 9.1 |
+| `duplicator.5.3.0` | 47 | 301 | 254 | 0 | 44.4, 40.6 |
+| `easy-code-manager.10.58` | 9 | 36 | 0 | 27 | 1.1, 1.1 |
+| `kiwi-social-share.2.0.10` | 16 | 84 | 68 | 0 | 2.7, 3.1 |
+| `paid-memberships-pro.2.9.7` | 107 | 118 | 0 | 11 | 16.1, 21.5 |
+| `paid-memberships-pro.3.2.2` | 94 | 98 | 0 | 4 | 17.9, 23.9 |
+| `quizably.1.2.9` | 3 | 33 | 30 | 0 | 1.9, 2.2 |
+| `ultimate-member.2.14.3` | 129 | 131 | 2 | 0 | 19.9, 22.6 |
+| `ultimate-member.2.8.2` | 22 | 24 | 2 | 0 | 16.2, 14.4 |
+| `wordpress-popup.7.8.14.7` | 21 | 27 | 6 | 0 | 26.0, 30.1 |
+| `wp-advanced-search.3.3.9.4` | 33 | 43 | 9 | 1 | 1.6, 1.8 |
+| `wp-advanced-search.3.3.9` | 33 | 43 | 9 | 1 | 1.7, 1.9 |
+| `wp-fastest-cache.1.2.1` | 98 | 107 | 9 | 0 | 2.1, 1.9 |
+| `wp-gdpr-compliance.1.4.2` | 11 | 28 | 17 | 0 | 1.3, 1.1 |
+
+**Manual review.** A seeded random sample of 20 new findings, one or two for each plugin with new findings.
+
+- 1 of 20 is a real flow: the `scan-path` value reaches `scandir` in Duplicator 1.3.26, behind a nonce and a capability check. It comes from a `new` receiver.
+- 18 of 20 are false. The causes are merged array keys (11), a validator that the engine does not recognize (5) and a parameter that the called code ignores or uses only in arithmetic (2). The [trace plan](prompts/taint-traces.md) covers the first cause.
+- 1 of 20 is not established (`HTTP_HOST` in the Fast Cache script path).
+- 15 of the 20 are assumed findings. None of those 15 is a confirmed real flow.
+- The assumed target was wrong in 1 of 15 (`$repos['quizzes']->count()` followed into `LeadRepository::count()`). Most false results come from older engine limits, not from the choice of target.
+- Outside the sample, one assumed finding was checked and is a real flow: `$_GET["url"]` reaches `wp_remote_get` through `$GLOBALS["wp_fastest_cache"]->wpfc_remote_get()` in WP Fastest Cache 1.2.1.
+
+Limits. The sample is small and is spread over plugins, so it is not a precision measurement. `entry_points.py` has its own resolver, so 315 of the 430 assumed findings show exposure `unknown`. Saved revisions keep their old findings until the owner runs the review again.
+
 ## Claude Opus and findings summary
 
 Verified 2026-12-15 in the Docker image (`codevisor:summary`, Python 3.11, PHP 8.2) with simulated brokers and one live run through the rebuilt Compose stack.

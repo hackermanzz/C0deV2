@@ -16,7 +16,7 @@ from tree_sitter import Parser
 from codevisor.analysis import vuln_rules as vr
 from codevisor.analysis.php_symbols import PHP
 
-ENGINE_VERSION = 2
+ENGINE_VERSION = 3
 TIME_BUDGET_SECONDS = 60.0
 NODE_BUDGET = 400_000
 SCOPE_WORK_BUDGET = 1_500_000
@@ -26,14 +26,16 @@ MAX_FACTS = 12
 MAX_SANITIZERS = 8
 MAX_HITS_PER_PARAM = 16
 MAX_ANALYSES = 6
+MAX_CANDIDATES = 3  # an ambiguous call with more candidates is not followed
 MAX_DIAGNOSTICS = 200
 RECURSION_LIMIT = 9000
 
 Origin = namedtuple("Origin", "path span kind label conf param upload")
-Fact = namedtuple("Fact", "origin steps neut weak sans inter")
+# ``assumed`` names the call targets that a flow takes for granted (empty: the flow is proven).
+Fact = namedtuple("Fact", "origin steps neut weak sans inter assumed", defaults=(frozenset(),))
 SinkInfo = namedtuple("SinkInfo", "rule cls path span name argument label base_conf scope notes")
-Hit = namedtuple("Hit", "sink neut weak steps sans")
-RetVariant = namedtuple("RetVariant", "neut weak steps sans")
+Hit = namedtuple("Hit", "sink neut weak steps sans assumed")
+RetVariant = namedtuple("RetVariant", "neut weak steps sans assumed")
 Arg = namedtuple("Arg", "node name spread")
 
 NONE = frozenset()
@@ -122,7 +124,19 @@ def mark_sql_position(t, sql_before):
 
 def fact_key(f):
     o = f.origin
-    return (o.path, o.span[0], o.span[1], o.param, f.neut, f.weak)
+    return (o.path, o.span[0], o.span[1], o.param, f.neut, f.weak, bool(f.assumed))
+
+
+def covers(f, g):
+    """True when f makes g redundant: at least as dangerous and not less certain."""
+    return f.neut <= g.neut and f.weak <= g.weak and (not f.assumed or bool(g.assumed))
+
+
+def proven_first(items, limit):
+    """Apply a size cap that drops assumed entries before proven entries."""
+    if len(items) <= limit:
+        return items
+    return sorted(items, key=lambda item: bool(item.assumed))[:limit]
 
 
 def t_join(a, b):
@@ -136,15 +150,15 @@ def t_join(a, b):
         for index, g in enumerate(result):
             if g.origin != f.origin:
                 continue
-            if g.neut <= f.neut and g.weak <= f.weak:
+            if covers(g, f):
                 skip = True
                 break
-            if f.neut <= g.neut and f.weak <= g.weak:
+            if covers(f, g):
                 result[index] = None
         if not skip:
             result.append(f)
         result = [g for g in result if g is not None]
-    return tuple(result[:MAX_FACTS])
+    return tuple(proven_first(result, MAX_FACTS))
 
 
 def t_step(t, step):
@@ -165,6 +179,19 @@ def t_sanitize(t, name, path, span, neut, weak):
         sans = f.sans if len(f.sans) >= MAX_SANITIZERS else f.sans + (record,)
         out.append(f._replace(neut=merged, weak=f.weak | weak, sans=sans))
     return tuple(out)
+
+
+def assumption_text(targets):
+    """One limitation that names every call target a finding assumes."""
+    names = sorted(targets)
+    text = "The engine assumed that this flow runs %s." % ", ".join(name + "()" for name in names)
+    if len(names) == 1:
+        text = "The engine assumed that this call runs %s()." % names[0]
+    if any("::" in name for name in names):
+        text += " The receiver class is unknown."
+    if any("::" not in name for name in names):
+        text += " The project declares the function more than once."
+    return text
 
 
 def state_join(a, b):
@@ -189,50 +216,59 @@ def join_all(states):
     return result
 
 
+def put(bucket, key, item, limit):
+    """Add an item to a bounded dict; assumed items never replace or crowd out proven items."""
+    old = bucket.get(key)
+    if old is not None:
+        if item.assumed or not old.assumed:
+            return
+    elif len(bucket) >= limit:
+        spare = [k for k, v in bucket.items() if v.assumed]
+        if item.assumed or not spare:
+            return
+        del bucket[spare[-1]]
+    bucket[key] = item
+
+
+def mark_sig(item):
+    return (tuple(sorted(item.neut)), tuple(sorted(item.weak)), bool(item.assumed))
+
+
 class Summary:
+    """Effects of one function. Every bucket maps an identity to its best (proven first) item."""
+
     def __init__(self):
-        self.hits = {}
-        self.ret_params = {}
-        self.ret_sources = []
-        self.prop_writes = {}
+        self.hits = {}                # param -> {identity: Hit}
+        self.ret_params = {}          # param -> {identity: RetVariant}
+        self.ret_sources = {}         # identity -> Fact
+        self.prop_writes = {}         # param -> {(class_key, prop, neut, weak): RetVariant}
 
     def add_prop_write(self, param, class_key, name, variant):
-        bucket = self.prop_writes.setdefault(param, [])
-        ident = (class_key, name, variant.neut, variant.weak)
-        if len(bucket) < 8 and all((c, n, v.neut, v.weak) != ident for c, n, v in bucket):
-            bucket.append((class_key, name, variant))
+        put(self.prop_writes.setdefault(param, {}), (class_key, name, variant.neut, variant.weak), variant, 8)
 
     def add_hit(self, param, hit):
-        bucket = self.hits.setdefault(param, [])
-        ident = (hit.sink.rule, hit.sink.path, hit.sink.span[0], hit.sink.argument, hit.neut, hit.weak)
-        for old in bucket:
-            if (old.sink.rule, old.sink.path, old.sink.span[0], old.sink.argument,
-                    old.neut, old.weak) == ident:
-                return
-        if len(bucket) < MAX_HITS_PER_PARAM:
-            bucket.append(hit)
+        sink = hit.sink
+        put(self.hits.setdefault(param, {}),
+            (sink.rule, sink.path, sink.span[0], sink.argument, hit.neut, hit.weak), hit, MAX_HITS_PER_PARAM)
 
     def add_return(self, t):
         for f in t:
             if f.origin.param is not None:
-                bucket = self.ret_params.setdefault(f.origin.param, [])
-                if all((v.neut, v.weak) != (f.neut, f.weak) for v in bucket) and len(bucket) < 4:
-                    bucket.append(RetVariant(f.neut, f.weak, f.steps, f.sans))
-            elif len(self.ret_sources) < 8 and all(fact_key(f) != fact_key(g) for g in self.ret_sources):
-                self.ret_sources.append(f)
+                put(self.ret_params.setdefault(f.origin.param, {}), (f.neut, f.weak),
+                    RetVariant(f.neut, f.weak, f.steps, f.sans, f.assumed), 4)
+            else:
+                put(self.ret_sources, fact_key(f)[:6], f, 8)
 
     def sig(self):
         hits = sorted(
             (p, tuple(sorted((h.sink.rule, h.sink.path, h.sink.span[0],
-                              -1 if h.sink.argument is None else h.sink.argument,
-                              tuple(sorted(h.neut)), tuple(sorted(h.weak))) for h in hs)))
+                              -1 if h.sink.argument is None else h.sink.argument, mark_sig(h))
+                             for h in hs.values())))
             for p, hs in self.hits.items())
-        rets = sorted((p, tuple(sorted((tuple(sorted(v.neut)), tuple(sorted(v.weak))) for v in vs)))
-                      for p, vs in self.ret_params.items())
-        srcs = tuple(sorted((fact_key(f)[:4], tuple(sorted(f.neut)), tuple(sorted(f.weak)))
-                            for f in self.ret_sources))
-        props = sorted((p, tuple(sorted((c, n, tuple(sorted(v.neut)), tuple(sorted(v.weak)))
-                                        for c, n, v in ws))) for p, ws in self.prop_writes.items())
+        rets = sorted((p, tuple(sorted(mark_sig(v) for v in vs.values()))) for p, vs in self.ret_params.items())
+        srcs = tuple(sorted((fact_key(f)[:4], mark_sig(f)) for f in self.ret_sources.values()))
+        props = sorted((p, tuple(sorted((key[0], key[1], mark_sig(v)) for key, v in ws.items())))
+                       for p, ws in self.prop_writes.items())
         return (tuple(hits), tuple(rets), srcs, tuple(props))
 
     def empty(self):
@@ -284,17 +320,21 @@ class Engine:
         self.decls = []
         self.functions = {}           # key -> [decl]
         self.methods = {}             # (class_key, name) -> decl
+        self.methods_by_name = {}     # name -> [decl] over every class
         self.classes = {}
         self.summaries = {}
         self.deps = {}
         self.findings = {}
+        self.assumed_ids = set()      # ids of findings that depend on an assumed call target
         self.capped = False
         self.scope_ids = set()
         self.sources_seen = set()
         self.sinks_seen = set()
         self.unknown = set()
         self.resolved = set()
-        self.ambiguous = 0
+        self.forked = set()           # ambiguous call sites followed into each candidate
+        self.over_cap = set()         # ambiguous call sites with too many candidates
+        self.ambiguous = set()        # array_map callables that name several declarations
         self.unresolved_methods = 0
         self.deep_files = set()
         self.props = {}               # (class_key, prop) -> tainted facts written anywhere in the class
@@ -452,6 +492,7 @@ class Engine:
                         decl = FuncDecl(len(self.decls), path, node, display, "method",
                                         name.lower(), class_key, ns, imports, params)
                         self.methods.setdefault((class_key, name.lower()), decl)
+                        self.methods_by_name.setdefault(name.lower(), []).append(decl)
                     self.decls.append(decl)
                     self.summaries[decl.id] = Summary()
                 if body is not None:
@@ -534,7 +575,8 @@ class Engine:
             return base + ("\\" + rest if rest else "")
         return (ns.lower() + "\\" + low) if ns else low
 
-    def resolve_function(self, raw, ns, imports):
+    def function_candidates(self, raw, ns, imports):
+        """Every declaration under the first key that PHP name resolution finds."""
         low = raw.strip().lower()
         keys = []
         if low.startswith("\\"):
@@ -555,11 +597,8 @@ class Engine:
         for key in keys:
             found = self.functions.get(key)
             if found:
-                if len(found) == 1:
-                    return found[0]
-                self.ambiguous += 1
-                return None
-        return None
+                return found
+        return []
 
     def find_method(self, class_key, mname):
         seen = set()
@@ -643,6 +682,7 @@ class Engine:
                 if nm is None:
                     continue
                 name = scope.vname(nm)
+                scope.types[name] = None
                 sp = span_of(p)
                 origin = Origin(decl.path, sp, "param", "$" + name, "high", index, False)
                 st[name] = (Fact(origin, ((decl.path, sp, "parameter $%s of %s()" % (name, decl.display)),),
@@ -665,17 +705,33 @@ class Engine:
             conf = "low"
         if f.inter:
             conf = CONF_NAMES[min(2, CONF_NAMES.index(conf) + 1)]
+        assumed = bool(f.assumed)
+        if assumed:
+            conf = "low"
         rule = sink.rule
         if sink.name == "move_uploaded_file" and o.upload:
             rule = "php.upload.move_uploaded_file"
         fid = "F" + hashlib.sha256(("%s|%s|%d|%s|%d" % (
             rule, sink.path, sink.span[0], o.path, o.span[0])).encode("utf-8")).hexdigest()[:16]
         existing = self.findings.get(fid)
-        if existing is not None and vr.CONFIDENCE_RANK[existing["confidence"]] <= vr.CONFIDENCE_RANK[conf]:
-            return
-        if existing is None and len(self.findings) >= self.max_findings * 3:
+        if existing is not None:
+            was_assumed = fid in self.assumed_ids
+            if assumed and not was_assumed:
+                return
+            if assumed == was_assumed and \
+                    vr.CONFIDENCE_RANK[existing["confidence"]] <= vr.CONFIDENCE_RANK[conf]:
+                return
+        elif len(self.findings) >= self.max_findings * 3:
             self.capped = True
-            return
+            if assumed or not self.assumed_ids:
+                return
+            dropped = max(self.assumed_ids)  # a proven finding takes the place of an assumed one
+            self.assumed_ids.remove(dropped)
+            del self.findings[dropped]
+        if assumed:
+            self.assumed_ids.add(fid)
+        else:
+            self.assumed_ids.discard(fid)
         steps = cap_steps(f.steps + ((sink.path, sink.span, "reaches " + sink.label),))
         sanitizers = []
         for name, spath, sspan, neut, weak in f.sans:
@@ -690,6 +746,8 @@ class Engine:
         if f.inter:
             limitations.append("Flow crosses a function boundary through call summaries; "
                                "reachability of the call site is not evaluated.")
+        if assumed:
+            limitations.append(assumption_text(f.assumed))
         if o.conf != "high":
             limitations.append("Source recognised by accessor name only.")
         for s in sanitizers:
@@ -737,12 +795,18 @@ class Engine:
                            f["sink"]["path"], f["sink"]["span"]["start_byte"], f["id"]))
         truncated = self.truncated
         if self.capped or len(ordered) > self.max_findings:
-            ordered = ordered[:self.max_findings]
+            proven = [f for f in ordered if f["id"] not in self.assumed_ids]
+            assumed = [f for f in ordered if f["id"] in self.assumed_ids]
+            kept = {f["id"] for f in (proven + assumed)[:self.max_findings]}
+            ordered = [f for f in ordered if f["id"] in kept]
             truncated = True
             self.limit("Finding list truncated at max_findings=%d." % self.max_findings)
         if self.ambiguous:
-            self.diag("", "ambiguous_calls", "%d call(s) matched several project declarations "
-                      "and were not resolved" % self.ambiguous)
+            self.diag("", "ambiguous_calls", "%d array_map callback(s) matched several project declarations "
+                      "and were not followed" % len(self.ambiguous))
+        if self.over_cap:
+            self.diag("", "fork_cap_exceeded", "%d call(s) matched more than %d project declarations "
+                      "and were not followed" % (len(self.over_cap), MAX_CANDIDATES))
         source_counts = {}
         for _, _, _, kind in self.sources_seen:
             source_counts[kind] = source_counts.get(kind, 0) + 1
@@ -763,6 +827,7 @@ class Engine:
                 "sinks_seen": dict(sorted(sink_counts.items())),
                 "unknown_calls": len(self.unknown),
                 "project_calls_resolved": len(self.resolved),
+                "forked_calls": len(self.forked),
                 "property_flows": sum(1 for v in self.props.values() if v),
             },
             "diagnostics": self.diagnostics[:MAX_DIAGNOSTICS],
@@ -789,6 +854,7 @@ class Scope:
         self.work = 0
         self.loop_depth = 0
         self.closure_seen = closure_seen if closure_seen is not None else set()
+        self.types = {}               # variable -> classes from `new`; None after any other write
         eng.scope_ids.add((path, info["span"]["start_byte"], info["kind"]))
 
     # ---------------------------------------------------------------- helpers
@@ -920,7 +986,7 @@ class Scope:
             if f.origin.param is not None:
                 if self.summary is not None:
                     self.summary.add_hit(f.origin.param, Hit(sink, f.neut, f.weak, cap_steps(
-                        f.steps + ((sink.path, sink.span, "reaches " + sink.label),)), f.sans))
+                        f.steps + ((sink.path, sink.span, "reaches " + sink.label),)), f.sans, f.assumed))
             else:
                 eng.emit(f, sink)
 
@@ -1040,6 +1106,7 @@ class Scope:
         for c in node.named_children:
             if c.type == "variable_name":
                 st.pop(self.vname(c), None)
+                self.types[self.vname(c)] = None
         return st
 
     def ex_unset(self, node, st):
@@ -1139,13 +1206,14 @@ class Scope:
         cur = st
         iterations = 3 if self.loop_depth <= 1 else 2
         for _ in range(iterations):
+            types = dict(self.types)
             self.loop_depth += 1
             try:
                 out = body_fn(dict(cur))
             finally:
                 self.loop_depth -= 1
             nxt = state_join(cur, out)
-            if state_sig(nxt) == state_sig(cur):
+            if state_sig(nxt) == state_sig(cur) and types == self.types:
                 cur = nxt
                 break
             cur = nxt
@@ -1219,6 +1287,7 @@ class Scope:
                 nm = c.child_by_field_name("name")
                 if nm is not None:
                     cs.pop(self.vname(nm), None)
+                    self.types[self.vname(nm)] = None
                 outs.append(self.ex(c.child_by_field_name("body"), cs))
             elif c.type == "finally_clause":
                 finally_body = c.child_by_field_name("body")
@@ -1300,6 +1369,7 @@ class Scope:
         ty = target.type
         if ty == "variable_name":
             name = self.vname(target)
+            self.types[name] = None
             if t:
                 st[name] = t_step(t, (self.path, span_of(step_node or target), "assigned to $" + name))
             else:
@@ -1383,7 +1453,7 @@ class Scope:
             if f.origin.param is not None:
                 if self.summary is not None:
                     self.summary.add_prop_write(f.origin.param, ck, prop,
-                                                RetVariant(f2.neut, f2.weak, f2.steps, f2.sans))
+                                                RetVariant(f2.neut, f2.weak, f2.steps, f2.sans, f2.assumed))
             else:
                 self.eng.add_prop_facts((ck, prop), (f2,))
 
@@ -1530,13 +1600,22 @@ class Scope:
         return self.ev(node.child_by_field_name("object"), st)
 
     def ev_assignment(self, node, st):
-        t = self.ev(node.child_by_field_name("right"), st)
-        self.assign(node.child_by_field_name("left"), t, st, node)
+        left = node.child_by_field_name("left")
+        right = node.child_by_field_name("right")
+        t = self.ev(right, st)
+        created = self.new_class(right) if left is not None and left.type == "variable_name" else None
+        known = self.types.get(self.vname(left), NONE) if created else None
+        self.assign(left, t, st, node)
+        if known is not None:
+            self.types[self.vname(left)] = known | {created}
         return t
 
     def ev_ref_assignment(self, node, st):
-        t = self.ev(node.child_by_field_name("right"), st)
+        right = node.child_by_field_name("right")
+        t = self.ev(right, st)
         self.assign(node.child_by_field_name("left"), t, st, node)
+        if right is not None and right.type == "variable_name":
+            self.types[self.vname(right)] = None  # writable through the new alias
         return t
 
     def ev_augmented(self, node, st):
@@ -1688,6 +1767,7 @@ class Scope:
         if body is None:
             return ()
         params = {n for n, _ in self.eng.params_of(self.data, node)}
+        outer = set(params)
         cst = {}
         for c in node.named_children:
             if c.type == "anonymous_function_use_clause":
@@ -1696,6 +1776,7 @@ class Scope:
                         v = self.first_named(v)
                     if v is not None and v.type == "variable_name":
                         name = self.vname(v)
+                        outer.add(name)
                         if name in st:
                             cst[name] = st[name]
         for k, v in st.items():
@@ -1703,7 +1784,7 @@ class Scope:
                 cst[k] = v
         for p in params:
             cst.pop(p, None)
-        self.run_child(node, cst, lambda child, state: child.ex_seq(body.children, state))
+        self.run_child(node, cst, outer, lambda child, state: child.ex_seq(body.children, state))
         return ()
 
     def ev_arrow(self, node, st):
@@ -1711,12 +1792,14 @@ class Scope:
         if body is None:
             return ()
         cst = dict(st)
-        for p, _ in self.eng.params_of(self.data, node):
+        params = {n for n, _ in self.eng.params_of(self.data, node)}
+        for p in params:
             cst.pop(p, None)
-        self.run_child(node, cst, lambda child, state: child.ev(body, state))
+        self.run_child(node, cst, params, lambda child, state: child.ev(body, state))
         return ()
 
-    def run_child(self, node, cst, fn):
+    def run_child(self, node, cst, outer, fn):
+        """Evaluate a closure body; ``outer`` names the variables whose value comes from outside it."""
         signature = (node.start_byte, tuple(sorted((k, tuple(sorted(map(repr, fact_sigs(v)))))
                                                    for k, v in cst.items())))
         if signature in self.closure_seen:
@@ -1727,6 +1810,7 @@ class Scope:
         child = Scope(self.eng, self.path, self.data, self.ns, self.imports, self.class_key, info,
                       self.owner, self.summary, True, self.closure_seen)
         child.loop_depth = self.loop_depth
+        child.types = dict.fromkeys(outer)
         try:
             fn(child, cst)
         except _ScopeBudget:
@@ -1781,9 +1865,11 @@ class Scope:
             result = self.catalog(name, node, args, ats, st)
             if result is not None:
                 return result[0]
-        decl = self.eng.resolve_function(raw, self.ns, self.imports)
-        if decl is not None:
-            return self.call_project(decl, node, args, ats)
+        decls = self.eng.function_candidates(raw, self.ns, self.imports)
+        if len(decls) == 1:
+            return self.call_project(decls[0], node, args, ats)
+        if decls:
+            return self.fork(decls, node, args, ats)
         self.eng.unknown.add((self.path, node.start_byte))
         return ()
 
@@ -1944,9 +2030,24 @@ class Scope:
         self.report(self.mk_sink("header_injection", "header", node, 0, "header() argument 1"), ats[0])
 
     # ---------------------------------------------------------- project calls
-    def call_project(self, decl, node, args, ats):
+    def fork(self, decls, node, args, ats):
+        """Follow every candidate of an ambiguous call and mark the results as assumed."""
         eng = self.eng
-        eng.resolved.add((self.path, node.start_byte))
+        site = (self.path, node.start_byte)
+        if len(decls) > MAX_CANDIDATES:
+            eng.over_cap.add(site)
+            eng.unknown.add(site)
+            return ()
+        eng.forked.add(site)
+        result = ()
+        for decl in decls:
+            result = t_join(result, self.call_project(decl, node, args, ats, frozenset({decl.display})))
+        return result
+
+    def call_project(self, decl, node, args, ats, assumed=NONE):
+        eng = self.eng
+        if not assumed:
+            eng.resolved.add((self.path, node.start_byte))
         if self.owner is not None:
             eng.deps.setdefault(decl.id, set()).add(self.owner.id)
         summ = eng.summaries.get(decl.id)
@@ -1969,7 +2070,7 @@ class Scope:
                 targets = []
             for p in targets:
                 ptaint.setdefault(p, []).append((ai, ats[ai]))
-        return self.apply_summary(decl, summ, node, ptaint)
+        return self.apply_summary(decl, summ, node, ptaint, assumed)
 
     def callable_decl(self, node):
         """Resolve array($this, 'name') / 'function_name' callables to project code."""
@@ -1977,7 +2078,10 @@ class Scope:
             return None
         if node.type == "string":
             literal = self.lit(node)
-            return self.eng.resolve_function(literal, self.ns, self.imports) if literal else None
+            decls = self.eng.function_candidates(literal, self.ns, self.imports) if literal else []
+            if len(decls) > 1:
+                self.eng.ambiguous.add((self.path, node.start_byte))
+            return decls[0] if len(decls) == 1 else None
         if node.type != "array_creation_expression":
             return None
         items = [c for c in node.named_children if c.type == "array_element_initializer"]
@@ -2001,33 +2105,37 @@ class Scope:
                     self.text(parts[0]), self.ns, self.imports)
         return self.eng.find_method(key, method.lower()) if key else None
 
-    def apply_summary(self, decl, summ, node, ptaint):
+    def apply_summary(self, decl, summ, node, ptaint, assumed=NONE):
+        """Apply the callee summary; ``assumed`` marks every result when the target is a guess."""
         eng = self.eng
         call_span = span_of(node)
         result = ()
         for p, entries in ptaint.items():
-            hits = summ.hits.get(p, ())
-            variants = summ.ret_params.get(p, ())
+            hits = summ.hits.get(p, {}).values()
+            variants = summ.ret_params.get(p, {}).values()
             for ai, taint in entries:
                 call_step = (self.path, call_span, "argument %d passed to %s()" % (ai + 1, decl.display))
                 for f in taint:
+                    base = f.assumed | assumed
                     for h in hits:
                         if neutralized(h.sink.cls, f.neut | h.neut):
                             continue
                         merged = Fact(f.origin, cap_steps(f.steps + (call_step,) + h.steps[:-1]),
                                       f.neut | h.neut, f.weak | h.weak,
-                                      (f.sans + h.sans)[:MAX_SANITIZERS], True)
+                                      (f.sans + h.sans)[:MAX_SANITIZERS], True, base | h.assumed)
                         self.report(h.sink, (merged,))
-                    for pc, pname, pv in summ.prop_writes.get(p, ()):
+                    for (pc, pname, _, _), pv in summ.prop_writes.get(p, {}).items():
                         pneut = f.neut | pv.neut
                         if pneut >= ALL:
                             continue
                         nf = Fact(f.origin, cap_steps(f.steps + (call_step,) + pv.steps), pneut,
-                                  f.weak | pv.weak, (f.sans + pv.sans)[:MAX_SANITIZERS], True)
+                                  f.weak | pv.weak, (f.sans + pv.sans)[:MAX_SANITIZERS], True,
+                                  base | pv.assumed)
                         if nf.origin.param is not None:
                             if self.summary is not None:
-                                self.summary.add_prop_write(nf.origin.param, pc, pname,
-                                                            RetVariant(nf.neut, nf.weak, nf.steps, nf.sans))
+                                self.summary.add_prop_write(
+                                    nf.origin.param, pc, pname,
+                                    RetVariant(nf.neut, nf.weak, nf.steps, nf.sans, nf.assumed))
                         else:
                             eng.add_prop_facts((pc, pname), (nf,))
                     for v in variants:
@@ -2036,10 +2144,11 @@ class Scope:
                             continue
                         result = t_join(result, (Fact(
                             f.origin, cap_steps(f.steps + (call_step,)), neut, f.weak | v.weak,
-                            (f.sans + v.sans)[:MAX_SANITIZERS], True),))
-        for f in summ.ret_sources:
+                            (f.sans + v.sans)[:MAX_SANITIZERS], True, base | v.assumed),))
+        for f in summ.ret_sources.values():
             step = (self.path, call_span, "returned by %s()" % decl.display)
-            result = t_join(result, (f._replace(steps=cap_steps(f.steps + (step,)), inter=True),))
+            result = t_join(result, (f._replace(steps=cap_steps(f.steps + (step,)), inter=True,
+                                                assumed=f.assumed | assumed),))
         return result
 
     def ev_member_call(self, node, st):
@@ -2091,9 +2200,37 @@ class Scope:
             decl = self.eng.find_method(self.class_key, mname)
             if decl is not None:
                 return self.call_project(decl, node, args, ats)
+            return self.unknown_method(node)
+        return self.call_receiver(obj, mname, node, args, ats)
+
+    def unknown_method(self, node):
         self.eng.unresolved_methods += 1
         self.eng.unknown.add((self.path, node.start_byte))
         return ()
+
+    def receiver_classes(self, obj):
+        """Classes that `new` gives the receiver, or None when its class is unknown."""
+        while obj is not None and obj.type == "parenthesized_expression":
+            obj = self.first_named(obj)
+        if obj is not None and obj.type == "variable_name":
+            return self.types.get(self.vname(obj))
+        created = self.new_class(obj)
+        return frozenset({created}) if created else None
+
+    def call_receiver(self, obj, mname, node, args, ats):
+        """Follow a method call on a receiver other than $this, self, static, parent or a class name."""
+        classes = self.receiver_classes(obj)
+        if classes is None:
+            decls = self.eng.methods_by_name.get(mname)
+            return self.fork(decls, node, args, ats) if decls else self.unknown_method(node)
+        found = {decl.id: decl for decl in (self.eng.find_method(key, mname) for key in classes)
+                 if decl is not None}
+        if not found:
+            return self.unknown_method(node)
+        result = ()
+        for did in sorted(found):
+            result = t_join(result, self.call_project(found[did], node, args, ats))
+        return result
 
     def receiver_kind(self, obj):
         if obj is None:
@@ -2123,6 +2260,8 @@ class Scope:
         if nm is None or nm.type != "name" or scope is None:
             return ()
         mname = self.text(nm).lower()
+        if scope.type not in ("name", "qualified_name", "relative_scope", "relative_name"):
+            return self.call_receiver(scope, mname, node, args, ats)
         class_key = None
         if scope.type == "relative_scope":
             word = self.text(scope).lower()
@@ -2136,43 +2275,46 @@ class Scope:
         decl = self.eng.find_method(class_key, mname) if class_key else None
         if decl is not None:
             return self.call_project(decl, node, args, ats)
-        self.eng.unresolved_methods += 1
-        self.eng.unknown.add((self.path, node.start_byte))
-        return ()
+        return self.unknown_method(node)
+
+    def new_class(self, node):
+        """Class key of a `new Name(...)` expression, or None for other expressions and dynamic classes."""
+        if node is None or node.type != "object_creation_expression":
+            return None
+        cls = next((c for c in node.named_children
+                    if c.type in ("name", "qualified_name", "relative_scope")), None)
+        if cls is None:
+            return None
+        word = self.text(cls).lower()
+        if word in ("self", "static"):
+            return self.class_key
+        if word == "parent":
+            info = self.eng.classes.get(self.class_key)
+            return info.parent if info is not None else None
+        return self.eng.class_key(self.text(cls), self.ns, self.imports)
 
     def ev_new(self, node, st):
         args = None
-        cls = None
         for c in node.named_children:
             if c.type == "arguments":
                 args = self.args_of(c)
-            elif c.type in ("name", "qualified_name", "relative_scope") and cls is None:
-                cls = c
             elif c.type == "anonymous_class":
                 inner = [x for x in c.named_children if x.type == "arguments"]
                 if inner:
                     args = self.args_of(inner[0])
-            elif c.type not in ("comment", "arguments"):
+            elif c.type not in ("comment", "name", "qualified_name", "relative_scope"):
                 self.ev(c, st)
         args = args or []
         ats = self.ev_args(args, st)
-        if cls is not None:
-            word = self.text(cls).lower()
-            if word in ("self", "static"):
-                key = self.class_key
-            elif word == "parent":
-                info = self.eng.classes.get(self.class_key)
-                key = info.parent if info is not None else None
-            else:
-                key = self.eng.class_key(self.text(cls), self.ns, self.imports)
-            decl = self.eng.find_method(key, "__construct") if key else None
-            if decl is not None:
-                self.call_project(decl, node, args, ats)
+        key = self.new_class(node)
+        decl = self.eng.find_method(key, "__construct") if key else None
+        if decl is not None:
+            self.call_project(decl, node, args, ats)
         return ()
 
 
 def fact_sigs(t):
-    return [fact_key(f)[:4] + (tuple(sorted(f.neut)), tuple(sorted(f.weak))) for f in t]
+    return [fact_key(f)[:4] + mark_sig(f) for f in t]
 
 
 _EV = {

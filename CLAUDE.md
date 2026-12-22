@@ -140,7 +140,7 @@ justify its existence.
 
 # Parent Agent behavior
 
-1. The maximum number of allowed agents is 4 concurrent Sonnet 5.5 running at medium. 
+1. The maximum number of allowed agents is 4 concurrent Sonnet 5.6 running at medium. 
 2. If unspecified, analyze the task. If the task is a huge task, assign all 4. Create agents accordingly and do not let them 2 agents edit the same file at the same time.
 3. The parent's scope is to:
     - plan for the given task in detail
