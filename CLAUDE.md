@@ -72,6 +72,9 @@ The table below contains the categories, file paths and purpose to all files wit
 | Containers | `compose.yaml`, `compose.ai.yaml`, `compose.claude.yaml` | Reference stack, local model overlay, legacy Claude API overlay |
 | Containers | `docker/*.sh` | Toolchain install, Graphviz wrapper and service start scripts |
 | Docs | `README.md`, `AGENTS.md`, `docs/*.md`, `docs/prompts/*.md` | Client overview, engineering rules, architecture, capabilities, status, roadmap, test records, reusable prompts |
+| Docs | `docs/taint-traces-lost-findings.md` | Reason for each finding that taint engine version 4 removed on the sample plugins |
+| Docs | `docs/taint-checks-lost-findings.md` | Reason for each finding that taint engine version 5 removed on the sample plugins |
+| Docs | `docs/prompts/taint-gaps.md` | Plan for the known gaps of the taint engine: milestones A (done), B and C |
 | Docs | `docs/CLASSIC_INTERFACE.md`, `docs/images/` | Illustrated guide to the classic interface |
 | Samples | `samples/php/` | Historical PHP samples (`examples/`, `test-files/`) |
 | Samples | `samples/wordpress-plugins/` | Public plugin archives with `PROVENANCE.md` |

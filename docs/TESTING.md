@@ -578,6 +578,125 @@ Limits. Properties are per class, so a value written for one instance can appear
 
 Limits. The sample is small and is spread over plugins, so it is not a precision measurement. `entry_points.py` has its own resolver, so 315 of the 430 assumed findings show exposure `unknown`. Saved revisions keep their old findings until the owner runs the review again.
 
+## Exact traces
+
+2026-12-22. Taint engine version 4. The [plan](prompts/taint-traces.md) states the rules. The suite ran as parallel parts in separate containers. Both engines scanned the sample archives at the same time, with 6 worker processes each.
+
+| Check | Result |
+|---|---|
+| Full suite | 885 tests OK, 0 skips. 838 tests OK before the change |
+| Changed older tests | `test_literal_key_strong_update_and_nested_key` states the new key rule. The bundle fixture uses `strlen`, because `is_numeric($_GET['n'])` now protects that key |
+| Corpus | 47 files, including six new fixtures: 82 true positives, 0 false positives, 0 false negatives. Not an independent benchmark |
+| Findings on 41 sample archives | 1,576 before, 1,164 after: 439 removed, 27 new. No archive is truncated |
+| Assumed findings | 430 before, 167 after |
+| Findings present in both versions | Same IDs and same confidence. The steps now name the array key |
+| Scan time, sum over 41 archives | 446 s before, 467 s after (+5%). The maximum is 83 s (`duplicator.5.3.0`) in both versions |
+| Taint engine CPU time alone | 117 s before, 160 s after (+37%). Entry-point analysis uses most of the full scan time |
+| Larger limits | More analyses per function, or more facts, keys and effects, give identical findings |
+
+**Removed findings.** 287 are assumed, 133 medium, 18 low and 1 high. The [removed findings](taint-traces-lost-findings.md) page gives the reason for each one.
+
+**Manual review.**
+
+- The one removed finding with high confidence was false.
+- 20 of 20 random removed findings were false.
+- 2 of 20 random remaining assumed findings are real data flows. Both are the Duplicator setting `override_ajax_url`, which an administrator saves and which reaches `wp_remote_get`.
+- 18 of those 20 are false. The causes are project validators, whitelists and escaping functions that the engine does not know, arithmetic, and keys from loop variables.
+- The 27 new findings were hidden before by the limit on facts per variable. Most are low-confidence assumed findings in Kiwi Social Share. They were not reviewed one by one.
+
+| Plugin | Before | After | Assumed before, after | Removed | New | CPU seconds before, after |
+|---|---|---|---|---|---|---|
+| `ai-content-generation.1.2.5` | 21 | 21 | 0, 0 | 0 | 0 | 1.6, 1.8 |
+| `ai-content-generation.1.2.6` | 14 | 14 | 0, 0 | 0 | 0 | 2.2, 1.5 |
+| `ai-content-generation.2.1.3` | 2 | 1 | 0, 0 | 1 | 0 | 5.8, 6.5 |
+| `ajax-search-lite.4.13.1` | 6 | 6 | 0, 0 | 0 | 0 | 6.6, 8.2 |
+| `ajax-search-lite.4.13.2` | 5 | 5 | 0, 0 | 0 | 0 | 6.0, 5.9 |
+| `ajax-search-lite.4.14.10` | 35 | 31 | 24, 24 | 4 | 0 | 11.9, 12.2 |
+| `ays-chatgpt-assistant.2.7.4` | 32 | 32 | 0, 0 | 0 | 0 | 6.5, 5.8 |
+| `ays-chatgpt-assistant.2.7.5` | 10 | 10 | 0, 0 | 0 | 0 | 5.1, 4.3 |
+| `ays-chatgpt-assistant.2.8.7` | 9 | 9 | 0, 0 | 0 | 0 | 6.4, 6.2 |
+| `contact-form-query.1.9.8` | 2 | 2 | 0, 0 | 0 | 0 | 0.9, 0.8 |
+| `contact-form-x.3.1` | 2 | 2 | 0, 0 | 0 | 0 | 1.8, 2.0 |
+| `cp-polls.1.1.0` | 0 | 0 | 0, 0 | 0 | 0 | 2.1, 2.3 |
+| `duplicator.1.3.26` | 133 | 72 | 0, 0 | 63 | 2 | 14.6, 13.9 |
+| `duplicator.5.3.0` | 301 | 103 | 254, 59 | 198 | 0 | 81.7, 82.6 |
+| `easy-code-manager.10.58` | 36 | 7 | 0, 0 | 29 | 0 | 2.0, 1.7 |
+| `epoll-wp-voting.3.9` | 14 | 14 | 0, 0 | 0 | 0 | 2.1, 2.0 |
+| `hash-form.1.1.0` | 26 | 26 | 0, 0 | 0 | 0 | 4.9, 5.2 |
+| `hash-form.1.5.2` | 11 | 6 | 0, 0 | 5 | 0 | 7.0, 10.5 |
+| `kiwi-social-share.2.0.10` | 84 | 44 | 68, 40 | 64 | 24 | 7.3, 6.8 |
+| `kiwi-social-share.2.1.9.1` | 0 | 0 | 0, 0 | 0 | 0 | 1.1, 0.9 |
+| `loginizer.1.6.3` | 36 | 36 | 0, 0 | 0 | 0 | 2.0, 1.7 |
+| `paid-memberships-pro.2.9.7` | 118 | 118 | 0, 0 | 1 | 1 | 26.1, 24.4 |
+| `paid-memberships-pro.3.2.2` | 98 | 92 | 0, 0 | 6 | 0 | 30.1, 33.3 |
+| `pms-pretty-recipes.0.2.15` | 1 | 1 | 0, 0 | 0 | 0 | 4.3, 4.0 |
+| `quizably.1.2.9` | 33 | 4 | 30, 1 | 29 | 0 | 3.1, 3.3 |
+| `search-in-place.1.5.8` | 1 | 1 | 0, 0 | 0 | 0 | 0.8, 0.6 |
+| `simple-embed-code.2.6.5` | 0 | 0 | 0, 0 | 0 | 0 | 0.2, 0.1 |
+| `simple-file-list.4.2.2` | 25 | 25 | 0, 0 | 0 | 0 | 1.4, 1.6 |
+| `social-warfare.3.5.2` | 26 | 26 | 0, 0 | 0 | 0 | 4.5, 5.5 |
+| `social-warfare.4.5.6` | 6 | 6 | 0, 0 | 0 | 0 | 2.3, 3.5 |
+| `ultimate-member.2.14.3` | 131 | 128 | 2, 0 | 3 | 0 | 33.8, 39.1 |
+| `ultimate-member.2.8.2` | 24 | 22 | 2, 0 | 2 | 0 | 24.9, 31.2 |
+| `wedding-party-rsvp.8.5.20` | 27 | 25 | 0, 0 | 2 | 0 | 7.9, 10.9 |
+| `wordpress-popup.7.8.14.7` | 27 | 19 | 6, 0 | 8 | 0 | 43.5, 42.7 |
+| `wp-advanced-search.3.3.9` | 43 | 43 | 9, 9 | 0 | 0 | 3.2, 2.9 |
+| `wp-advanced-search.3.3.9.4` | 43 | 43 | 9, 9 | 0 | 0 | 2.4, 3.6 |
+| `wp-fastest-cache.1.2.1` | 107 | 99 | 9, 9 | 8 | 0 | 3.8, 3.5 |
+| `wp-gdpr-compliance.1.4.2` | 28 | 27 | 17, 16 | 1 | 0 | 1.8, 1.8 |
+| `wp-gdpr-compliance.2.0.23` | 0 | 0 | 0, 0 | 0 | 0 | 3.5, 3.9 |
+| `wp-statistics.13.0.7` | 42 | 28 | 0, 0 | 14 | 0 | 37.2, 38.0 |
+| `wp-statistics.14.17.3` | 17 | 16 | 0, 0 | 1 | 0 | 27.0, 26.4 |
+
+Limits. The samples are small, so they are not a precision measurement. Two objects of one class share their properties. A key computed at run time or taken from a loop variable is any key. Saved revisions keep their old findings until they are scanned again.
+
+## Checks, fixed keys and callbacks
+
+2026-12-22. Taint engine version 5, milestone A of the [plan](prompts/taint-gaps.md). The suite ran as parallel parts in separate containers. Both engines scanned the sample archives at the same time, with 6 worker processes each.
+
+| Check | Result |
+|---|---|
+| Full suite | 920 tests OK, 0 skips. 885 tests OK before the change |
+| New tests | 34 `CheckAndKeyTests` and one key-path test in `test_taint_engine.py`. When the first 33 `CheckAndKeyTests` ran on version 4, 28 did not pass |
+| Changed older tests | Only the engine version number |
+| Corpus | 55 files, including eight new fixtures: 91 true positives, 0 false positives, 0 false negatives. Not an independent benchmark |
+| Findings on 41 sample archives | 1,164 before, 1,115 after: 49 removed, 0 new. No archive is truncated |
+| Assumed findings | 167 before, 143 after |
+| Exposure of the assumed findings | `unknown` 93 before, 69 after. `unauthenticated` 74 in both |
+| Findings present in both versions | Same IDs, confidence and exposure. The steps changed in 9 |
+| Scan time, sum over 41 archives | 333.3 s before, 333.8 s after. The maximum is 59.2 s before and 58.4 s after (`duplicator.5.3.0`) |
+| Taint engine CPU time alone | 101.2 s before, 99.6 s after |
+
+**Removed findings.** 24 low, 22 medium and 3 high. The [removed findings](taint-checks-lost-findings.md) page gives the reason for each one.
+
+**Manual review.**
+
+- All 49 removed findings were read in the plugin source, including the 3 with high confidence. All 49 were false.
+- 25 of them pass through `array_map` with `intval` or `absint`. 24 come from a loop over a fixed list in Ajax Search Lite.
+- There are no new findings to review. No registered callback in the samples has a trace that depends on a key from its caller.
+
+| Rule | Use in the 41 sample archives |
+|---|---|
+| `array_map` with a known callback and untrusted data | 320 calls, 89 of them with a closure or arrow function |
+| Loop over a fixed list | 418 loops |
+| Project function that is a simple check | 16 functions. No finding changed because of them |
+
+| Plugin | Before | After | Assumed before, after | Seconds before, after |
+|---|---|---|---|---|
+| `ai-content-generation.2.1.3` | 1 | 0 | 0, 0 | 3.3, 3.8 |
+| `ajax-search-lite.4.14.10` | 31 | 7 | 24, 0 | 7.4, 7.0 |
+| `duplicator.5.3.0` | 103 | 97 | 59, 59 | 59.2, 58.4 |
+| `paid-memberships-pro.2.9.7` | 118 | 106 | 0, 0 | 23.7, 21.7 |
+| `paid-memberships-pro.3.2.2` | 92 | 86 | 0, 0 | 26.1, 26.8 |
+
+Limits.
+
+- A project check must have one `return` with a check that the engine knows. `preg_replace` cleaners and longer validators are still not recognized.
+- The engine does not know a callback in a variable, a callback on an object of unknown class, or a method such as `$loader->add_action()`.
+- A loop variable that the function writes in a second place, such as a second loop, is any key.
+- The samples do not show an effect of the callback rule. Only the unit tests and the corpus cover it.
+- Saved revisions keep their old findings until they are scanned again.
+
 ## Claude Opus and findings summary
 
 Verified 2026-12-15 in the Docker image (`codevisor:summary`, Python 3.11, PHP 8.2) with simulated brokers and one live run through the rebuilt Compose stack.

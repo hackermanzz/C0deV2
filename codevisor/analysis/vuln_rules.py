@@ -125,6 +125,10 @@ FUNCTION_SINKS = {
     # open redirect
     "wp_redirect": (("open_redirect", (0,)),),
 }
+# Sinks that use the elements of an array argument (a callable array, a command array, printed arrays).
+ARRAY_SINKS = frozenset({
+    "call_user_func", "call_user_func_array", "proc_open", "vprintf", "print_r", "var_export",
+})
 # Names the engine evaluates with extra conditions (literal flags, prefixes...).
 SPECIAL_SINKS = frozenset({
     "print_r", "var_export", "preg_replace", "curl_setopt", "header",
@@ -262,6 +266,26 @@ _pass("substr_replace array_combine", (0, 1))
 _pass("sprintf vsprintf implode join array_merge array_replace wp_parse_args", None)
 _pass("array_map", ("from", 1))
 
+# What a function does with the array keys of its arguments. The other passthrough functions keep them.
+ANY_KEY_FUNCTIONS = frozenset({"array_values", "array_slice", "array_map", "array_reverse"})
+RENUMBER_FUNCTIONS = frozenset({"array_merge", "wp_parse_args"})  # string keys stay, integer keys change
+# The result is one element, or a text made of the elements.
+ELEMENT_FUNCTIONS = frozenset({
+    "implode", "join", "sprintf", "vsprintf", "current", "reset", "end", "array_pop", "array_shift",
+})
+# Every element becomes part of one text or becomes a key.
+COLLAPSE_FUNCTIONS = frozenset({"array_flip", "array_combine"})
+# Functions that give the elements of argument 0 new keys in place.
+ARRAY_REINDEX = frozenset({
+    "array_shift", "array_unshift", "array_splice", "array_multisort", "sort", "rsort", "usort", "shuffle",
+})
+
+# Other functions that change an array argument in place.
+ARRAY_CHANGES = frozenset({
+    "array_pop", "array_walk", "array_walk_recursive", "asort", "arsort", "ksort", "krsort", "uasort", "uksort",
+    "natsort", "natcasesort",
+})
+
 # Functions that write tainted data into a by-reference argument:
 # name -> (target argument, source argument)
 OUT_PARAMS = {
@@ -288,9 +312,22 @@ GUARD_FILTERS = frozenset({
     "filter_validate_boolean", "filter_validate_ip",
 })
 
+# Flags of filter_var() that keep `false` as the result for a rejected value.
+FILTER_FLAGS = re.compile(r"(?i)\s*\\?FILTER_FLAG_\w+(?:\s*\|\s*\\?FILTER_FLAG_\w+)*\s*\Z")
+
+# WordPress functions that register a callback -> position of the callback, or of the array that holds it.
+CALLBACK_ARGUMENTS = {
+    "add_action": 1, "add_filter": 1, "add_shortcode": 1, "register_rest_route": 2,
+    "add_menu_page": 4, "add_submenu_page": 5,
+}
+# Array keys that hold a callback in the options of register_rest_route().
+CALLBACK_KEYS = frozenset({"callback", "permission_callback", "validate_callback", "sanitize_callback"})
+
 LIMITATIONS = (
-    "Taint is tracked per variable; array elements and object properties are merged "
-    "into their container. Properties of $this and self::/static:: are summarised per "
+    "Taint is tracked per array key. Literal strings, literal integers and class constants are exact "
+    "keys, up to 3 levels deep. A loop variable over a fixed list of at most 16 literals is exact too. "
+    "Every other key counts as any key of the array.",
+    "Properties of $this and self::/static:: are summarised per "
     "class (may-analysis, not per instance) and shared with subclasses; properties of "
     "other objects ($obj->p, $this->other->p) are not followed.",
     "Calls to unknown non-project functions do not propagate taint (precision first).",
@@ -299,9 +336,10 @@ LIMITATIONS = (
     "have low confidence and name the assumed target. A call with more than 3 candidates "
     "is not followed.",
     "Path conditions are only recognised for simple type, in_array and literal "
-    "comparison guards; other validation is not evaluated.",
-    "Dynamic features (variable variables, callbacks held in strings or arrays, "
-    "dynamic includes of project files, hooks) are not followed.",
+    "comparison guards of a variable or of a literal array key, and for project functions that only "
+    "return such a guard; other validation is not evaluated.",
+    "Dynamic features (variable variables, callbacks other than those of array_map, "
+    "dynamic includes of project files, values passed through hooks) are not followed.",
     "Sanitizer effectiveness is context-insensitive (for example esc_html used "
     "inside a script or attribute context).",
 )

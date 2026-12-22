@@ -7,7 +7,9 @@ import json
 import unittest
 
 from codevisor.analysis import taint_engine
-from codevisor.analysis.taint_engine import scan_project
+from codevisor.analysis.taint_engine import ANY, PARAM_KEY, scan_project
+
+P0, P1 = PARAM_KEY + "0", PARAM_KEY + "1"  # the keys that a caller gives in its parameters 0 and 1
 
 
 def scan(files, **kwargs):
@@ -830,7 +832,7 @@ class Q {
 
     def test_engine_version_and_limitations(self):
         report, _ = scan("<?php\n")
-        self.assertEqual(report["engine_version"], 3)
+        self.assertEqual(report["engine_version"], 5)
         self.assertEqual(report["coverage"]["property_flows"], 0)
         self.assertFalse(any("only followed inside one method" in x for x in report["limitations"]))
 
@@ -976,11 +978,13 @@ class GlobalsKeyTests(unittest.TestCase):
     def test_dynamic_key_write_taints_every_key(self):
         self.assertEqual(len(self.inclusions("$GLOBALS[$k] = $_GET['x'];\ninclude $GLOBALS['a'];")), 1)
 
-    def test_literal_key_strong_update_and_element_join(self):
+    def test_literal_key_strong_update_and_nested_key(self):
         self.assertEqual(self.inclusions(
             "$GLOBALS['a'] = $_GET['x'];\n$GLOBALS['a'] = 'safe';\ninclude $GLOBALS['a'];"), [])
+        self.assertEqual(self.inclusions(
+            "$GLOBALS['a']['b'] = $_GET['x'];\ninclude $GLOBALS['a']['c'];"), [])
         self.assertEqual(len(self.inclusions(
-            "$GLOBALS['a']['b'] = $_GET['x'];\ninclude $GLOBALS['a']['c'];")), 1)
+            "$GLOBALS['a']['b'] = $_GET['x'];\ninclude $GLOBALS['a']['b'];")), 1)
 
 
 class SqlEscapeContextTests(unittest.TestCase):
@@ -1105,6 +1109,594 @@ class FetchedContentTests(unittest.TestCase):
     def test_call_in_leading_position_is_not_evaluated_for_content(self):
         self.assertEqual(self.found("echo file_get_contents(trim($_GET['f']) . '/x');"),
                          ["php.path_traversal.file_get_contents"])
+
+
+class KeyPathFunctionTests(unittest.TestCase):
+    """The pure key-path functions that every read, write and call uses."""
+
+    @staticmethod
+    def fact(param=None, **fields):
+        origin = taint_engine.Origin("a.php", (0, 1, 1, 1), "param", "$x", "high", param, False)
+        return taint_engine.Fact(origin, (), frozenset(), frozenset(), (), False)._replace(**fields)
+
+    def path(self, f):
+        return None if f is None else (f.at, set(f.minus), set(f.when), f.read)
+
+    def test_select_matches_the_stored_key(self):
+        stored = self.fact(at=("a", "b"))
+        self.assertEqual(self.path(taint_engine.select(stored, "a")), (("b",), set(), set(), ()))
+        self.assertIsNone(taint_engine.select(stored, "x"))
+        for f, key in ((stored, ANY), (self.fact(at=(ANY, "b")), "x")):
+            self.assertEqual(taint_engine.select(f, key).at, ("b",))
+
+    def test_select_from_a_fully_untrusted_value(self):
+        whole = self.fact(minus=frozenset({("id",), ("a", "b")}))
+        self.assertIsNone(taint_engine.select(whole, "id"))
+        self.assertEqual(self.path(taint_engine.select(whole, "a")), ((), {("b",)}, set(), ()))
+        self.assertEqual(self.path(taint_engine.select(whole, ANY)), ((), set(), set(), ()))
+
+    def test_select_records_the_part_of_a_parameter(self):
+        f = self.fact(param=0)
+        for key in "abcd":
+            f = taint_engine.select(f, key)
+        self.assertEqual(f.read, ("a", "b", "c"))  # cut at MAX_KEY_DEPTH
+
+    def test_select_with_a_key_symbol_adds_a_condition(self):
+        f = taint_engine.select(self.fact(at=("a",)), P0)
+        self.assertEqual(self.path(f), ((), set(), {(P0, "a")}, ()))
+        self.assertIsNone(taint_engine.select(f._replace(at=("b",)), P0))
+        self.assertEqual(taint_engine.place(f, P0).at, ("a",))  # the condition fixes the key
+
+    def test_place_cuts_a_deep_path(self):
+        f = self.fact(minus=frozenset({("x",)}))
+        for key in "cba":
+            f = taint_engine.place(f, key)
+        self.assertEqual(self.path(f), (("a", "b", "c"), {("x",)}, set(), ()))
+        f = taint_engine.place(f, "z")
+        self.assertEqual(self.path(f), (("z", "a", "b"), set(), set(), ()))
+
+    def test_without_removes_or_records_the_path(self):
+        self.assertIsNone(taint_engine.without(self.fact(at=("a", "b")), ("a",)))
+        self.assertEqual(taint_engine.without(self.fact(at=("a",)), ("a", "b")).minus, {("b",)})
+        for f in (self.fact(at=("x",)), self.fact(at=(ANY,))):
+            self.assertIs(taint_engine.without(f, ("a",)), f)
+
+    def test_follow_compares_the_argument_with_the_used_part(self):
+        def follow(f, used, key=ANY):
+            path = taint_engine.follow(f, used, lambda index: key)
+            return None if path is None else (path["at"], set(path["minus"]), set(path["when"]), path["read"])
+        used = self.fact(param=0, read=("k",))
+        self.assertIsNone(follow(self.fact(at=("x",)), used))
+        self.assertEqual(follow(self.fact(at=("k", "z")), used), (("z",), set(), set(), ()))
+        self.assertEqual(follow(self.fact(), used), ((), set(), set(), ()))
+        self.assertIsNone(follow(self.fact(minus=frozenset({("k",)})), used))
+        self.assertEqual(follow(self.fact(param=1, read=("p",)), used)[3], ("p", "k"))
+        by_key = self.fact(param=0, read=(P0,))
+        self.assertIsNone(follow(self.fact(at=("k",)), by_key, "x"))
+        self.assertEqual(follow(self.fact(at=("k",)), by_key, "k"), ((), set(), set(), ()))
+        self.assertEqual(follow(self.fact(at=("k",)), by_key, P1), ((), set(), {(P1, "k")}, ()))
+        replaced = self.fact(param=0, minus=frozenset({("id",)}))
+        self.assertIsNone(follow(self.fact(at=("id",)), replaced))
+        self.assertEqual(follow(self.fact(), replaced), ((), {("id",)}, set(), ()))
+
+    def test_covers_never_hides_a_wider_trace(self):
+        whole, key = self.fact(), self.fact(at=("a",))
+        self.assertTrue(taint_engine.covers(whole, key))
+        self.assertFalse(taint_engine.covers(key, whole))
+        self.assertTrue(taint_engine.covers(self.fact(at=(ANY,)), key))
+        self.assertFalse(taint_engine.covers(self.fact(minus=frozenset({("a",)})), key))
+        self.assertFalse(taint_engine.covers(self.fact(when=frozenset({(P0, "a")})), whole))
+        self.assertFalse(taint_engine.covers(self.fact(assumed=frozenset({"f"})), key))
+        self.assertFalse(taint_engine.covers(self.fact(param=0), self.fact(param=0, at=("a",))))
+
+
+    def test_keys_mark_is_separate_from_the_elements(self):
+        KEYS = taint_engine.KEYS
+        keys = self.fact(at=(KEYS,))
+        for key in ("a", ANY, P0):
+            self.assertIsNone(taint_engine.select(keys, key))
+        self.assertIsNone(taint_engine.select(self.fact(at=(ANY,)), KEYS))
+        self.assertEqual(taint_engine.select(keys, KEYS).at, ())
+        self.assertEqual(self.path(taint_engine.select(self.fact(minus=frozenset({("a",)})), KEYS)), ((), set(), set(), ()))
+        self.assertEqual(taint_engine.select(self.fact(param=0), KEYS).read, (KEYS,))
+        self.assertEqual(taint_engine.widen(self.fact(param=0, at=("a", KEYS), read=("b", KEYS)))[-4::3], ((ANY, KEYS), (ANY, KEYS)))
+        self.assertFalse(taint_engine.covers(self.fact(at=(ANY,)), keys))
+        self.assertTrue(taint_engine.covers(self.fact(), keys))
+
+
+class TraceTests(unittest.TestCase):
+    """Each case pairs a trace that reaches a sink with another value of the same name that does not."""
+
+    def lines(self, code):
+        report, _ = scan("<?php\n" + code + "\n")
+        return sorted({f["sink"]["span"]["start_line"] for f in report["findings"]}), report
+
+    def check(self, code):
+        """Findings must be exactly on the lines that the snippet marks with `// hit`."""
+        expected = [i for i, line in enumerate(code.split("\n"), start=2) if "// hit" in line]
+        found, report = self.lines(code)
+        self.assertEqual(found, expected, code)
+        return report
+
+    def test_example_of_the_goal(self):
+        self.check("$args['login'] = $_COOKIE['c'];\n$args['mode'] = 'profile';\n"
+                   "echo $args['login']; // hit\necho $args['mode'];")
+        report, _ = scan("<?php\nfunction show($label, $v) { echo $label, $v; }\n"
+                         "show('title', $_GET['a']);\nshow('title', esc_html($_GET['b']));\n")
+        self.assertEqual([f["source"]["label"] for f in report["findings"]], ["$_GET['a']"])
+
+    def test_steps_name_the_key(self):
+        _, report = self.lines("$args['login'] = $_COOKIE['c'];\necho $args['login'];")
+        reasons = [s["reason"] for s in report["findings"][0]["steps"]]
+        self.assertIn("stored into $args['login']", reasons)
+        self.assertIn("read from $args['login']", reasons)
+
+    def test_key_forms(self):
+        self.check("class K { const A = 'a'; const B = 'b';\n"
+                   "function f() { $x[self::A] = $_GET['v'];\necho $x['a']; // hit\necho $x[static::B];\n} }\n"
+                   "$y[K::A] = $_GET['v'];\necho $y[\"a\"]; // hit\necho $y[K::B];\n"
+                   "$z[5] = $_GET['v'];\necho $z['5']; // hit\necho $z['05'];\necho $z[0x5]; // hit\necho $z[-5];")
+
+    def test_overridden_late_static_constant_is_any_key(self):
+        self.check("class P { const K = 'a';\nfunction f($x) { $x['b'] = $_GET['v'];\n"
+                   "echo $x[static::K]; // hit\necho $x[self::K];\n} }\nclass C extends P { const K = 'b'; }")
+
+    def test_nested_keys(self):
+        self.check("$a['x']['y'] = $_GET['v'];\n$b = $a['x'];\necho $b['y']; // hit\necho $b['z'];\necho $a['w']['y'];\n"
+                   "$a['x'] = array('y' => 'safe');\necho $a['x']['y'];")
+
+    def test_keys_in_strings(self):
+        self.check("$a['k'] = $_GET['v'];\necho \"$a[k]\"; // hit\necho \"$a[j]\";\necho \"{$a['k']}\"; // hit\necho \"{$a['j']}\";")
+
+    def test_array_literal_and_spread(self):
+        self.check("$a = ['k' => $_GET['v'], 'j' => 'x', 'y'];\necho $a['k']; // hit\necho $a['j'];\necho $a[0];\n"
+                   "$b = [7 => 'x', $_GET['v']];\necho $b[8]; // hit\necho $b[7];\n"
+                   "$c = ['z', ...$a];\necho $c['k']; // hit\necho $c['j'];\n"
+                   "$d = ['x', ...[$_GET['v']]];\necho $d[1]; // hit")
+
+    def test_sanitized_write_to_one_request_key(self):
+        self.check("$_POST['id'] = intval($_POST['id']);\necho $_POST['id'];\necho $_POST['name']; // hit\n"
+                   "$d = $_POST;\necho $d['id'];\necho $d['name']; // hit")
+        self.check("$d = $_POST;\n$d['id'] = intval($d['id']);\necho $d['id'];\necho $d['name']; // hit\n"
+                   "foreach ($d as $v) { echo $v; } // hit")
+
+    def test_request_key_written_on_one_branch_stays_untrusted(self):
+        self.check("if ($c) { $_POST['id'] = 1; }\necho $_POST['id']; // hit")
+
+    def test_changed_request_value_keeps_the_read_as_source(self):
+        _, report = self.lines("$_POST['a'] = trim(esc_sql($_POST['a']));\necho $_POST['a'];")
+        (f,) = report["findings"]
+        self.assertEqual(f["source"]["span"]["start_line"], 3)
+        self.assertEqual([s["name"] for s in f["sanitizers"]], ["esc_sql"])
+
+    def test_write_from_an_unknown_function_is_no_proof(self):
+        self.check("$_GET['p'] = some_filter($_GET['p']);\necho $_GET['p']; // hit\n"
+                   "$d = $_GET;\n$x = some_filter($d['q']);\n$d['q'] = $x . '/';\necho $d['q']; // hit\necho $x;")
+
+    def test_check_of_one_key(self):
+        self.check("$d = $_POST;\nif (in_array($d['m'], ['a', 'b'], true)) {\necho $d['m'];\necho $d['n']; // hit\n}\n"
+                   "echo $d['m']; // hit\nif (!is_numeric($d['i'])) { die('x'); }\necho $d['i'];\n"
+                   "if ($_GET['t'] === 'all') { echo $_GET['t']; }\necho $_GET['t']; // hit")
+
+    def test_check_of_one_key_inside_a_callee(self):
+        self.check("function f($d) {\nif (!in_array($d['m'], ['a'])) { return; }\necho $d['m'];\necho $d['n']; // hit\n}\n"
+                   "f($_POST);")
+
+    def test_unset_of_one_key(self):
+        self.check("$d = $_POST;\nunset($d['a']);\necho $d['a'];\necho $d['b']; // hit\nunset($d[$k]);\necho $d['b']; // hit")
+
+    def test_foreach_value_and_key(self):
+        self.check("$a = ['x' => $_GET['v']];\nforeach ($a as $k => $v) {\necho $k;\necho $v; // hit\n}\n"
+                   "foreach ($_POST as $k => $v) {\necho $k; // hit\n}\n"
+                   "$rows[] = ['id' => 1, 'name' => $_GET['n']];\nforeach ($rows as ['id' => $i, 'name' => $n]) {\n"
+                   "echo $i;\necho $n; // hit\n}")
+
+    def test_list_with_keys_and_positions(self):
+        self.check("$a = ['p' => $_GET['v'], 'q' => 'x'];\nlist('p' => $p, 'q' => $q) = $a;\necho $p; // hit\necho $q;\n"
+                   "[, $r, [$s]] = ['x', 'y', [$_GET['w']]];\necho $r;\necho $s; // hit")
+
+    def test_unresolved_key_keeps_the_finding(self):
+        self.check("$a[$k] = $_GET['v'];\necho $a['x']; // hit\n$b['x'] = $_GET['v'];\necho $b[$k]; // hit\n"
+                   "$a['x'] = 'safe';\necho $a['x']; // hit\n$c[] = $_GET['v'];\necho $c[3]; // hit\n"
+                   "$e[f()] = $_GET['v'];\necho $e[g()]; // hit")
+
+    def test_argument_with_another_key(self):
+        self.check("function f($d) {\necho $d['a']; // hit\necho $d['b'];\n}\nf(['a' => $_GET['v'], 'b' => 'x']);")
+        self.check("function f($d) {\necho $d['b'];\n}\nf(['a' => $_GET['v'], 'b' => 'x']);")
+        self.check("function g($d) {\necho $d['n']['a']; // hit\necho $d['n']['b'];\n}\n"
+                   "function f($d) { g(['n' => $d['m'], 'o' => $d]); }\nf(['m' => ['a' => $_GET['v']], 'n' => ['b' => $_GET['w']]]);")
+
+    def test_variadic_and_spread_arguments(self):
+        self.check("function f($x, ...$r) {\necho $x;\necho $r[1]['k']; // hit\necho $r[0];\n}\nf('a', 'b', ['k' => $_GET['v']]);")
+        self.check("function f($x, $y) {\necho $y; // hit\n}\nf(...['a', $_GET['v']]);")
+
+    def test_return_value_with_another_key(self):
+        self.check("function f($v) { return ['a' => $v, 'b' => 'x', 'c' => $_GET['c']]; }\n$r = f($_GET['v']);\n"
+                   "echo $r['a']; // hit\necho $r['b'];\necho $r['c']; // hit\n$s = f('x');\necho $s['a'];")
+
+    def test_property_and_static_property(self):
+        self.check("class C {\nfunction w() { $this->d['a'] = $_GET['v']; self::$s['a'] = $_GET['v']; }\nfunction r() {\n"
+                   "echo $this->d['a']; // hit\necho $this->d['b'];\necho self::$s['a']; // hit\necho static::$s['b'];\n"
+                   "foreach ($this->d as $x) { echo $x; } // hit\n} }")
+
+    def test_local_write_to_a_property_key_keeps_the_other_class_facts(self):
+        self.check("class C {\nfunction w() { $this->d = $_POST; }\nfunction r() {\n$this->d['a'] = 'safe';\n"
+                   "echo $this->d['a'];\necho $this->d['b']; // hit\n}\nfunction s() {\n"
+                   "if ($c) { $this->d['a'] = 'safe'; }\necho $this->d['a']; // hit\n} }")
+
+    STORE = ("class S {\nstatic function set($key, $val) { self::$v[$key] = $val; }\n"
+             "static function get($key) { return self::$v[$key]; }\n"
+             "static function put($k, $x) { self::set($k, $x); }\nstatic function load($k) { return self::get($k); }\n}\n")
+
+    def test_key_given_as_an_argument(self):
+        self.check(self.STORE + "S::set('a', $_GET['x']);\nS::set('b', 'safe');\necho S::get('a'); // hit\necho S::get('b');\n"
+                                "echo S::get($unknown); // hit")
+
+    def test_key_given_through_a_wrapper(self):
+        self.check(self.STORE + "S::put('a', $_GET['x']);\necho S::load('a'); // hit\necho S::load('b');\n"
+                                "echo S::load(f()); // hit")
+
+    def test_unknown_key_on_the_store_side(self):
+        self.check(self.STORE + "S::set(f(), $_GET['x']);\necho S::get('b'); // hit")
+
+    def test_default_key_of_the_parameter(self):
+        self.check("class S {\nfunction w() { $this->v['a'] = $_GET['x']; }\nfunction get($key = 'a') { return $this->v[$key]; }\n"
+                   "function r() {\necho $this->get(); // hit\necho $this->get('b');\n} }")
+
+    def test_changed_key_parameter_is_any_key(self):
+        self.check("function get($key) { $key = f($key); $a['a'] = $_GET['x']; return $a[$key]; }\necho get('b'); // hit")
+
+    def test_value_put_back_under_the_same_unknown_key_does_not_move(self):
+        renew = "static function renew($f) { $n = 'p_' . $f; $t = self::get($n); self::set($n, $t); }\n"
+        self.check(self.STORE.replace("class S {\n", "class S {\n" + renew) +
+                   "S::set('a', $_GET['x']);\nS::renew($q);\necho S::get('a'); // hit\necho S::get('b');")
+        move = "static function move($f) { $n = f($f); $m = g($f); self::set($m, self::get($n)); }\n"
+        self.check(self.STORE.replace("class S {\n", "class S {\n" + move) +
+                   "S::set('a', $_GET['x']);\nS::move($q);\necho S::get('b'); // hit")
+        self.check("$a['x'] = $_GET['v'];\nforeach (['x', 'y'] as $k) {\n$t .= $a[$k];\n$b[$k] = $t;\n}\necho $b['y']; // hit")
+
+    def test_condition_on_a_sink_inside_the_callee(self):
+        lib = "function show($key) {\n$a['x'] = $_GET['v'];\necho $a[$key]; %s\n}\n"
+        for call, hit in (("show('x');", True), ("show('y');", False), ("show($k);", True), ("", True),
+                          ("function w($q) { show($q); }\nw('y');", False),
+                          ("function w($q) { show($q); }\nw('x');", True),
+                          ("function w($q) { show($q); }", True)):
+            self.check(lib % ("// hit" if hit else "") + call)
+
+    def test_two_calls_with_one_sanitized(self):
+        report, _ = scan("<?php\nfunction f($d) { echo $d['a']; }\nf(['a' => $_GET['x']]);\nf(['a' => esc_html($_GET['y'])]);\n"
+                         "f(['b' => $_GET['z']]);\n")
+        self.assertEqual([f["source"]["label"] for f in report["findings"]], ["$_GET['x']"])
+
+    def test_text_of_an_array_is_no_flow(self):
+        self.check("$a = ['x', 'k' => $_GET['v']];\necho $a;\necho 'v' . $a;\necho \"$a\";\necho implode(',', $a); // hit\n"
+                   "echo vsprintf('%s %s', $a); // hit\necho current($a); // hit\nprint_r($a); // hit\n"
+                   "echo print_r($a, true); // hit\ncall_user_func([$this, $_GET['m']]); // hit")
+
+    def test_functions_that_move_keys(self):
+        self.check("$a = ['k' => $_GET['v'], 'j' => 'x'];\n$m = array_merge(['z' => 1], $a);\necho $m['k']; // hit\necho $m['j'];\n"
+                   "$n = array_merge(['z'], [$_GET['v']]);\necho $n[1]; // hit\n$o = array_values($a);\necho $o[0]; // hit\n"
+                   "$p = array_column([$a], 'k');\necho $p[0]; // hit\n$q = array_column([$a], 'j');\necho $q[0];\n"
+                   "foreach (array_keys($a) as $k) { echo $k; }\nforeach (array_flip($a) as $k => $v) { echo $k; } // hit\n"
+                   "$r = ['x', $_GET['v']];\narray_shift($r);\necho $r[0]; // hit\n"
+                   "$s = [];\narray_push($s, 'x', $_GET['v']);\necho $s[1]; // hit\narray_push($s, 'y');\necho $s[1]; // hit")
+
+    def test_object_fields_are_keys(self):
+        self.check("$o = (object) ['a' => $_GET['v'], 'b' => 'x'];\necho $o->a; // hit\necho $o->b;\n"
+                   "$j = json_decode($_POST['j']);\necho $j->any; // hit")
+
+    def test_deep_paths_and_many_keys_keep_the_finding(self):
+        self.check("$a['1']['2']['3']['4']['5'] = $_GET['v'];\necho $a['1']['2']['3']['4']['5']; // hit\necho $a['1']['2']['x'];")
+        self.check("function f($d) {\necho $d['1']['2']['3']['4']; // hit\n}\n$a['1']['2']['3']['4'] = $_GET['v'];\nf($a);")
+        count = taint_engine.MAX_PARTS + 20
+        writes = "".join("$a['k%d'] = $_GET['v%d'];\n" % (i, i) for i in range(count))
+        self.check(writes + "\n".join("echo $a['k%d']; // hit" % i for i in range(count)))
+        reads = "".join("echo $d['k%d'];\n" % i for i in range(count))
+        for i in range(count):
+            found, _ = self.lines("function f($d) {\n" + reads + "}\nf(['k%d' => $_GET['v']]);" % i)
+            self.assertIn(i + 3, found)
+
+    def test_assumed_call_with_keys(self):
+        report, _ = scan("<?php\nclass K { function show($d) { echo $d['a']; echo $d['b']; } }\n"
+                         "$o->show(['a' => $_GET['v'], 'c' => $_GET['w']]);\n")
+        (f,) = report["findings"]
+        self.assertEqual((f["confidence"], f["source"]["label"]), ("low", "$_GET['v']"))
+        self.assertIn("K::show()", assumptions(f)[0])
+
+    def test_uncalled_and_unfollowed_callers_can_choose_any_key(self):
+        files = {"%d.php" % i: "<?php\nclass C%d { function show($k) { $a['x'] = $_GET['v%d']; echo $a[$k]; } }\n" % (i, i)
+                 for i in range(4)}
+        report, _ = scan({**files, "use.php": "<?php\n$o->show('y');\n(new C0())->show('y');\n"})
+        self.assertEqual(len(report["findings"]), 4)  # more candidates than MAX_CANDIDATES: not followed
+
+    def test_loop_that_nests_an_array_terminates(self):
+        self.check("$a = $_GET['v'];\nwhile ($c) { $a = ['n' => $a]; }\necho $a['n']; // hit\necho $a['m'];".replace(
+            "echo $a['m'];", "echo $a['m']; // hit"))
+        report, _ = scan("<?php\nfunction w($v) { foreach ($v as $k => $x) { $v[$k] = w($x); } return $v; }\n"
+                         "$r = w($_POST);\necho $r['a'];\n")
+        self.assertEqual(len(report["findings"]), 1)
+
+    def test_property_outside_a_class_is_not_a_finding(self):
+        self.check("$this->x['a'] = 'b';\nif ($c) { $this->x['c'] = 'd'; }\necho $this->x['e'];")
+
+    def test_file_order_does_not_change_the_output(self):
+        files = {
+            "a.php": "<?php\n" + self.STORE,
+            "b.php": "<?php\nS::set('a', $_GET['x']);\nS::put('b', esc_sql($_GET['y']));\n",
+            "c.php": "<?php\nfunction t($d) { echo $d['p'], S::load('b'); return ['r' => $d]; }\n",
+            "d.php": "<?php\n$q = t(['p' => S::get('a'), 'o' => $_POST]);\necho $q['r']['o']['z'];\necho $q['s'];\n",
+        }
+        first, _ = scan(files)
+        second, _ = scan(dict(reversed(list(files.items()))))
+        self.assertEqual(len(first["findings"]), 3)
+        self.assertEqual(json.dumps(first, sort_keys=True), json.dumps(second, sort_keys=True))
+
+
+class CheckAndKeyTests(unittest.TestCase):
+    """Callbacks, fixed lists, project checks and hook callbacks (engine version 5)."""
+
+    def lines(self, code):
+        report, _ = scan("<?php\n" + code + "\n")
+        return sorted({f["sink"]["span"]["start_line"] for f in report["findings"]}), report
+
+    def check(self, code):
+        """Findings must be exactly on the lines that the snippet marks with `// hit`."""
+        expected = [i for i, line in enumerate(code.split("\n"), start=2) if "// hit" in line]
+        found, report = self.lines(code)
+        self.assertEqual(found, expected, code)
+        return report
+
+    SQL = "$wpdb->query('SELECT * FROM t WHERE id IN (' . implode(',', %s) . ')');"
+
+    # ---------------------------------------------------------------- array_map
+    def test_array_map_with_a_known_sanitizer(self):
+        for callback in ("'intval'", "\"absint\"", "'\\\\IntVal'", "'is_numeric'"):
+            self.check(self.SQL % ("array_map(%s, $_POST['ids'])" % callback))
+        self.check("$wpdb->query('SELECT ' . array_map('intval', $_POST['ids']));")
+
+    def test_array_map_sanitizer_keeps_its_classes(self):
+        _, report = self.lines(self.SQL % "array_map('esc_html', $_POST['ids'])")
+        (f,) = report["findings"]
+        self.assertEqual((f["class"], f["confidence"]), ("sqli", "high"))
+        self.assertEqual([(s["name"], s["effect"]) for s in f["sanitizers"]], [("esc_html", "neutralizes_other_class")])
+        self.check("echo implode(',', array_map('esc_html', $_POST['ids']));")
+        _, report = self.lines("$wpdb->query(\"SELECT * FROM t WHERE a IN ('\" . implode(\"','\", array_map('addslashes', $_GET['v'])) . \"')\");")
+        self.assertEqual([f["confidence"] for f in report["findings"]], ["low"])
+
+    def test_array_map_esc_sql_depends_on_the_quotes(self):
+        self.check("$v = array_map('esc_sql', $_GET['v']);\n"
+                   "$wpdb->query(\"SELECT * FROM t WHERE a IN ('\" . implode(\"','\", $v) . \"')\");\n"
+                   "$wpdb->query('SELECT * FROM t WHERE a IN (' . implode(',', $v) . ')'); // hit")
+
+    def test_array_map_with_a_closure(self):
+        for callback in ("function($v){ return intval($v); }", "static function($v){ $v = trim($v); return (int) $v; }",
+                         "fn($v) => intval($v)", "function($v){ return ['a' => 1]; }"):
+            self.check(self.SQL % ("array_map(%s, $_POST['ids'])" % callback))
+        for callback in ("function($v){ return trim($v); }", "fn($v) => trim($v)",
+                         "function($v){ if ($v) { return $v; } return 0; }",
+                         "function($v){ return some_unknown_function($v); }",
+                         "function(){ return func_get_arg(0); }", "function(...$a){ return $a[0]; }"):
+            self.check(self.SQL % ("array_map(%s, $_POST['ids'])" % callback) + " // hit")
+
+    def test_array_map_closure_reports_a_sink_in_its_body(self):
+        self.check("array_map(function($v){\necho $v; // hit\necho intval($v);\n}, $_GET['v']);")
+
+    def test_array_map_closure_uses_captured_values(self):
+        self.check("$p = $_GET['p'];\n$q = array_map(function($v) use ($p) { return $p . intval($v); }, [1, 2]);\necho $q[0]; // hit\n"
+                   "$r = array_map(function($v) { return $p . intval($v); }, [1, 2]);\necho $r[0];\n"
+                   "$s = array_map(fn($v) => $p . $v, [1, 2]);\necho $s[0]; // hit")
+
+    def test_array_map_closure_in_a_called_function(self):
+        self.check("function f($ids) {\necho implode(',', array_map(function($v){ return trim($v); }, $ids)); // hit\n"
+                   "echo implode(',', array_map(function($v){ return absint($v); }, $ids));\n}\nf($_GET['ids']);")
+
+    def test_array_map_with_a_project_function(self):
+        lib = "function num($v) { return intval($v); }\nfunction raw($v) { return trim($v); }\n" \
+              "class K { static function num($v) { return intval($v); }\nstatic function raw($v) { return $v; }\nfunction f() {\n%s\n} }\n"
+        for callback, hit in (("'num'", False), ("'raw'", True), ("'K::num'", False), ("'K::raw'", True),
+                              ("array('K', 'num')", False), ("array(__CLASS__, 'num')", False), ("array(&$this, 'raw')", True)):
+            self.check(lib % (self.SQL % ("array_map(%s, $_POST['ids'])" % callback) + (" // hit" if hit else "")))
+
+    def test_array_map_with_an_unknown_callback_keeps_the_finding(self):
+        for callback in ("$f", "null", "'some_unknown_function'", "'trim'", "[$obj, 'intval']", "'Other::is_ok'"):
+            self.check(self.SQL % ("array_map(%s, $_POST['ids'])" % callback) + " // hit")
+
+    def test_array_map_keeps_the_keys_of_one_array(self):
+        self.check("foreach (array_map('intval', $_POST['ids']) as $k => $v) {\necho $k; // hit\necho $v;\n}\n"
+                   "$a = array_map('intval', $_POST);\necho $a['x'];\necho $a;\nforeach (array_keys($a) as $k) { echo $k; } // hit\n"
+                   "print_r($a); // hit\n$b = array_map(function($v){ return 1; }, $_GET);\nforeach ($b as $k => $v) { echo $k; } // hit\n"
+                   "foreach (array_flip($b) as $v) { echo $v; } // hit\n"
+                   "$c = array_map('esc_html', ['a' => $_GET['x'], 'b' => 'y']);\nforeach ($c as $k => $v) { echo $k; }\n"
+                   "$wpdb->query($c['a']); // hit\n$wpdb->query($c['b']);")
+
+    def test_array_map_keys_pass_through_functions_and_properties(self):
+        self.check("function show($d) {\nforeach ($d as $k => $v) {\necho $k; // hit\necho $v;\n}\n}\nshow(array_map('intval', $_POST));")
+        self.check("function show($d) {\nforeach ($d as $k => $v) {\necho $k;\necho $v; // hit\n}\n}\nshow(['a' => $_POST['a']]);")
+        self.check("function ints($d) { return array_map('absint', $d); }\n$r = ints($_GET);\necho $r['a'];\n"
+                   "foreach ($r as $k => $v) { echo $k; } // hit")
+        self.check("class C {\nfunction w() { $this->d['m'] = array_map('intval', $_POST); }\nfunction r() {\n"
+                   "foreach ($this->d['m'] as $k => $v) {\necho $k; // hit\necho $v;\n} } }")
+
+    def test_array_map_with_several_arrays(self):
+        self.check("$r = array_map(function($a, $b){ return intval($a) . $b; }, $_GET['a'], ['x']);\necho $r[0];\n"
+                   "$s = array_map(function($a, $b){ return intval($a) . $b; }, ['x'], $_GET['b']);\necho $s[0]; // hit\n"
+                   "function second($a, $b) { return $b; }\n$t = array_map('second', $_GET['a'], ['x']);\necho $t[0];\n"
+                   "$u = array_map('second', ['x'], $_GET['b']);\necho $u[0]; // hit\n"
+                   "foreach (array_map('intval', $_POST, [1]) as $k => $v) { echo $k; }")
+
+    # --------------------------------------------------------------- fixed lists
+    def test_key_from_a_literal_list(self):
+        data = "$data = ['title' => $_GET['t'], 'color' => 'red'];\n"
+        self.check(data + "foreach (['color'] as $key) echo $data[$key];")
+        self.check(data + "foreach (['title', 'color'] as $key) echo $data[$key]; // hit")
+        self.check(data + "foreach (['color' => 'Colour', 'size' => f()] as $key => $label) { echo $data[$key]; }")
+        self.check(data + "foreach (['title' => 'Title'] as $key => $label) { echo $data[$key]; } // hit")
+        self.check("$data = [$_GET['t'], 'red'];\nforeach ([1 => 'x'] as $i => $x) { echo $data[$i]; }\n"
+                   "foreach (['x', 'y'] as $j => $y) { echo $data[$j]; } // hit")
+
+    def test_key_from_a_constant_or_a_variable(self):
+        self.check("class C { const SAFE = ['color']; const ALL = ['title', 'color'];\nfunction f() {\n"
+                   "$data = ['title' => $_GET['t'], 'color' => 'red'];\nforeach (self::SAFE as $a) { echo $data[$a]; }\n"
+                   "foreach (C::ALL as $b) { echo $data[$b]; } // hit\n$list = ['color'];\nforeach ($list as $c) { echo $data[$c]; }\n} }")
+        self.check("class P { const K = ['color'];\nfunction f() {\n$data = ['title' => $_GET['t']];\n"
+                   "foreach (static::K as $a) { echo $data[$a]; } // hit\n} }\nclass Q extends P { const K = ['title']; }")
+
+    def test_constant_with_two_declarations_is_any_key(self):
+        use = "<?php\n$d = ['title' => $_GET['t']];\nforeach (C::K as $a) { echo $d[$a]; }\n"
+        for second, count in (("'color'", 0), ("'title'", 1)):
+            for order in ("ab", "ba"):
+                report, _ = scan({order[0] + ".php": "<?php\nclass C { const K = ['color']; }\n",
+                                  order[1] + ".php": "<?php\nclass C { const K = [%s]; }\n" % second, "use.php": use})
+                self.assertEqual(len(report["findings"]), count)
+
+    def test_list_that_is_not_fixed_is_any_key(self):
+        data = "$data = ['title' => $_GET['t'], 'color' => 'red'];\n"
+        for loop in ("foreach (['color', $x] as $key)", "foreach (['color', ...$x] as $key)",
+                     "foreach (f(['color']) as $key)", "$l = ['color']; $l[] = $x; foreach ($l as $key)",
+                     "$l = ['color']; $l = f(); foreach ($l as $key)", "if ($c) { $l = ['color']; } foreach ($l as $key)",
+                     "$l = ['color']; array_push($l, $x); foreach ($l as $key)", "$l = ['color']; extract($x); foreach ($l as $key)",
+                     "$l = ['color']; array_walk($l, $f); foreach ($l as $key)", "$l = ['color']; $$n = $x; foreach ($l as $key)"):
+            self.check(data + loop + " { echo $data[$key]; } // hit")
+        self.check(data + "foreach (['color'] as $key) { $key = f($key); echo $data[$key]; } // hit")
+        self.check(data + "foreach (['color'] as $key) {}\necho $data[$key]; // hit")
+        many = ", ".join("'k%d'" % i for i in range(taint_engine.MAX_LOOP_ROUNDS + 1))
+        self.check(data + "foreach ([%s] as $key) { echo $data[$key]; } // hit" % many)
+
+    def test_list_variable_of_another_function_is_not_used(self):
+        self.check("$l = ['color'];\n$f = function($l) {\n$data = $_GET;\nunset($data['color']);\nforeach ($l as $key) { echo $data[$key]; } // hit\n};")
+
+    def test_loop_over_a_fixed_list_cleans_its_keys(self):
+        self.check("$d = $_POST;\nforeach (['a', 'b'] as $k) { $d[$k] = intval($d[$k]); }\necho $d['a'];\necho $d['b'];\necho $d['c']; // hit")
+        self.check("foreach (['a', 'b'] as $k) { $out[$k] = $_POST[$k]; }\necho $out['a']; // hit\necho $out['c'];")
+        self.check("$src = ['a' => $_GET['x'], 'b' => 'y'];\nforeach (['a' => $_GET['x'], 'b' => 'y'] as $k => $v) { $out[$k] = $v; }\n"
+                   "echo $out['a']; // hit\necho $out['b'];")
+
+    def test_loop_with_a_jump_does_not_hide_a_value(self):
+        for jump in ("break", "continue", "return", "goto end", "throw new E()"):
+            self.check("$d = $_POST;\nforeach (['a', 'b'] as $k) { if ($c) { %s; } $d[$k] = intval($d[$k]); }\n"
+                       "echo $d['a']; // hit\necho $d['b']; // hit" % jump)
+        self.check("$d = $_POST;\nforeach (['a', 'b'] as $k) { array_map(function($v){ return 1; }, []); $d[$k] = 1; }\necho $d['a'];")
+        self.check("$d = $_POST;\nforeach (['a', 'b'] as $k) {\nif ($c) { continue; }\n$d[$k] = intval($d[$k]);\necho $d['a']; // hit\n}")
+
+    def test_nested_fixed_loops(self):
+        self.check("$d = $_POST;\nforeach (['a', 'b'] as $i) { foreach (['x', 'y'] as $j) { $d[$i][$j] = 1; } }\n"
+                   "echo $d['a']['y'];\necho $d['a']['z']; // hit")
+        five = "['a', 'b', 'c', 'd', 'e']"
+        self.check("$d['a'] = 'x';\n$d['z'] = $_GET['v'];\nforeach (%s as $i) {\necho $d[$i];\nforeach (%s as $j) {\necho $d[$j]; // hit\n}\n}"
+                   % (five, five))
+
+    def test_loop_key_in_closures_and_calls(self):
+        self.check("$d = ['title' => $_GET['t'], 'color' => 'x'];\nforeach (['color', 'title'] as $k) {\n"
+                   "$f = function() use ($d, $k) { echo $d[$k]; }; // hit\n}\nforeach (['color'] as $m) {\n"
+                   "$g = function() use ($d, $m) { echo $d[$m]; };\n$h = fn() => print($d[$m]);\n$i = function($m) use ($d) { echo $d[$m]; }; // hit\n}")
+        self.check("function show($k) {\n$d['title'] = $_GET['t'];\necho $d[$k];\n}\nforeach (['color'] as $k) { show($k); }")
+
+    # ------------------------------------------------------------ project checks
+    IP = "function ok_ip($ip) { return filter_var($ip, FILTER_VALIDATE_IP) !== false; }\n"
+
+    def test_filter_var_compared_with_false(self):
+        self.check("$v = $_GET['v'];\nif (filter_var($v, FILTER_VALIDATE_IP) !== false) { echo $v; }\n"
+                   "if (false != filter_var($v, FILTER_VALIDATE_INT, FILTER_FLAG_IPV4 | FILTER_FLAG_IPV6)) { echo $v; }\n"
+                   "if (filter_var($v, FILTER_VALIDATE_IP) === false) { echo $v; } // hit\n"
+                   "if (filter_var($v, FILTER_VALIDATE_IP) !== true) { echo $v; } // hit\n"
+                   "if (filter_var($v, FILTER_VALIDATE_URL) !== false) { echo $v; } // hit\n"
+                   "if (filter_var($v, FILTER_VALIDATE_INT, ['options' => ['default' => 1]]) !== false) { echo $v; } // hit\n"
+                   "if (filter_var($v, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) !== false) { echo $v; } // hit\n"
+                   "if (filter_var($v, FILTER_VALIDATE_IP) === false) { exit; }\necho $v;")
+
+    def test_simple_project_check(self):
+        self.check(self.IP + "$ip = $_GET['ip'];\nif (ok_ip($ip)) { echo $ip; }\nif (!ok_ip($ip)) { echo $ip; } // hit\necho $ip; // hit\n"
+                             "echo ok_ip($_GET['k']) ? $_GET['k'] : '';\nif (!ok_ip($ip)) { return; }\necho $ip;")
+        for body in ("return is_numeric($v);", "return in_array($v, ['a', 'b'], true);", "return $v === 'a';",
+                     "$list = ['a', 'b']; return in_array($v, $list);", "return (is_numeric($v) && f());"):
+            self.check("function ok($v) { %s }\n$v = $_GET['v'];\nif (ok($v)) { echo $v; }" % body)
+
+    def test_function_that_is_not_a_simple_check(self):
+        for body in ("return !is_numeric($v);", "if (is_numeric($v)) { return true; } return true;",
+                     "if ($v) { return is_numeric($v); }\nreturn true;", "$v = trim($v); return is_numeric($v);",
+                     "return in_array($v, $list);", "return in_array($v, ['a', f()]);", "return is_numeric($v) || f();",
+                     "return f($v);", "is_numeric($v);", "extract($_POST); return is_numeric($v);", "return ok($v);",
+                     "yield 1; return is_numeric($v);", "return in_array($v, func());"):
+            self.check("function ok($v) { %s }\n$v = $_GET['v'];\nif (ok($v)) { echo $v; } // hit".replace("\n}", "}")
+                       % body.replace("\n", " "))
+        self.check("function bad($v) { return !is_numeric($v); }\n$v = $_GET['v'];\nif (bad($v)) { exit; }\necho $v;")
+        self.check("function bad($v) { if ($v) { return !is_numeric($v); } }\n$v = $_GET['v'];\nif (bad($v)) { exit; }\necho $v; // hit")
+
+    def test_project_check_of_another_parameter(self):
+        lib = "function ok($a, $b) { return is_numeric($b); }\n$x = $_GET['x'];\n$y = $_GET['y'];\n"
+        self.check(lib + "if (ok($x, $y)) {\necho $x; // hit\necho $y;\n}\nif (ok(...$z)) { echo $y; } // hit\n"
+                         "if (ok(b: $x, a: $y)) {\necho $x;\necho $y; // hit\n}\nif (ok($y)) { echo $y; } // hit")
+        self.check("function ok(...$v) { return is_numeric($v); }\n$x = $_GET['x'];\nif (ok($x)) { echo $x; } // hit")
+
+    def test_project_check_of_one_key(self):
+        self.check("function ok($d) { return is_numeric($d['id']); }\n$d = $_POST;\nif (ok($d)) {\necho $d['id'];\necho $d['n']; // hit\n}\n"
+                   "if (ok($d['s'])) {\necho $d['s']['id'];\necho $d['s']['n']; // hit\n}")
+
+    def test_method_checks(self):
+        lib = "class V { static function ok($v) { return is_numeric($v); }\nfunction num($v) { return self::ok($v); }\nfunction go($v) {\n%s\n} }\n" \
+              "(new V())->go($_GET['v']);"
+        for call in ("self::ok($v)", "V::ok($v)", "$this->num($v)", "(new V())->ok($v)", "$other->num($v)"):
+            self.check(lib % ("if (%s) { echo $v; }\nelse { echo $v; } // hit" % call))
+        for call in ("Vendor::ok($v)", "(new PDO())->ok($v)", "$this->missing($v)", "$this->$name($v)"):
+            self.check(lib % ("if (%s) { echo $v; } // hit" % call))
+
+    def test_ambiguous_check_needs_every_candidate(self):
+        strict, loose = "return is_numeric($v);", "return $v != '';"
+        for second, hit in ((strict, ""), (loose, " // hit")):
+            self.check("class A { function ok($v) { %s } }\nclass B { function ok($v) { %s } }\n$v = $_GET['v'];\n"
+                       "if ($o->ok($v)) { echo $v; }%s" % (strict, second, hit))
+            files = {"a.php": "<?php\nfunction ok($v) { %s }\n" % strict, "b.php": "<?php\nfunction ok($v) { %s }\n" % second,
+                     "c.php": "<?php\n$v = $_GET['v'];\nif (ok($v)) { echo $v; }\n"}
+            self.assertEqual(len(scan(files)[0]["findings"]), 1 if hit else 0)
+            self.check("class A { function ok($v) { %s }\nfunction go($v) {\nif ($this->ok($v)) { echo $v; }%s\n} }\n"
+                       "class B extends A { function ok($v) { %s } }\n(new B())->go($_GET['v']);" % (strict, hit, second))
+
+    # ------------------------------------------------------------ hook callbacks
+    FIELD = "class F {\nstatic function show_field($key) {\n$d['title'] = $_GET['t'];\necho $d[$key]; %s\n}\n" \
+            "function menu() { self::show_field('color');\n%s\n} }\nfunction show_plain($key) {\n$d['title'] = $_GET['t'];\necho $d[$key]; %s\n}\nshow_plain('color');\n"
+
+    def test_registered_callback_can_get_any_key(self):
+        for call in ("add_action('h', array('F', 'show_field'));", "add_filter('h', [__CLASS__, 'show_field'], 10, 2);",
+                     "add_shortcode('s', [self::class, 'show_field']);", "\\add_action('h', 'F::show_field');",
+                     "add_action('h', array(&$this, 'show_field'));", "add_action('h', callback: [$this, 'show_field']);",
+                     "add_menu_page('t', 'm', 'cap', 'slug', [$this, 'show_field'], 'icon');",
+                     "add_submenu_page('p', 't', 'm', 'cap', 'slug', [$this, 'show_field']);",
+                     "register_rest_route('n', '/r', ['methods' => 'GET', 'callback' => [$this, 'show_field']]);",
+                     "register_rest_route('n', '/r', [['callback' => [$this, 'show_field']], 'args' => []]);",
+                     "register_rest_route('n', '/r', ['args' => ['a' => ['validate_callback' => [$this, 'show_field']]]]);"):
+            self.check(self.FIELD % ("// hit", call, ""))
+        self.check(self.FIELD % ("", "add_action('h', 'show_plain');", "// hit"))
+
+    def test_other_strings_are_no_callbacks(self):
+        for call in ("", "add_action('show_plain', 'missing');", "do_action('show_plain');", "f('show_plain');",
+                     "add_menu_page('show_plain', 'show_plain', 'cap', 'show_plain');",
+                     "register_rest_route('n', '/r', ['methods' => 'show_plain', 'callback' => $x]);"):
+            self.check(self.FIELD % ("", call, ""))
+
+    def test_callback_of_several_declarations_opens_each_one(self):
+        lib = "<?php\nfunction show($key) { $d['title'] = $_GET['t']; echo $d[$key]; }\n"
+        report, _ = scan({"a.php": lib, "b.php": lib, "c.php": "<?php\nshow('color');\nadd_action('h', 'show');\n"})
+        self.assertEqual(len(report["findings"]), 2)
+        self.assertEqual(report["diagnostics"], [])
+
+    def test_callback_without_a_direct_call_is_unchanged(self):
+        code = "function show($key) { $d['title'] = $_GET['t']; echo $d[$key]; }\n"
+        for register in ("", "add_action('h', 'show');"):
+            _, report = self.lines(code + register)
+            self.assertEqual([f["source"]["label"] for f in report["findings"]], ["$_GET['t']"])
+
+    def test_callback_that_passes_its_key_on(self):
+        self.check("function show($key) {\n$d['title'] = $_GET['t'];\necho $d[$key]; // hit\n}\nfunction cb($k) { show($k); }\n"
+                   "cb('color');\nadd_action('h', 'cb');")
+
+    def test_file_order_does_not_change_the_output(self):
+        files = {"a.php": "<?php\n" + self.IP + "function show($key) { $d = $_GET; echo $d[$key]; }\n",
+                 "b.php": "<?php\nshow('a');\nadd_action('h', 'show');\n",
+                 "c.php": "<?php\nforeach (array_map(fn($v) => trim($v), $_POST) as $k => $v) { if (ok_ip($k)) { echo $k; } echo $v; }\n"}
+        first, _ = scan(files)
+        second, _ = scan(dict(reversed(list(files.items()))))
+        self.assertGreater(len(first["findings"]), 1)
+        self.assertEqual(json.dumps(first, sort_keys=True), json.dumps(second, sort_keys=True))
 
 
 if __name__ == "__main__":

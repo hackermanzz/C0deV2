@@ -23,7 +23,7 @@ function demo_guarded() {
 add_action('wp_ajax_demo_guarded', 'demo_guarded');
 function demo_inside_if() {
     global $wpdb;
-    if (is_numeric($_GET['n'])) {
+    if (strlen($_GET['n']) < 40) {
         $wpdb->query("DELETE FROM t WHERE id = " . $_GET['n']);
     }
 }
@@ -130,16 +130,13 @@ class ContentTests(BundleFixture):
         self.assertEqual(len(guards), 1)
 
     def test_sink_inside_condition_body(self):
-        finding = next((f for f in self.report["findings"] if f["sink"]["path"] == "plugin/handler.php"
-                        and f["sink"]["span"]["start_line"] == 16 and f["class"] == "sqli"), None)
-        if finding is None:
-            self.skipTest("the taint engine did not report the is_numeric-guarded query")
+        finding = self.finding("php.sqli.wpdb_query", "plugin/handler.php", 16)
         guards = self.bundle(finding)["guards"]
         inside = [g for g in guards if g["kind"] == "condition" and g["line"] == 15]
         self.assertEqual(len(inside), 1)
         self.assertTrue(inside[0]["dominates_sink"])
         self.assertFalse(inside[0]["exits"])
-        self.assertIn("is_numeric", inside[0]["text"])
+        self.assertIn("strlen", inside[0]["text"])
 
     def test_authorization_finding_bundle(self):
         finding = self.finding("php.csrf.wp_ajax", "plugin/handler.php", 10)

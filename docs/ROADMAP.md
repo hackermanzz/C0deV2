@@ -33,11 +33,13 @@ Keep Flask/RQ, file-backed navigation and the compile-only VLD adapter. The mile
 | 26 | Claude Code provider through the host sign-in | Picker, broker, helper and isolation flags. Simulated broker checks pass. Live sign-in run pending. [Checks](TESTING.md#claude-code-provider-and-ai-finding-triage) |
 | 27 | AI triage and check-first ranking | Worker job, progressive results, ranked Findings view, exports. Simulated broker checks pass. Live Claude run and precision against a labeled benchmark pending. [Checks](TESTING.md#claude-code-provider-and-ai-finding-triage) |
 | 28 | Ambiguous calls and receiver types | Engine version 3 takes the receiver class from `new` and follows up to 3 candidates of an ambiguous call as low-confidence assumptions. No proven finding changed on 41 sample archives. None of 15 sampled assumed findings was a confirmed flow. [Results](TESTING.md#ambiguous-calls-and-receiver-types) |
+| 29 | Exact traces | Engine version 4 follows each untrusted value on its array key path through assignments, checks, calls, returns and properties. Findings on 41 sample archives went from 1,576 to 1,164. 2 of 20 sampled assumed findings are real flows. [Results](TESTING.md#exact-traces) |
+| 30 | Checks, fixed keys and callbacks | Engine version 5 understands `array_map` callbacks, loops over fixed lists, simple project checks and registered WordPress callbacks. Findings on 41 sample archives went from 1,164 to 1,115. All 49 removed findings were read and were false. [Results](TESTING.md#checks-fixed-keys-and-callbacks) |
 
 **Next refinements.**
 
 - Infer receiver types for typed parameters, typed properties and factory methods (`X::instance()`).
-- Learn custom guard and sanitizer wrappers, as `variable_references` does for control wrappers.
+- Review project validators that are more than one simple check (milestone B of the [plan](prompts/taint-gaps.md)).
 - Add second-order sources (`$wpdb->get_*` results, `get_option`, `get_post_meta`) as low-confidence sources.
 - Add framework packs: Laravel request and DB facades, Symfony, plain PDO applications.
 - Triage findings through the existing bounded review protocol, sending finding IDs and structural facts only.

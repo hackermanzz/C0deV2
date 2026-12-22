@@ -16,13 +16,18 @@ from tree_sitter import Parser
 from codevisor.analysis import vuln_rules as vr
 from codevisor.analysis.php_symbols import PHP
 
-ENGINE_VERSION = 3
+ENGINE_VERSION = 5
 TIME_BUDGET_SECONDS = 60.0
 NODE_BUDGET = 400_000
 SCOPE_WORK_BUDGET = 1_500_000
 MAX_DEPTH = 260
 MAX_STEPS = 24
-MAX_FACTS = 12
+MAX_FACTS = 12           # per key path of one variable
+MAX_PARTS = 64           # exact key paths of one variable or parameter; more become any key
+MERGED_PART_FACTOR = 8   # the any-key part takes the merged keys, so its limits are larger
+MAX_KEY_DEPTH = 3        # a deeper trace covers everything below this depth
+MAX_LOOP_ROUNDS = 16     # rounds of nested loops over fixed lists that are followed one by one
+MAX_REPLACED = 32        # replaced keys that one trace records
 MAX_SANITIZERS = 8
 MAX_HITS_PER_PARAM = 16
 MAX_ANALYSES = 6
@@ -31,11 +36,16 @@ MAX_DIAGNOSTICS = 200
 RECURSION_LIMIT = 9000
 
 Origin = namedtuple("Origin", "path span kind label conf param upload")
-# ``assumed`` names the call targets that a flow takes for granted (empty: the flow is proven).
-Fact = namedtuple("Fact", "origin steps neut weak sans inter assumed", defaults=(frozenset(),))
+# One trace. ``assumed`` names the call targets that it takes for granted (empty: the flow is proven).
+# ``at``: key path inside the current value; () is the value itself and everything in it.
+# ``minus``: key paths below ``at`` that a later write or a check replaced.
+# ``when``: {(key symbol, literal key)}: the trace exists only if the symbol has that key.
+# ``read``: for a parameter fact, the key path of the parameter that is used.
+Fact = namedtuple("Fact", "origin steps neut weak sans inter assumed at minus when read",
+                  defaults=(frozenset(), (), frozenset(), frozenset(), ()))
 SinkInfo = namedtuple("SinkInfo", "rule cls path span name argument label base_conf scope notes")
-Hit = namedtuple("Hit", "sink neut weak steps sans assumed")
-RetVariant = namedtuple("RetVariant", "neut weak steps sans assumed")
+Effect = namedtuple("Effect", "target fact")  # target: SinkInfo, (class key, property) or None for a return
+Param = namedtuple("Param", "name variadic default")
 Arg = namedtuple("Arg", "node name spread")
 
 NONE = frozenset()
@@ -57,6 +67,19 @@ INCLUDES = frozenset({
 })
 ARITH_OPS = frozenset({"+", "-", "*", "/", "%", "**", "<<", ">>", "&", "|", "^"})
 KEEP_OPS = frozenset({".", "??"})
+LOOPS = frozenset({"foreach_statement", "for_statement", "while_statement", "do_statement"})
+CLOSURES = frozenset({"anonymous_function", "arrow_function"})
+BLOCKS = frozenset({"program", "compound_statement", "colon_block", "case_statement", "default_statement"})
+JUMPS = frozenset({"break_statement", "continue_statement", "return_statement", "goto_statement", "throw_expression"})
+
+# Array keys are strings: a literal key, or one of these marks, which start with a NUL byte.
+ANY = "\0*"              # a key that the engine cannot resolve
+DEEP = "\0/"             # last element of ``read``: everything below this part is used
+KEYS = "\0k"             # the keys of an array, not its elements
+PARAM_KEY = "\0p"        # + index: the key that the caller gives in that parameter
+LOCAL_KEY = "\0v"        # + name: the unknown value of a variable that is written at most once
+INT_KEY = re.compile(r"(?:0|-?[1-9][0-9]*)\Z")
+CONSTANT_KEYS = {"null": "", "false": "0", "true": "1"}
 
 
 class _Budget(Exception):
@@ -122,14 +145,271 @@ def mark_sql_position(t, sql_before):
     return tuple(out)
 
 
+# ---------------------------------------------------------------------- key paths
+def is_literal(key):
+    return key[:1] != "\0"
+
+
+def literal_key(data, node):
+    """The normalized array key of a literal string or integer node, else None."""
+    while node is not None and node.type == "parenthesized_expression":
+        node = next((c for c in node.named_children if c.type != "comment"), None)
+    if node is None:
+        return None
+    text = data[node.start_byte:node.end_byte].decode("utf-8", "replace")
+    if node.type in ("string", "encapsed_string"):
+        if any(c.type != "string_content" for c in node.named_children) or "\\" in text or "\0" in text:
+            return None
+        return text[1:-1]
+    if node.type == "integer" or node.type == "unary_op_expression" and text.startswith("-"):
+        digits = re.fullmatch(r"(-?)\s*(0[0-7]+|0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+)", text.replace("_", ""))
+        if digits is None:
+            return None
+        sign, number = digits.groups()
+        value = int(number, 8) if re.fullmatch(r"0[0-7]+", number) else int(number, 0)
+        return str(-value if sign else value)
+    return None
+
+
+def next_position(position, key):
+    """Next automatic integer key of an array literal after an element with this key, or None if it is unknown."""
+    if position is None or not is_literal(key) or key.startswith("-") and INT_KEY.match(key):
+        return None
+    return max(position, int(key) + 1) if INT_KEY.match(key) else position
+
+
+def literal_items(node, resolve):
+    """(key, value) of each element of an array literal, or None. ``resolve`` gives a literal or ANY."""
+    if node is None or node.type != "array_creation_expression":
+        return None
+    out = []
+    position = 0
+    for item in node.named_children:
+        kids = [c for c in item.named_children if c.type != "comment"]
+        if item.type == "comment":
+            continue
+        if item.type != "array_element_initializer" or not kids or kids[-1].type == "variadic_unpacking":
+            return None
+        key = resolve(kids[0]) if len(kids) > 1 else ANY if position is None else str(position)
+        position = next_position(position, key)
+        out.append((key, resolve(kids[-1])))
+    return out
+
+
+def own_nodes(root):
+    """Every node of one function body, without the bodies of the functions and classes inside it."""
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        yield node
+        stack.extend(c for c in node.named_children
+                     if c.type not in LEAFY and c.type not in CLOSURES and c.type not in CLASS_LIKE
+                     and c.type != "function_definition")
+
+
+def add_condition(when, symbol, key):
+    """``when`` with "symbol has this key" added, or None if it contradicts a known condition."""
+    for known, value in when:
+        if known == symbol:
+            return when if value == key else None
+    return when | {(symbol, key)}
+
+
+def match_key(a, b, when):
+    """Conditions under which two keys are equal, or None if they never are."""
+    if a == b:
+        return when
+    if KEYS in (a, b):
+        return None
+    if ANY in (a, b):
+        return when
+    if is_literal(a):
+        return None if is_literal(b) else add_condition(when, b, a)
+    return add_condition(when, a, b) if is_literal(b) else when
+
+
+def settle(path, when):
+    """Replace symbols whose key the conditions already fix."""
+    if not when or all(is_literal(k) for k in path):
+        return path
+    known = dict(when)
+    return tuple(known.get(k, k) for k in path)
+
+
+def below(minus, path):
+    """Replaced paths as seen from ``path``, or None if ``path`` itself was replaced."""
+    if not minus:
+        return minus
+    out = []
+    for m in minus:
+        n = min(len(m), len(path))
+        if m[:n] == path[:n]:
+            if len(m) <= len(path):
+                return None
+            out.append(m[len(path):])
+    return frozenset(out)
+
+
+def extend_read(read, path):
+    """A longer parameter path. The cut is safe: no argument path is longer than MAX_KEY_DEPTH."""
+    return read if read[-1:] == (DEEP,) else (read + path)[:MAX_KEY_DEPTH]
+
+
+def select(f, key):
+    """The fact after a read of ``key``, or None if its value is stored under another key."""
+    key, = settle((key,), f.when)
+    if f.at:
+        when = match_key(key, f.at[0], f.when)
+        return None if when is None else f._replace(at=f.at[1:], when=when)
+    minus = below(f.minus, (key,))
+    if minus is None:
+        return None
+    if f.origin.param is None:
+        return f if not f.minus else f._replace(minus=minus)
+    return f._replace(minus=minus, read=extend_read(f.read, (key,)))
+
+
+def place(f, key):
+    """The fact after its value is stored under ``key``."""
+    at = settle((key,), f.when) + f.at
+    if len(at) > MAX_KEY_DEPTH:
+        return f._replace(at=at[:MAX_KEY_DEPTH], minus=NONE)
+    return f._replace(at=at)
+
+
+def without(f, path):
+    """The fact after a write or a check replaced the literal ``path``, or None if nothing is left."""
+    n = min(len(f.at), len(path))
+    if f.at[:n] != path[:n]:
+        return f
+    if len(f.at) >= len(path):
+        return None
+    if len(f.minus) >= MAX_REPLACED:
+        return f
+    return f._replace(minus=f.minus | {path[len(f.at):]})
+
+
+def collapse(f):
+    """The fact after the whole array became one text, or an array with the values as keys."""
+    read = f.read if f.origin.param is None else extend_read(f.read, (DEEP,))
+    return f._replace(at=(), minus=NONE, read=read)
+
+
+def any_key(f):
+    """The fact after a function moved the elements to other keys."""
+    if f.at[:1] == (KEYS,):
+        return f
+    return f._replace(at=(ANY,) + f.at[1:]) if f.at else f._replace(minus=NONE)
+
+
+def renumber(f):
+    """The fact after a function gave new integer keys and kept the string keys."""
+    if f.at:
+        return any_key(f) if INT_KEY.match(f.at[0]) else f
+    return f._replace(minus=frozenset(m for m in f.minus if not INT_KEY.match(m[0])))
+
+
+def widen(f):
+    """The same trace with any key in place of each exact key."""
+    at, read = (tuple(k if k in (DEEP, KEYS) else ANY for k in path) for path in (f.at, f.read))
+    return f._replace(at=at, minus=NONE, when=NONE, read=read)
+
+
+def export(f):
+    """The fact as other functions see it: keys of local variables are unknown there."""
+    if not f.when and not f.at and not f.read:
+        return f
+    at, read = (tuple(ANY if k.startswith(LOCAL_KEY) else k for k in settle(path, f.when))
+                for path in (f.at, f.read))
+    return f._replace(at=at, read=read, when=frozenset(c for c in f.when if c[0].startswith(PARAM_KEY)))
+
+
+def depends_on_caller(f):
+    """True when the caller's arguments decide whether or where the trace exists."""
+    return any(symbol.startswith(PARAM_KEY) for symbol, _ in f.when) or \
+        any(k.startswith(PARAM_KEY) for k in f.at)
+
+
+def bind_path(path, bind):
+    return tuple(bind(int(k[len(PARAM_KEY):])) if k.startswith(PARAM_KEY) else k for k in path)
+
+
+def bind_when(conditions, bind, when):
+    """Conditions of a callee as the caller sees them, added to ``when``; None if they are not met."""
+    for symbol, key in sorted(conditions):
+        when = match_key(bind(int(symbol[len(PARAM_KEY):])), key, when)
+        if when is None:
+            return None
+    return when
+
+
+def bind_fact(f, bind):
+    """A callee fact at one call; ``bind`` gives the key that the call passes in a parameter."""
+    if not depends_on_caller(f):
+        return f
+    when = bind_when(f.when, bind, NONE)
+    return None if when is None else f._replace(at=settle(bind_path(f.at, bind), when), when=when)
+
+
+def follow(f, used, bind):
+    """Path fields of the argument fact ``f`` after the callee used its parameter as ``used`` says.
+
+    Returns {at, minus, when, read}, or None if the callee uses another part of the argument.
+    """
+    when = bind_when(used.when, bind, f.when)
+    if when is None:
+        return None
+    read = settle(bind_path(used.read, bind), when)
+    rest, tail = f.at[len(read):], read[len(f.at):]
+    for index, key in enumerate(read[:len(f.at)]):
+        if key == DEEP:
+            rest, tail = (), (DEEP,)
+            break
+        when = match_key(key, f.at[index], when)
+        if when is None:
+            return None
+    minus = NONE if tail == (DEEP,) else below(f.minus, tail) if tail else below(used.minus, rest)
+    if minus is None:
+        return None
+    minus |= used.minus if tail else f.minus
+    at = settle(bind_path(used.at, bind) + rest, when)
+    if len(at) > MAX_KEY_DEPTH:
+        at, minus = at[:MAX_KEY_DEPTH], NONE
+    return {"at": at, "minus": minus, "when": when,
+            "read": extend_read(f.read, tail) if f.origin.param is not None and tail else f.read}
+
+
+# --------------------------------------------------------------------- fact sets
+def shape(f):
+    return (f.read, f.at, f.minus, f.when)
+
+
+def part_limit(f, limit):
+    """Size limit for the facts that share the key paths of ``f``."""
+    keys = f.at + f.read
+    merged = keys and not f.minus and not f.when and not any(is_literal(k) for k in keys)
+    return limit * MERGED_PART_FACTOR if merged else limit
+
+
 def fact_key(f):
     o = f.origin
-    return (o.path, o.span[0], o.span[1], o.param, f.neut, f.weak, bool(f.assumed))
+    return (o.path, o.span[0], o.span[1], o.param, f.neut, f.weak, bool(f.assumed)) + shape(f)
+
+
+def covers_path(a, b):
+    return all(x == y or x == ANY and y not in (DEEP, KEYS) for x, y in zip(a, b))
 
 
 def covers(f, g):
-    """True when f makes g redundant: at least as dangerous and not less certain."""
-    return f.neut <= g.neut and f.weak <= g.weak and (not f.assumed or bool(g.assumed))
+    """True when f makes g redundant: at least as dangerous, not less certain and not a narrower trace."""
+    if not (f.neut <= g.neut and f.weak <= g.weak and (not f.assumed or bool(g.assumed))):
+        return False
+    if not f.when <= g.when or len(f.read) != len(g.read) or len(f.at) > len(g.at) or \
+            not covers_path(f.read, g.read) or not covers_path(f.at, g.at):
+        return False
+    if len(f.at) < len(g.at):
+        return f.origin.param is None and not f.minus
+    return f.minus <= g.minus
 
 
 def proven_first(items, limit):
@@ -139,6 +419,20 @@ def proven_first(items, limit):
     return sorted(items, key=lambda item: bool(item.assumed))[:limit]
 
 
+def bounded(facts):
+    """Apply the size limits: extra key paths become any key, then assumed facts go before proven facts."""
+    if len(facts) <= MAX_FACTS:
+        return tuple(facts)
+    groups = {}
+    for f in facts:
+        if shape(f) not in groups and len(groups) >= MAX_PARTS:
+            f = widen(f)
+        group = groups.setdefault(shape(f), [])
+        if not any(g.origin == f.origin and covers(g, f) for g in group):
+            group.append(f)
+    return tuple(f for group in groups.values() for f in proven_first(group, part_limit(group[0], MAX_FACTS)))
+
+
 def t_join(a, b):
     if not b or a is b:
         return a
@@ -146,19 +440,45 @@ def t_join(a, b):
         return b
     result = list(a)
     for f in b:
-        skip = False
+        skip = replaced = False
         for index, g in enumerate(result):
-            if g.origin != f.origin:
+            if g.origin is not f.origin and g.origin != f.origin:
                 continue
             if covers(g, f):
                 skip = True
                 break
             if covers(f, g):
                 result[index] = None
+                replaced = True
+        if replaced:
+            result = [g for g in result if g is not None]
         if not skip:
             result.append(f)
-        result = [g for g in result if g is not None]
-    return tuple(proven_first(result, MAX_FACTS))
+    return bounded(result)
+
+
+def t_map(t, change, *args):
+    """Apply a key-path function to each fact, drop the lost facts and join the rest."""
+    if not t:
+        return t
+    out = [g for g in (change(f, *args) for f in t) if g is not None]
+    return t_join(tuple(out[:1]), tuple(out[1:])) if len(out) > 1 else tuple(out)
+
+
+def t_place(t, path):
+    for key in reversed(path):
+        t = t_map(t, place, key)
+    return t
+
+
+def t_text(t):
+    """Facts of the value itself: an array element does not reach the text of its array."""
+    return tuple(f for f in t if not f.at) if any(f.at for f in t) else t
+
+
+def t_keys(t):
+    """Facts of the keys of an array."""
+    return t_map(t, select, KEYS)
 
 
 def t_step(t, step):
@@ -194,6 +514,27 @@ def assumption_text(targets):
     return text
 
 
+# A superglobal or property that this scope did not write holds this fact. A read replaces it with
+# the request value or with the facts of the class.
+OUTSIDE = (Fact(Origin("", (0, 0, 0, 0), "outside", "", "high", None, False), (), NONE, NONE, (), False),)
+# Result of an unknown function that got untrusted input. It is never reported, but a write of it
+# to an array key is no proof that the key is clean.
+UNSURE = (Fact(Origin("", (0, 0, 0, 0), "unsure", "", "high", None, False), (), NONE, NONE, (), False),)
+
+
+def is_marker(f):
+    """True for the internal facts above, which are never findings."""
+    return f.origin.kind in ("outside", "unsure")
+
+
+def initial(key):
+    """Facts of a state entry that the scope did not write."""
+    if key in vr.SUPERGLOBAL_SOURCES or key == "_SERVER" or "::" in key or \
+            key.startswith("this->") and key.count("->") == 1:
+        return OUTSIDE
+    return ()
+
+
 def state_join(a, b):
     if a is None:
         return b
@@ -201,7 +542,11 @@ def state_join(a, b):
         return a
     out = dict(a)
     for key, value in b.items():
-        out[key] = t_join(out[key], value) if key in out else value
+        out[key] = t_join(out[key] if key in out else initial(key), value)
+    for key in a.keys() - b.keys():
+        start = initial(key)
+        if start:
+            out[key] = t_join(out[key], start)
     return out
 
 
@@ -217,62 +562,49 @@ def join_all(states):
 
 
 def put(bucket, key, item, limit):
-    """Add an item to a bounded dict; assumed items never replace or crowd out proven items."""
+    """Add an effect to a bounded dict; assumed effects never replace or crowd out proven effects."""
     old = bucket.get(key)
     if old is not None:
-        if item.assumed or not old.assumed:
+        if item.fact.assumed or not old.fact.assumed:
             return
     elif len(bucket) >= limit:
-        spare = [k for k, v in bucket.items() if v.assumed]
-        if item.assumed or not spare:
+        spare = [k for k, v in bucket.items() if v.fact.assumed]
+        if item.fact.assumed or not spare:
             return
         del bucket[spare[-1]]
     bucket[key] = item
 
 
-def mark_sig(item):
-    return (tuple(sorted(item.neut)), tuple(sorted(item.weak)), bool(item.assumed))
-
-
 class Summary:
-    """Effects of one function. Every bucket maps an identity to its best (proven first) item."""
+    """Effects of one function: values that reach a sink, a property or the return value.
+
+    ``effects`` maps (kind, parameter) to {key-path shape: {identity: Effect}}. The parameter is None
+    for a source inside the function. The limits apply to each shape.
+    """
+    LIMITS = {"hit": MAX_HITS_PER_PARAM, "property": 8, "return": 8}
 
     def __init__(self):
-        self.hits = {}                # param -> {identity: Hit}
-        self.ret_params = {}          # param -> {identity: RetVariant}
-        self.ret_sources = {}         # identity -> Fact
-        self.prop_writes = {}         # param -> {(class_key, prop, neut, weak): RetVariant}
+        self.effects = {}
 
-    def add_prop_write(self, param, class_key, name, variant):
-        put(self.prop_writes.setdefault(param, {}), (class_key, name, variant.neut, variant.weak), variant, 8)
+    def add(self, kind, target, f):
+        f = export(f)
+        shapes = self.effects.setdefault((kind, f.origin.param), {})
+        if shape(f) not in shapes and len(shapes) >= MAX_PARTS:
+            f = widen(f)
+        name = (target.rule, target.path, target.span[0], target.argument) if kind == "hit" else target
+        put(shapes.setdefault(shape(f), {}), (name, f.origin, f.neut, f.weak), Effect(target, f),
+            part_limit(f, self.LIMITS[kind]))
 
-    def add_hit(self, param, hit):
-        sink = hit.sink
-        put(self.hits.setdefault(param, {}),
-            (sink.rule, sink.path, sink.span[0], sink.argument, hit.neut, hit.weak), hit, MAX_HITS_PER_PARAM)
-
-    def add_return(self, t):
-        for f in t:
-            if f.origin.param is not None:
-                put(self.ret_params.setdefault(f.origin.param, {}), (f.neut, f.weak),
-                    RetVariant(f.neut, f.weak, f.steps, f.sans, f.assumed), 4)
-            else:
-                put(self.ret_sources, fact_key(f)[:6], f, 8)
+    def items(self):
+        for (kind, param), shapes in self.effects.items():
+            for effects in shapes.values():
+                for effect in effects.values():
+                    yield kind, param, effect
 
     def sig(self):
-        hits = sorted(
-            (p, tuple(sorted((h.sink.rule, h.sink.path, h.sink.span[0],
-                              -1 if h.sink.argument is None else h.sink.argument, mark_sig(h))
-                             for h in hs.values())))
-            for p, hs in self.hits.items())
-        rets = sorted((p, tuple(sorted(mark_sig(v) for v in vs.values()))) for p, vs in self.ret_params.items())
-        srcs = tuple(sorted((fact_key(f)[:4], mark_sig(f)) for f in self.ret_sources.values()))
-        props = sorted((p, tuple(sorted((key[0], key[1], mark_sig(v)) for key, v in ws.items())))
-                       for p, ws in self.prop_writes.items())
-        return (tuple(hits), tuple(rets), srcs, tuple(props))
-
-    def empty(self):
-        return not (self.hits or self.ret_params or self.ret_sources or self.prop_writes)
+        return {group: {part: {identity: bool(x.fact.assumed) for identity, x in effects.items()}
+                        for part, effects in shapes.items()}
+                for group, shapes in self.effects.items()}
 
 
 class FuncDecl:
@@ -286,9 +618,9 @@ class FuncDecl:
         self.class_key = class_key
         self.ns = ns
         self.imports = imports
-        self.params = params          # [(name, variadic)]
-        self.pindex = {n: i for i, (n, _) in enumerate(params)}
-        self.variadic_last = bool(params and params[-1][1])
+        self.params = params          # [Param]
+        self.pindex = {p.name: i for i, p in enumerate(params)}
+        self.variadic_last = bool(params and params[-1].variadic)
 
 
 class ClassInfo:
@@ -322,6 +654,13 @@ class Engine:
         self.methods = {}             # (class_key, name) -> decl
         self.methods_by_name = {}     # name -> [decl] over every class
         self.classes = {}
+        self.constants = {}           # (class_key, name) -> literal key, or None
+        self.constant_items = {}      # (class_key, name) -> literal_items() of its array, or None
+        self.byref_names = set()      # functions and methods with a by-reference parameter
+        self.writes = {}              # (path, scope start byte) -> result of scope_writes()
+        self.checks = {}              # decl id -> result of check_of()
+        self.called = set()           # decl ids that a followed call reaches from another function
+        self.open_calls = set()       # decl ids that an unfollowed call or a hook can reach with any key
         self.summaries = {}
         self.deps = {}
         self.findings = {}
@@ -351,7 +690,7 @@ class Engine:
     def add_prop_facts(self, key, facts):
         old = self.props.get(key, ())
         new = t_join(old, facts)
-        if {fact_key(f) for f in new} != {fact_key(f) for f in old}:
+        if new is not old and {fact_key(f) for f in new} != {fact_key(f) for f in old}:
             self.props[key] = new
             for rid in sorted(self.prop_readers.get(key, ())):
                 self.enqueue(rid)
@@ -469,6 +808,15 @@ class Engine:
                 if body is not None:
                     stack.append(("node", body, (ns, key, display, imports)))
                 continue
+            if ty == "const_element" and class_key is not None:
+                named = [c for c in node.named_children if c.type != "comment"]
+                if len(named) == 2:
+                    constant = (class_key, self.src(data, named[0]))
+                    self.constants[constant] = literal_key(data, named[1])
+                    items = literal_items(named[1], lambda n: ANY if literal_key(data, n) is None else literal_key(data, n))
+                    known = self.constant_items.get(constant, items)  # a second declaration can have another list
+                    self.constant_items[constant] = items if items == known else None
+                continue
             if ty == "use_declaration" and class_key is not None:
                 info = self.classes.get(class_key)
                 if info is not None:
@@ -482,6 +830,10 @@ class Engine:
                 if name_node is not None and body is not None and (ty == "function_definition" or class_key):
                     name = self.src(data, name_node)
                     params = self.params_of(data, node)
+                    plist = node.child_by_field_name("parameters")
+                    if plist is not None and any(
+                            c.type == "reference_modifier" for p in plist.named_children for c in p.children):
+                        self.byref_names.add(name.lower())
                     if ty == "function_definition":
                         display = (ns + "\\" + name) if ns else name
                         decl = FuncDecl(len(self.decls), path, node, display, "function",
@@ -529,7 +881,12 @@ class Engine:
             if p.type in ("simple_parameter", "variadic_parameter", "property_promotion_parameter"):
                 nm = p.child_by_field_name("name")
                 if nm is not None:
-                    params.append((self.src(data, nm).lstrip("$"), p.type == "variadic_parameter"))
+                    default = p.child_by_field_name("default_value")
+                    key = literal_key(data, default)
+                    if key is None and default is not None:
+                        key = CONSTANT_KEYS.get(self.src(data, default).lower())
+                    params.append(Param(self.src(data, nm).lstrip("$"), p.type == "variadic_parameter",
+                                        ANY if key is None else key))
         return params
 
     def parse_use(self, data, node, imports):
@@ -617,16 +974,124 @@ class Engine:
                 stack.append(info.parent)
         return None
 
+    def constant(self, table, class_key, name, late):
+        """Entry of a class constant in ``table``, or None. ``late``: `static::X`, which a subclass can replace."""
+        value = next((table[(c, name)] for c in self.class_chain(class_key) if (c, name) in table), None)
+        if value is None or late and any(
+                n == name and v != value and class_key in self.class_chain(c) for (c, n), v in table.items()):
+            return None
+        return value
+
+    def scope_writes(self, path, root, data):
+        """({variable: number of writes}, {variable: its last plain assignment}) of a scope.
+
+        A write in a loop or through a reference counts twice. ANY counts the writes to unknown variables.
+        """
+        site = (path, root.start_byte)
+        if site in self.writes:
+            return self.writes[site]
+        counts, assigned = self.writes[site] = {}, {}
+        writers = self.byref_names | vr.OUT_PARAMS.keys() | vr.ARRAY_APPEND | vr.ARRAY_REINDEX | vr.ARRAY_CHANGES
+        stack = [(root, 1)]
+        while stack:
+            node, weight = stack.pop()
+            ty = node.type
+            if ty in LEAFY or node is not root and (ty in CLASS_LIKE or ty == "function_definition"):
+                continue
+            targets = []
+            if ty in ("assignment_expression", "augmented_assignment_expression"):
+                left = node.child_by_field_name("left")
+                targets = [(left, weight)]
+                if ty == "assignment_expression" and left is not None and left.type == "variable_name":
+                    assigned[self.src(data, left)[1:]] = node
+            elif ty == "update_expression":
+                targets = [(node.child_by_field_name("argument"), weight)]
+            elif ty == "catch_clause":
+                targets = [(node.child_by_field_name("name"), weight)]
+            elif ty == "reference_assignment_expression":
+                targets = [(node.child_by_field_name(side), 2) for side in ("left", "right")]
+            elif ty in ("by_ref", "global_declaration", "static_variable_declaration", "unset_statement"):
+                targets = [(c, 2) for c in node.named_children]
+            elif ty == "foreach_statement":
+                body = node.child_by_field_name("body")
+                targets = [(c, 2) for c in node.named_children[1:] if c != body]
+            elif ty.endswith("call_expression"):
+                name = node.child_by_field_name("function") or node.child_by_field_name("name")
+                args = node.child_by_field_name("arguments")
+                called = self.src(data, name).lower().rsplit("\\", 1)[-1] if name is not None else ""
+                if args is not None and called in writers:
+                    targets = [(c.named_children[-1], 2) for c in args.named_children if c.named_children]
+                if called == "extract":
+                    counts[ANY] = counts.get(ANY, 0) + 1
+            while targets:
+                target, times = targets.pop()
+                if target is None:
+                    continue
+                if target.type == "variable_name":
+                    name = self.src(data, target)[1:]
+                    counts[name] = counts.get(name, 0) + times
+                elif target.type == "dynamic_variable_name":
+                    counts[ANY] = counts.get(ANY, 0) + times
+                elif target.type == "subscript_expression":
+                    targets.append((target.named_children[0], times))
+                elif target.type in ("list_literal", "pair", "by_ref", "parenthesized_expression"):
+                    targets.extend((c, times) for c in target.named_children)
+            if ty in LOOPS:
+                weight = 2
+            stack.extend((c, weight) for c in node.named_children)
+        return counts, assigned
+
+    def check_of(self, decl):
+        """(parameter index, key path) of the values that are safe if the function returns true, and if false."""
+        if decl.id not in self.checks:
+            self.checks[decl.id] = NONE, NONE   # a function that calls itself is no check
+            self.checks[decl.id] = self.find_check(decl)
+        return self.checks[decl.id]
+
+    def find_check(self, decl):
+        """Only a function whose single exit returns a check of parameters that it does not change is a check."""
+        body = decl.node.child_by_field_name("body")
+        if body is None or decl.path not in self.files:
+            return NONE, NONE
+        exits = [n for n in own_nodes(body) if n.type in ("return_statement", "yield_expression")]
+        if len(exits) != 1 or exits[0].type != "return_statement" or exits[0].parent != body:
+            return NONE, NONE
+        scope = self.decl_scope(decl, None)
+        expr = scope.first_named(exits[0])
+        if expr is None or any(n.type == "function_call_expression" and not scope.list_is_fixed(n)
+                               for n in own_nodes(expr)):
+            return NONE, NONE
+        writes, _ = self.scope_writes(decl.path, decl.node, scope.data)
+        fixed = {p.name for p in decl.params if not p.variadic and not writes.get(p.name) and not writes.get(ANY)}
+        return tuple(frozenset((decl.pindex[name], path) for name, path in side if name in fixed)
+                     for side in scope.guard_sets(expr))
+
     # --------------------------------------------------------------- analysis
     def analyze(self):
         for d in sorted(self.decls, key=lambda d: (d.path, d.node.start_byte)):
             self.enqueue(d.id)
-        for _ in range(3):
+        for _ in range(4):
             self.drain()
             self.analyze_mains()
+            self.release_uncalled()
             if not self.queue:
                 break
         self.drain()
+        self.release_uncalled()
+
+    def release_uncalled(self):
+        """Report traces that wait for a key from the caller when no followed call gives one."""
+        for did, summary in self.summaries.items():
+            if did in self.called and did not in self.open_calls:
+                continue
+            for kind, param, effect in summary.items():
+                if param is not None or kind == "return":
+                    continue
+                f = bind_fact(effect.fact, lambda index: ANY)
+                if kind == "hit":
+                    self.emit(f, effect.target)
+                else:
+                    self.add_prop_facts(effect.target, (f,))
 
     def analyze_mains(self):
         for path in sorted(self.files):
@@ -665,12 +1130,17 @@ class Engine:
         self.limit("A scope exceeded its work budget and was only partly analyzed.")
         self.diag(path, "scope_budget_exceeded", "scope %s exceeded the work budget" % name)
 
-    def analyze_decl(self, decl, summary):
+    def decl_scope(self, decl, summary):
         data, _ = self.files[decl.path]
         info = {"path": decl.path, "name": decl.display,
                 "kind": "function" if decl.kind == "function" else "method",
                 "span": span_dict(span_of(decl.node))}
         scope = Scope(self, decl.path, data, decl.ns, decl.imports, decl.class_key, info, decl, summary, False)
+        scope.param_keys = {p.name: PARAM_KEY + str(i) for i, p in enumerate(decl.params) if not p.variadic}
+        return scope
+
+    def analyze_decl(self, decl, summary):
+        scope = self.decl_scope(decl, summary)
         st = {}
         plist = decl.node.child_by_field_name("parameters")
         index = 0
@@ -853,8 +1323,12 @@ class Scope:
         self.is_closure = is_closure
         self.work = 0
         self.loop_depth = 0
-        self.closure_seen = closure_seen if closure_seen is not None else set()
+        self.closure_seen = closure_seen if closure_seen is not None else {}  # signature -> result
+        self.returned = ()            # facts that the `return` statements of a closure give
         self.types = {}               # variable -> classes from `new`; None after any other write
+        self.param_keys = {}          # parameter -> key symbol
+        self.loop_keys = {}           # variable of a loop over a fixed list -> literal key in this round
+        self.loop_rounds = 1          # product of the rounds of these loops
         eng.scope_ids.add((path, info["span"]["start_byte"], info["kind"]))
 
     # ---------------------------------------------------------------- helpers
@@ -893,6 +1367,84 @@ class Scope:
             b = self.lit(node.child_by_field_name("right"), depth + 1)
             return a + b if a is not None and b is not None else None
         return None
+
+    def key_of(self, node):
+        """Array key of an index expression: a literal, a symbol, or ANY (also for `[]`)."""
+        key = literal_key(self.data, node)
+        if key is not None:
+            return key
+        if node is None:
+            return ANY
+        if node.type == "class_constant_access_expression":
+            key = self.class_constant(node, self.eng.constants)
+            return ANY if key is None else key
+        elif node.type == "name":     # "$a[key]" inside a string; elsewhere it is a global constant
+            array = node.parent
+            if array.parent is not None and array.parent.type in ("encapsed_string", "heredoc_body") and \
+                    (array.prev_sibling is None or array.prev_sibling.type != "{"):
+                return self.text(node)
+        elif node.type == "variable_name":
+            name = self.vname(node)
+            if name in self.loop_keys:
+                return self.loop_keys[name]
+            if self.is_closure and name not in self.param_keys:
+                return ANY
+            writes = self.writes()[0].get(name, 0)
+            if name in self.param_keys:
+                return self.param_keys[name] if not writes else ANY
+            return LOCAL_KEY + name if writes <= 1 else ANY
+        return ANY
+
+    def writes(self):
+        root = self.owner.node if self.owner is not None else self.eng.files[self.path][1]
+        return self.eng.scope_writes(self.path, root, self.data)
+
+    def class_constant(self, node, table):
+        """Entry of `self::X`, `static::X` or `Name::X` in a table of class constants, or None."""
+        scope, name = node.named_children[0], self.text(node.named_children[-1])
+        word = self.text(scope).lower()
+        if scope.type == "relative_scope" and word in ("self", "static"):
+            return self.eng.constant(table, self.class_key, name, word == "static")
+        if scope.type in ("name", "qualified_name"):
+            return self.eng.constant(table, self.eng.class_key(self.text(scope), self.ns, self.imports), name, False)
+        return None
+
+    def fixed_items(self, node):
+        """``literal_items`` of a literal array, a class constant or a variable that always holds one, or None."""
+        if node is None:
+            return None
+        if node.type == "class_constant_access_expression":
+            return self.class_constant(node, self.eng.constant_items)
+        if node.type == "variable_name":
+            counts, assigned = self.writes()
+            write = assigned.get(self.vname(node))
+            if write is None or counts[self.vname(node)] != 1 or counts.get(ANY) or not self.runs_before(write, node):
+                return None
+            node = write.child_by_field_name("right")
+        return literal_items(node, lambda n: ANY if n.type == "variable_name" else self.key_of(n))
+
+    @staticmethod
+    def runs_before(write, node):
+        """True when each path to ``node`` in the same function first runs the assignment ``write``."""
+        block = write.parent.parent if write.parent.type == "expression_statement" else None
+        if block is None or block.type not in BLOCKS or write.end_byte > node.start_byte:
+            return False
+        while node is not None and node != block:
+            if node.type in CLOSURES:
+                return False
+            node = node.parent
+        return node is not None
+
+    def list_is_fixed(self, call):
+        """False for `in_array()` with a list whose values are not all literals; True for every other call."""
+        if self.text(call.child_by_field_name("function")).lstrip("\\").lower() != "in_array":
+            return True
+        args = self.args_of(call.child_by_field_name("arguments"))
+        items = self.fixed_items(args[1].node) if len(args) > 1 else None
+        return items is not None and all(is_literal(value) for _, value in items)
+
+    def shown(self, node):
+        return re.sub(r"\s+", " ", self.text(node))[:80]
 
     def sql_text(self, node):
         """Literal SQL text of a PHP string node with PHP escapes decoded, or None."""
@@ -980,15 +1532,13 @@ class Scope:
     def report(self, sink, taint):
         eng = self.eng
         eng.sinks_seen.add((sink.path, sink.span[0], sink.cls))
-        for f in taint:
-            if neutralized(sink.cls, f.neut):
+        for f in t_text(taint):
+            if neutralized(sink.cls, f.neut) or is_marker(f):
                 continue
-            if f.origin.param is not None:
-                if self.summary is not None:
-                    self.summary.add_hit(f.origin.param, Hit(sink, f.neut, f.weak, cap_steps(
-                        f.steps + ((sink.path, sink.span, "reaches " + sink.label),)), f.sans, f.assumed))
-            else:
+            if f.origin.param is None and not depends_on_caller(f):
                 eng.emit(f, sink)
+            elif self.summary is not None:
+                self.summary.add("hit", sink, f)
 
     def tick(self):
         eng = self.eng
@@ -1098,13 +1648,17 @@ class Scope:
     def ex_return(self, node, st):
         expr = self.first_named(node)
         t = self.ev(expr, st) if expr is not None else ()
-        if not self.is_closure and self.summary is not None and t:
-            self.summary.add_return(t_step(t, (self.path, span_of(node), "returned")))
+        t = t_step(t, (self.path, span_of(node), "returned"))
+        if self.is_closure:
+            self.returned = t_join(self.returned, t)
+        elif self.summary is not None:
+            for f in t:
+                self.summary.add("return", None, f)
         return None
 
     def ex_global(self, node, st):
         for c in node.named_children:
-            if c.type == "variable_name":
+            if c.type == "variable_name" and not initial(self.vname(c)):
                 st.pop(self.vname(c), None)
                 self.types[self.vname(c)] = None
         return st
@@ -1112,7 +1666,9 @@ class Scope:
     def ex_unset(self, node, st):
         for c in node.named_children:
             if c.type == "variable_name":
-                st.pop(self.vname(c), None)
+                self.set_facts(st, self.vname(c), ())
+            elif c.type == "subscript_expression":
+                self.assign(c, (), st)
         return st
 
     def ex_static_decl(self, node, st):
@@ -1152,13 +1708,8 @@ class Scope:
         cond = node.child_by_field_name("condition")
         self.ev(cond, st)
         pos, neg = self.guard_sets(cond)
-        then_in = dict(st)
-        for v in pos:
-            then_in.pop(v, None)
-        outs = [self.ex(node.child_by_field_name("body"), then_in)]
-        cur = dict(st)
-        for v in neg:
-            cur.pop(v, None)
+        outs = [self.ex(node.child_by_field_name("body"), self.checked(st, pos))]
+        cur = self.checked(st, neg)
         has_else = False
         for index, c in enumerate(node.children):
             if node.field_name_for_child(index) != "alternative":
@@ -1167,13 +1718,8 @@ class Scope:
                 cc = c.child_by_field_name("condition")
                 self.ev(cc, cur)
                 p2, n2 = self.guard_sets(cc)
-                branch = dict(cur)
-                for v in p2:
-                    branch.pop(v, None)
-                outs.append(self.ex(c.child_by_field_name("body"), branch))
-                cur = dict(cur)
-                for v in n2:
-                    cur.pop(v, None)
+                outs.append(self.ex(c.child_by_field_name("body"), self.checked(cur, p2)))
+                cur = self.checked(cur, n2)
             elif c.type == "else_clause":
                 has_else = True
                 outs.append(self.ex(c.child_by_field_name("body"), dict(cur)))
@@ -1226,17 +1772,50 @@ class Scope:
         if len(parts) < 2:
             return st
         iterable, target = parts[0], parts[1]
+        key, value = (target.named_children[0], target.named_children[-1]) if target.type == "pair" else (None, target)
         t = self.ev(iterable, st)
+        rounds = self.fixed_rounds(iterable, key, value)
+        if rounds:
+            return self.run_rounds(rounds, key, value, t, body, st)
 
         def run(state):
-            if target.type == "pair":
-                names = [x for x in target.named_children]
-                for x in names:
-                    self.assign(x, t, state)
-            else:
-                self.assign(target, t, state)
+            self.assign(key, t_keys(t), state)
+            self.assign(value, t_map(t, select, ANY), state)
             return self.ex(body, state)
         return self.run_loop(st, run)
+
+    def fixed_rounds(self, iterable, key, value):
+        """[(item key, {loop variable: literal})] of a loop over a fixed list, or None if no variable is literal."""
+        items = self.fixed_items(iterable)
+        if not items or len(items) * self.loop_rounds > MAX_LOOP_ROUNDS:
+            return None
+        counts, _ = self.writes()
+        # The loop itself counts as 2 writes: the variable must have no other write.
+        names = {self.vname(target): part for part, target in enumerate((key, value))
+                 if target is not None and target.type == "variable_name" and counts.get(self.vname(target)) == 2
+                 and not counts.get(ANY) and all(is_literal(item[part]) for item in items)}
+        return [(item[0], {name: item[part] for name, part in names.items()}) for item in items] if names else None
+
+    def run_rounds(self, rounds, key, value, t, body, st):
+        """Run the loop body once for each item, with the literal of this item as the key."""
+        jumps = body is not None and any(n.type in JUMPS for n in own_nodes(body))
+        saved = self.loop_keys, self.loop_rounds
+        self.loop_rounds *= len(rounds)
+        self.loop_depth += 1
+        try:
+            for item, literals in rounds:
+                self.loop_keys = {**saved[0], **literals}
+                state = dict(st)
+                self.assign(key, (), state)
+                self.assign(value, t_map(t, select, item), state)
+                out = self.ex(body, state)
+                st = state_join(st, out) if jumps else out  # a jump can skip a write of this round
+                if st is None:
+                    break
+        finally:
+            self.loop_keys, self.loop_rounds = saved
+            self.loop_depth -= 1
+        return st
 
     def ex_for(self, node, st):
         init = node.child_by_field_name("initialize")
@@ -1298,6 +1877,21 @@ class Scope:
         return joined
 
     # ------------------------------------------------------------------ guards
+    def guarded(self, node):
+        """(variable, literal key path) of a value that a check can clean, or None."""
+        base, dims = self.subscript_dims(node)
+        if base is None or base.type != "variable_name":
+            return None
+        path = tuple(self.key_of(d) for d in dims)
+        return (self.vname(base), path) if all(is_literal(k) for k in path) else None
+
+    def checked(self, st, targets):
+        """A copy of the state in which a check cleaned the targets of ``guarded``."""
+        out = dict(st)
+        for name, path in targets:
+            self.set_facts(out, name, t_map(self.facts(out, name), without, path) if path else ())
+        return out
+
     def guard_sets(self, node, depth=0):
         empty = (frozenset(), frozenset())
         if node is None or depth > 12:
@@ -1321,34 +1915,112 @@ class Scope:
                 p2, n2 = self.guard_sets(right, depth + 1)
                 return p1 & p2, n1 | n2
             if op in ("==", "===", "!=", "!==") and left is not None and right is not None:
-                var = other = None
-                if left.type == "variable_name":
-                    var, other = left, right
-                elif right.type == "variable_name":
-                    var, other = right, left
-                if var is not None and self.lit(other) is not None or (
-                        var is not None and other.type in ("integer", "float")):
-                    name = frozenset({self.vname(var)})
+                for call, other in ((left, right), (right, left)):
+                    if self.text(other).lower() == "false" and self.false_on_failure(call):
+                        name, _ = self.guard_sets(call, depth + 1)
+                        return (frozenset(), name) if op in ("==", "===") else (name, frozenset())
+                var, other = self.guarded(left), right
+                if var is None:
+                    var, other = self.guarded(right), left
+                if var is not None and (self.lit(other) is not None or other.type in ("integer", "float")):
+                    name = frozenset({var})
                     return (name, frozenset()) if op in ("==", "===") else (frozenset(), name)
             return empty
         if ty == "function_call_expression":
+            name = self.const_name(node.child_by_field_name("function")) or ""
+            if name in vr.GUARD_FUNCTIONS or name.startswith("ctype_") or name == "filter_var":
+                args = self.args_of(node.child_by_field_name("arguments"))
+                target = self.guarded(args[0].node) if args else None
+                if target is None or name == "filter_var" and (
+                        len(args) < 2 or self.const_name(args[1].node) not in vr.GUARD_FILTERS):
+                    return empty
+                return frozenset({target}), frozenset()
+        return self.project_check(node) if ty.endswith("call_expression") else empty
+
+    def false_on_failure(self, node):
+        """True for a filter_var() call that returns false for each value that its filter rejects."""
+        if node.type != "function_call_expression" or \
+                self.const_name(node.child_by_field_name("function")) != "filter_var":
+            return False
+        args = self.args_of(node.child_by_field_name("arguments"))
+        return len(args) == 2 or len(args) == 3 and vr.FILTER_FLAGS.match(self.text(args[2].node)) is not None
+
+    def project_check(self, node):
+        """``guard_sets`` of a project call: what the check in each possible target makes safe."""
+        args = self.args_of(node.child_by_field_name("arguments"))
+        sides = []
+        for decl in self.check_targets(node):
+            sides.append([set(), set()])
+            for safe, side in zip(sides[-1], self.eng.check_of(decl)):
+                for index, path in side:
+                    a = self.argument(decl, args, index)
+                    target = self.guarded(a.node) if a is not None and not a.spread else None
+                    if target is not None:
+                        safe.add((target[0], target[1] + path))
+            if sides[-1] == [set(), set()]:
+                break
+        pos, neg = (frozenset.intersection(*map(frozenset, side)) for side in zip(*sides)) if sides else (NONE, NONE)
+        return pos, neg
+
+    def check_targets(self, node):
+        """Every project declaration that a call can run, or nothing if one target is not in the project."""
+        eng = self.eng
+        if node.type == "function_call_expression":
             fn = node.child_by_field_name("function")
-            if fn is None or fn.type not in ("name", "qualified_name"):
-                return empty
-            name = self.text(fn).lstrip("\\").lower()
-            args = self.args_of(node.child_by_field_name("arguments"))
-            if not args or args[0].node is None or args[0].node.type != "variable_name":
-                return empty
-            var = frozenset({self.vname(args[0].node)})
-            if name in vr.GUARD_FUNCTIONS or name.startswith("ctype_"):
-                return var, frozenset()
-            if name == "filter_var" and len(args) > 1:
-                const = self.const_name(args[1].node)
-                if const in vr.GUARD_FILTERS:
-                    return var, frozenset()
-        return empty
+            return eng.function_candidates(self.text(fn), self.ns, self.imports) \
+                if fn is not None and fn.type in ("name", "qualified_name", "relative_name") else []
+        nm = node.child_by_field_name("name")
+        receiver = node.child_by_field_name("object") or node.child_by_field_name("scope")
+        if nm is None or nm.type != "name" or receiver is None:
+            return []
+        mname = self.text(nm).lower()
+        word = self.text(receiver).lower()
+        if word == "$this" or receiver.type in ("name", "qualified_name", "relative_scope", "relative_name"):
+            key = self.class_key if word == "$this" else self.scope_class(receiver)
+            found = [eng.find_method(key, mname)] if key else [None]
+            if word in ("$this", "static"):  # a subclass can replace the method
+                found += [d for d in eng.methods_by_name.get(mname, ()) if key in eng.class_chain(d.class_key)]
+        else:
+            classes = self.receiver_classes(receiver)
+            found = eng.methods_by_name.get(mname, []) if classes is None else \
+                [eng.find_method(key, mname) for key in sorted(classes)]
+        return [] if None in found else found
 
     # -------------------------------------------------------------- assignment
+    @staticmethod
+    def facts(st, key):
+        return st[key] if key in st else initial(key)
+
+    @staticmethod
+    def set_facts(st, key, t):
+        if t or initial(key):
+            st[key] = t
+        else:
+            st.pop(key, None)
+
+    def write_keys(self, st, key, path, placed):
+        """Store facts that ``t_place`` put under ``path``; a known value replaces a literal path."""
+        old = self.facts(st, key)
+        if all(is_literal(k) for k in path) and not any(is_marker(f) for f in placed):
+            old = t_map(old, without, path)
+        self.set_facts(st, key, t_join(placed, old))
+
+    def write_element(self, base, path, t, st, step_node, shown):
+        """Write to one key path of a variable or property."""
+        if base is None:
+            return
+        placed = t_place(t_step(t, (self.path, span_of(step_node), "stored into " + shown)), path)
+        if base.type == "variable_name":
+            self.write_keys(st, self.vname(base), path, placed)
+        elif base.type in ("member_access_expression", "nullsafe_member_access_expression",
+                           "scoped_property_access_expression"):
+            ident = self.prop_ident(base)
+            if ident is not None:
+                self.store_prop(ident[1], ident[2], t_place(t, path), step_node, shown[len(self.shown(base)):])
+            key = ident[0] if ident is not None else self.prop_key(base)
+            if key:
+                self.write_keys(st, key, path, placed)
+
     def prop_key(self, node):
         parts = []
         n = node
@@ -1363,6 +2035,16 @@ class Scope:
         parts.append(self.vname(n))
         return "->".join(reversed(parts))
 
+    def list_items(self, target):
+        """(key, target) of each entry of `list(...)` or `[...]` on the left side."""
+        kids = [c for c in target.children if c.type != "comment"]
+        position = 0
+        for i, c in enumerate(kids):
+            if c.type == ",":
+                position += 1
+            elif c.is_named and not (i + 1 < len(kids) and kids[i + 1].type == "=>"):
+                yield self.key_of(kids[i - 2]) if kids[i - 1].type == "=>" else str(position), c
+
     def assign(self, target, t, st, step_node=None):
         if target is None:
             return
@@ -1370,16 +2052,11 @@ class Scope:
         if ty == "variable_name":
             name = self.vname(target)
             self.types[name] = None
-            if t:
-                st[name] = t_step(t, (self.path, span_of(step_node or target), "assigned to $" + name))
-            else:
-                st.pop(name, None)
+            self.set_facts(st, name, t_step(
+                t, (self.path, span_of(step_node or target), "assigned to $" + name)))
         elif ty == "list_literal":
-            kids = target.children
-            key_idx = {i - 1 for i, c in enumerate(kids) if c.type == "=>"}
-            for i, c in enumerate(kids):
-                if c.is_named and i not in key_idx and c.type != "comment":
-                    self.assign(c, t, st, step_node)
+            for key, item in self.list_items(target):
+                self.assign(item, t_map(t, select, key), st, step_node)
         elif ty == "array_element_initializer":
             named = target.named_children
             if named:
@@ -1388,29 +2065,11 @@ class Scope:
             self.assign(self.first_named(target), t, st, step_node)
         elif ty == "subscript_expression":
             base, dims = self.subscript_dims(target)
-            if base is not None and base.type == "variable_name":
-                name = self.vname(base)
-                key = self.globals_key(name, dims)
-                if key is not None:
-                    step = t_step(t, (self.path, span_of(step_node or target), "stored into $" + key)) if t else ()
-                    if len(dims) == 1:
-                        if step:
-                            st[key] = step
-                        else:
-                            st.pop(key, None)
-                    elif step:
-                        st[key] = t_join(st.get(key, ()), step)
-                elif t:
-                    st[name] = t_join(st.get(name, ()), t_step(
-                        t, (self.path, span_of(step_node or target), "stored into $" + name)))
-            elif base is not None and base.type in ("member_access_expression",
-                                                    "nullsafe_member_access_expression"):
-                self.assign_prop(base, t, st, step_node or target, False)
-            elif base is not None and base.type == "scoped_property_access_expression":
-                self.assign_prop(base, t, st, step_node or target, False)
+            self.write_element(base, tuple(self.key_of(d) for d in dims), t, st, step_node or target,
+                               self.shown(target))
         elif ty in ("member_access_expression", "nullsafe_member_access_expression",
                     "scoped_property_access_expression"):
-            self.assign_prop(target, t, st, step_node or target, True)
+            self.assign_prop(target, t, st, step_node or target)
 
     def prop_ident(self, node):
         """(state key, class key, property) for $this->p and self::$p / static::$p / Class::$p."""
@@ -1446,16 +2105,20 @@ class Scope:
         info = self.eng.classes.get(ck)
         return "%s::$%s" % (info.display if info is not None else ck, prop.lstrip(":"))
 
-    def store_prop(self, ck, prop, t, node):
-        step = (self.path, span_of(node), "Stored in property " + self.prop_label(ck, prop))
-        for f in t:
-            f2 = f._replace(steps=cap_steps(f.steps + (step,)))
-            if f.origin.param is not None:
-                if self.summary is not None:
-                    self.summary.add_prop_write(f.origin.param, ck, prop,
-                                                RetVariant(f2.neut, f2.weak, f2.steps, f2.sans, f2.assumed))
-            else:
-                self.eng.add_prop_facts((ck, prop), (f2,))
+    def store_prop(self, ck, prop, t, node, keys=""):
+        """Store facts in a property of the class; ``keys`` is the written index text for the step."""
+        step = (self.path, span_of(node), "Stored in property " + self.prop_label(ck, prop) + keys)
+        for f in t_step(t, step):
+            self.put_prop(ck, prop, f)
+
+    def put_prop(self, ck, prop, f):
+        if is_marker(f):
+            return
+        f = export(f)
+        if f.origin.param is None and not depends_on_caller(f):
+            self.eng.add_prop_facts((ck, prop), (f,))
+        elif self.summary is not None:
+            self.summary.add("property", (ck, prop), f)
 
     def read_prop(self, node, ck, prop):
         eng = self.eng
@@ -1471,31 +2134,36 @@ class Scope:
                                         for f in facts))
         return out
 
+    def read_ident(self, node, ident, st):
+        """Facts of a property: what this scope stored, and what the class stored elsewhere."""
+        key, ck, prop = ident
+        own = []
+        outside = []
+        for f in self.facts(st, key):
+            (outside if f.origin == OUTSIDE[0].origin else own).append(f)
+        out = tuple(own)
+        for f in outside:
+            facts = self.read_prop(node, ck, prop)
+            for path in sorted(f.minus):
+                facts = t_map(facts, without, path)
+            out = t_join(out, facts)
+        return out
+
     def ev_scoped_prop(self, node, st):
         ident = self.prop_ident(node)
-        if ident is None:
-            return ()
-        key, ck, prop = ident
-        if key in st:
-            return st[key]
-        return self.read_prop(node, ck, prop)
+        return self.read_ident(node, ident, st) if ident is not None else ()
 
-    def assign_prop(self, target, t, st, step_node, strong=False):
+    def assign_prop(self, target, t, st, step_node):
         ident = self.prop_ident(target)
-        if ident is not None:
-            key, ck, prop = ident
-            if t:
-                self.store_prop(ck, prop, t, step_node)
-            local = t_step(t, (self.path, span_of(step_node), "stored into $" + key)) if t else ()
-            if strong:
-                st[key] = local
-            elif t:
-                st[key] = t_join(st.get(key, ()), local)
+        key = ident[0] if ident is not None else self.prop_key(target)
+        if not key:
             return
-        key = self.prop_key(target)
-        if key and t:
-            st[key] = t_join(st.get(key, ()), t_step(
-                t, (self.path, span_of(step_node), "stored into $" + key)))
+        local = t_step(t, (self.path, span_of(step_node), "stored into $" + key))
+        if ident is not None:
+            self.store_prop(ident[1], ident[2], t, step_node)
+            st[key] = local
+        elif t:
+            st[key] = t_join(st.get(key, ()), local)
 
     # -------------------------------------------------------------- expressions
     def ev(self, node, st):
@@ -1524,11 +2192,40 @@ class Scope:
 
     def ev_variable(self, node, st):
         name = self.vname(node)
-        if name in vr.SUPERGLOBAL_SOURCES:
-            return self.source(node, "request_global", "$" + name)
-        if name == "GLOBALS":
-            return self.read_globals(None, st)
+        if initial(name):
+            return self.read_request(node, name, [], st)
         return st.get(name, ())
+
+    def read_request(self, node, name, dims, st):
+        """A superglobal, or one key of it, with the keys that this scope checked or replaced."""
+        t = self.facts(st, name)
+        for d in dims:
+            t = t_map(t, select, self.key_of(d))
+        outside = [f for f in t if f.origin == OUTSIDE[0].origin]
+        own = tuple(self.reread(f, node, name) for f in t if f.origin != OUTSIDE[0].origin)
+        if not outside:
+            return own
+        keys = [self.lit(d) if d is not None else None for d in dims]
+        neut, upload = NONE, name == "_FILES"
+        if name == "_SERVER":
+            if not keys or keys[0] is None or not vr.is_client_server_key(keys[0]):
+                return own
+            neut = vr.SERVER_KEY_NEUTRALIZED.get(keys[0], NONE)
+        elif upload and len(keys) >= 2 and keys[1] in vr.FILES_SERVER_KEYS:
+            return own
+        minus = frozenset.intersection(*(f.minus for f in outside))
+        source = self.source(node, "request_global", self.text(node), upload=upload, neut=neut)
+        return t_join(tuple(f._replace(minus=minus) for f in source), own)
+
+    def reread(self, f, node, name):
+        """A value that this scope took from the same superglobal, changed and stored in it again.
+
+        This read is its source, as for an unchanged value, so the finding keeps its id.
+        """
+        if f.origin.kind != "request_global" or not f.origin.label.startswith("$" + name):
+            return f
+        source, = self.source(node, "request_global", self.text(node), upload=f.origin.upload)
+        return f._replace(origin=source.origin, steps=source.steps)
 
     def subscript_dims(self, node):
         """(base node, index nodes from innermost to outermost; None for `[]`)."""
@@ -1541,63 +2238,28 @@ class Scope:
         dims.reverse()
         return n, dims
 
-    def globals_key(self, name, dims):
-        """State key of `$GLOBALS['lit']...`; quotes keep it apart from variable names."""
-        if name == "GLOBALS" and dims and dims[0] is not None:
-            lit = self.lit(dims[0])
-            if lit is not None:
-                return "GLOBALS['%s']" % lit
-        return None
-
-    def read_globals(self, key, st):
-        """Taint of one $GLOBALS key, or of every key when the key is not a literal."""
-        out = st.get("GLOBALS", ())
-        for k, v in st.items():
-            if key is None and k.startswith("GLOBALS['") or k == key:
-                out = t_join(out, v)
-        return out
-
     def ev_subscript(self, node, st):
         n, dims = self.subscript_dims(node)
-        if n is not None and n.type == "variable_name":
-            name = self.vname(n)
-            if name == "GLOBALS":
-                for d in dims:
-                    if d is not None and d.type not in ("string", "integer", "name", "encapsed_string"):
-                        self.ev(d, st)
-                return self.read_globals(self.globals_key(name, dims), st)
-            if name in vr.SUPERGLOBAL_SOURCES or name == "_SERVER":
-                keys = [self.lit(d) if d is not None else None for d in dims]
-                if name == "_SERVER":
-                    if keys and keys[0] is not None and vr.is_client_server_key(keys[0]):
-                        return self.source(node, "request_global", self.text(node),
-                                           neut=vr.SERVER_KEY_NEUTRALIZED.get(keys[0], NONE))
-                    return ()
-                upload = False
-                if name == "_FILES":
-                    if len(keys) >= 2 and keys[1] in vr.FILES_SERVER_KEYS:
-                        return ()
-                    upload = True
-                for d in dims:
-                    if d is not None and d.type not in ("string", "integer", "name"):
-                        self.ev(d, st)
-                return self.source(node, "request_global", self.text(node), upload=upload)
-        base = self.ev(n, st)
         for d in dims:
             if d is not None and d.type not in ("string", "integer", "name", "encapsed_string"):
                 self.ev(d, st)
-        return base
+        if n is not None and n.type == "variable_name" and initial(self.vname(n)):
+            return self.read_request(node, self.vname(n), dims, st)
+        t = self.ev(n, st)
+        for d in dims:
+            t = t_map(t, select, self.key_of(d))
+        return t_step(t, (self.path, span_of(node), "read from " + self.shown(node)))
 
     def ev_member_access(self, node, st):
         ident = self.prop_ident(node)
         if ident is not None:
-            if ident[0] in st:
-                return st[ident[0]]
-            return self.read_prop(node, ident[1], ident[2])
+            return self.read_ident(node, ident, st)
         key = self.prop_key(node)
         if key is not None and key in st:
             return st[key]
-        return self.ev(node.child_by_field_name("object"), st)
+        name = node.child_by_field_name("name")
+        field = self.text(name) if name is not None and name.type == "name" else ANY
+        return t_map(self.ev(node.child_by_field_name("object"), st), select, field)
 
     def ev_assignment(self, node, st):
         left = node.child_by_field_name("left")
@@ -1626,7 +2288,8 @@ class Scope:
             new = t_join(self.ev(left, st), t)
             self.assign(left, new, st, node)
             return new
-        self.assign(left, (), st)
+        if op != "+=" or left is None or left.type != "subscript_expression":  # `+=` can join two arrays
+            self.assign(left, (), st)
         return ()
 
     def ev_binary(self, node, st):
@@ -1640,7 +2303,8 @@ class Scope:
         for op, right in reversed(chain):
             value = self.ev(right, st)
             if op == ".":
-                value = mark_sql_position(value, sql_before)
+                acc = t_text(acc)
+                value = mark_sql_position(t_text(value), sql_before)
                 sql_before += self.sql_text(right) or ""
             else:
                 sql_before = ""
@@ -1653,15 +2317,8 @@ class Scope:
         alt = node.child_by_field_name("alternative")
         tc = self.ev(cond, st)
         pos, neg = self.guard_sets(cond)
-        if pos or neg:
-            then_st = dict(st)
-            for v in pos:
-                then_st.pop(v, None)
-            else_st = dict(st)
-            for v in neg:
-                else_st.pop(v, None)
-        else:
-            then_st = else_st = st
+        then_st = self.checked(st, pos) if pos or neg else st
+        else_st = self.checked(st, neg) if pos or neg else st
         tb = self.ev(body, then_st) if body is not None else tc
         ta = self.ev(alt, else_st)
         return t_join(tb, ta)
@@ -1673,7 +2330,9 @@ class Scope:
     def ev_update(self, node, st):
         arg = node.child_by_field_name("argument")
         if arg is not None and arg.type == "variable_name":
-            st.pop(self.vname(arg), None)
+            self.set_facts(st, self.vname(arg), ())
+        elif arg is not None and arg.type == "subscript_expression":
+            self.assign(arg, (), st)
         return ()
 
     def ev_cast(self, node, st):
@@ -1687,11 +2346,25 @@ class Scope:
     def ev_wrap(self, node, st):
         return self.ev(self.first_named(node), st)
 
-    def ev_union(self, node, st):
+    def ev_array(self, node, st):
         t = ()
-        for c in node.named_children:
-            if c.type != "comment":
-                t = t_join(t, self.ev(c, st))
+        position = 0
+        for item in node.named_children:
+            kids = [c for c in item.named_children if c.type != "comment"]
+            if item.type != "array_element_initializer" or not kids:
+                continue
+            value = self.ev(kids[-1], st)
+            if kids[-1].type == "variadic_unpacking":
+                t = t_join(t, t_map(value, renumber))
+                position = None
+                continue
+            if len(kids) > 1:
+                t = t_join(t, t_text(self.ev(kids[0], st)))  # an untrusted key
+                key = self.key_of(kids[0])
+            else:
+                key = ANY if position is None else str(position)
+            position = next_position(position, key)
+            t = t_join(t, t_place(value, (key,)))
         return t
 
     def ev_sequence(self, node, st):
@@ -1733,9 +2406,9 @@ class Scope:
             elif ty == "dynamic_variable_name":
                 inner = self.first_named(c)
                 if inner is not None and inner.type == "name":
-                    t = t_join(t, st.get(self.text(inner), ()))
+                    t = t_join(t, t_text(st.get(self.text(inner), ())))
             else:
-                t = t_join(t, mark_sql_position(self.ev(c, st), "".join(sql_before)))
+                t = t_join(t, mark_sql_position(t_text(self.ev(c, st)), "".join(sql_before)))
         return t
 
     def ev_encapsed(self, node, st):
@@ -1763,58 +2436,52 @@ class Scope:
         return ()
 
     def ev_closure(self, node, st):
+        self.run_closure(node, st, {})
+        return ()
+
+    def run_closure(self, node, st, given):
+        """Evaluate a closure or an arrow function with the facts ``given`` for its parameters.
+
+        Returns the facts of its result, or None if the engine did not analyze all of it.
+        """
         body = node.child_by_field_name("body")
         if body is None:
-            return ()
-        params = {n for n, _ in self.eng.params_of(self.data, node)}
-        outer = set(params)
-        cst = {}
+            return None
+        arrow = node.type == "arrow_function"
+        params = {p.name for p in self.eng.params_of(self.data, node)}
+        captured = set(st) | set(self.param_keys) | set(self.loop_keys) if arrow else set()
         for c in node.named_children:
             if c.type == "anonymous_function_use_clause":
                 for v in c.named_children:
                     if v.type == "by_ref":
                         v = self.first_named(v)
                     if v is not None and v.type == "variable_name":
-                        name = self.vname(v)
-                        outer.add(name)
-                        if name in st:
-                            cst[name] = st[name]
-        for k, v in st.items():
-            if k.startswith("this->"):
-                cst[k] = v
-        for p in params:
-            cst.pop(p, None)
-        self.run_child(node, cst, outer, lambda child, state: child.ex_seq(body.children, state))
-        return ()
-
-    def ev_arrow(self, node, st):
-        body = node.child_by_field_name("body")
-        if body is None:
-            return ()
-        cst = dict(st)
-        params = {n for n, _ in self.eng.params_of(self.data, node)}
-        for p in params:
-            cst.pop(p, None)
-        self.run_child(node, cst, params, lambda child, state: child.ev(body, state))
-        return ()
-
-    def run_child(self, node, cst, outer, fn):
-        """Evaluate a closure body; ``outer`` names the variables whose value comes from outside it."""
-        signature = (node.start_byte, tuple(sorted((k, tuple(sorted(map(repr, fact_sigs(v)))))
-                                                   for k, v in cst.items())))
+                        captured.add(self.vname(v))
+        cst = {k: v for k, v in st.items() if (k in captured or initial(k)) and k not in params}
+        cst.update((name, t) for name, t in given.items() if t)
+        param_keys, loop_keys = ({n: k for n, k in keys.items() if n in captured - params}
+                                 for keys in (self.param_keys, self.loop_keys))
+        signature = (node.start_byte, frozenset(loop_keys.items()),
+                     frozenset((k, frozenset(map(fact_key, v))) for k, v in cst.items()))
         if signature in self.closure_seen:
-            return
-        self.closure_seen.add(signature)
+            return self.closure_seen[signature]
         info = {"path": self.path, "name": "{closure}", "kind": "closure",
                 "span": span_dict(span_of(node))}
         child = Scope(self.eng, self.path, self.data, self.ns, self.imports, self.class_key, info,
                       self.owner, self.summary, True, self.closure_seen)
         child.loop_depth = self.loop_depth
-        child.types = dict.fromkeys(outer)
+        child.types = dict.fromkeys(params if arrow else params | captured)  # their value comes from outside
+        child.param_keys, child.loop_keys, child.loop_rounds = param_keys, loop_keys, self.loop_rounds
+        self.closure_seen[signature] = None
         try:
-            fn(child, cst)
+            if arrow:
+                child.returned = child.ev(body, cst)
+            else:
+                child.ex_seq(body.children, cst)
+            self.closure_seen[signature] = child.returned
         except _ScopeBudget:
             self.eng.scope_budget(self.path, "{closure}")
+        return self.closure_seen[signature]
 
     # ------------------------------------------------------------------- calls
     def args_of(self, node):
@@ -1837,7 +2504,7 @@ class Scope:
         return out
 
     def ev_args(self, args, st):
-        return [self.ev(a.node, st) for a in args]
+        return [t_map(self.ev(a.node, st), select, ANY) if a.spread else self.ev(a.node, st) for a in args]
 
     def ev_function_call(self, node, st):
         fn = node.child_by_field_name("function")
@@ -1847,11 +2514,12 @@ class Scope:
             return ()
         if fn.type in ("name", "qualified_name", "relative_name"):
             return self.call_named(node, self.text(fn), args, ats, st)
-        ft = self.ev(fn, st)
+        ft = tuple(f for f in self.ev(fn, st) if not is_marker(f))
         if ft:
             self.report(self.mk_sink("code_injection", "dynamic_call", node, None,
                                      "dynamic function call", "medium",
-                                     notes=("The called function name is attacker-influenced.",)), ft)
+                                     notes=("The called function name is attacker-influenced.",)),
+                        t_map(ft, collapse))
         return ()
 
     def call_named(self, node, raw, args, ats, st):
@@ -1861,6 +2529,8 @@ class Scope:
             name = low
         elif low.startswith("\\") and "\\" not in low[1:]:
             name = low[1:]
+        if name in vr.CALLBACK_ARGUMENTS:
+            self.open_callbacks(name, args)
         if name is not None:
             result = self.catalog(name, node, args, ats, st)
             if result is not None:
@@ -1870,8 +2540,12 @@ class Scope:
             return self.call_project(decls[0], node, args, ats)
         if decls:
             return self.fork(decls, node, args, ats)
+        return self.unknown_call(node, ats)
+
+    def unknown_call(self, node, ats):
+        """A call that is not followed: its result is not reported, but it is not known to be clean."""
         self.eng.unknown.add((self.path, node.start_byte))
-        return ()
+        return UNSURE if any(ats) else ()
 
     def catalog(self, name, node, args, ats, st):
         """Evaluate catalog behaviour; returns (taint,) or None when the name is unknown."""
@@ -1915,7 +2589,8 @@ class Scope:
                         if lead.lower().startswith(("http://", "https://")):
                             kind = "ssrf"  # the attacker chooses the host of a remote URL
                     self.report(self.mk_sink(kind, name, node, i, "%s() argument %d" % (name, i + 1),
-                                             conf, None, notes), ats[i])
+                                             conf, None, notes),
+                                t_map(ats[i], collapse) if name in vr.ARRAY_SINKS else ats[i])
             if n and name == "file_get_contents":
                 # An attacker-chosen scheme or host also controls the returned content.
                 lead = self.lead_operand(args[0].node)
@@ -1925,9 +2600,10 @@ class Scope:
         if name in ("print_r", "var_export"):
             if n >= 2 and args[1].node is not None and args[1].node.type == "boolean" \
                     and self.text(args[1].node).lower() == "true":
-                return (ats[0],)
+                return (t_map(ats[0], collapse),)
             if n:
-                self.report(self.mk_sink("xss", name, node, 0, "%s() argument 1" % name), ats[0])
+                self.report(self.mk_sink("xss", name, node, 0, "%s() argument 1" % name),
+                            t_map(ats[0], collapse))
             return ((),)
         if name == "preg_replace":
             pattern = self.lit(args[0].node) if n else None
@@ -1965,19 +2641,12 @@ class Scope:
             for x in ats:
                 t = t_join(t, x)
             return (t_sanitize(t, name, self.path, span_of(node), san[0], san[1]),)
+        if name in vr.ARRAY_REINDEX and n and any(f.at or f.minus for f in ats[0]):
+            self.assign(args[0].node, t_map(ats[0], any_key), st, node)
         if name == "array_map" and n >= 2:
-            decl = self.callable_decl(args[0].node)
-            summ = self.eng.summaries.get(decl.id) if decl is not None else None
-            if summ is not None:
-                self.eng.resolved.add((self.path, node.start_byte))
-                if self.owner is not None:
-                    self.eng.deps.setdefault(decl.id, set()).add(self.owner.id)
-                taint = ()
-                for x in ats[1:]:
-                    taint = t_join(taint, x)
-                if not taint:
-                    return ((),)
-                return (self.apply_summary(decl, summ, node, {0: [(1, taint)]}),)
+            result = self.map_elements(node, args, ats, st)
+            if result is not None:
+                return (result,)
         if name in vr.PASSTHROUGH:
             spec = vr.PASSTHROUGH[name]
             t = ()
@@ -1985,21 +2654,95 @@ class Scope:
                 if spec is None or (isinstance(spec[0], str) and i >= spec[1]) or \
                         (not isinstance(spec[0], str) and i in spec):
                     t = t_join(t, x)
-            return (t,)
+            return (self.moved_keys(name, args, t),)
         if name in vr.OUT_PARAMS:
             tgt, srcp = vr.OUT_PARAMS[name]
             if n > max(tgt, srcp) and args[tgt].node is not None:
-                self.assign(args[tgt].node, ats[srcp], st, node)
+                self.assign(args[tgt].node, t_text(ats[srcp]), st, node)
             return ((),)
         if name in vr.ARRAY_APPEND and n >= 2 and args[0].node is not None:
             extra = ()
             for x in ats[1:]:
                 extra = t_join(extra, x)
-            self.assign(args[0].node, extra, st, node)
+            base, dims = self.subscript_dims(args[0].node)
+            self.write_element(base, tuple(self.key_of(d) for d in dims) + (ANY,), extra, st, node,
+                               self.shown(args[0].node))
             return ((),)
         if handled:
             return ((),)
         return None
+
+    def map_elements(self, node, args, ats, st):
+        """Result of array_map() with a callback that the engine knows, else None.
+
+        The callback changes the values. With exactly one array, the result has the keys of that array.
+        """
+        callback = args[0].node
+        if callback is None or any(a.spread or a.name for a in args):
+            return None
+        keys = t_place(t_keys(ats[1]), (KEYS,)) if len(args) == 2 else ()
+        elements = [t_map(t, select, ANY) for t in ats[1:]]
+        decl = self.callable_decl(callback)
+        if decl is not None:
+            self.eng.resolved.add((self.path, node.start_byte))
+            if self.owner is not None:
+                self.eng.deps.setdefault(decl.id, set()).add(self.owner.id)
+            result = self.apply_summary(decl, self.eng.summaries[decl.id], node, {
+                p: [(p + 1, t)] for p, t in self.element_params(decl.params, elements).items()}, lambda index: ANY)
+        elif callback.type in CLOSURES:
+            params = self.eng.params_of(self.data, callback)
+            result = self.run_closure(callback, st, {
+                params[p].name: t_step(t, (self.path, span_of(callback), "element passed to the callback"))
+                for p, t in self.element_params(params, elements).items()})
+            if result is None or "func_get_arg" in self.text(callback):
+                return None
+            if any(is_marker(f) for f in result):   # an unknown function gives the result
+                for t in elements:
+                    result = t_join(result, t)
+        else:
+            name = vr.fold(self.lit(callback) or "")
+            sanitizer = vr.sanitizer_for(name) if name.isidentifier() and not self.callable_decls(callback) else None
+            if sanitizer is None:
+                return None
+            t = ats[1]
+            for other in ats[2:]:
+                t = t_join(t, other)
+            if len(args) > 2:
+                t = t_map(t, any_key)
+            return t_join(t_sanitize(t, name, self.path, span_of(node), *sanitizer), keys)
+        return t_join(t_place(result, (ANY,)), keys)
+
+    @staticmethod
+    def element_params(params, elements):
+        """{parameter index: facts} of a callback that gets one element of each array."""
+        out = {}
+        for i, t in enumerate(elements):
+            if i < len(params) and not params[i].variadic:
+                out[i] = t
+            elif params and params[-1].variadic:
+                last = len(params) - 1
+                out[last] = t_join(out.get(last, ()), t_place(t, (str(i - last),)))
+        return out
+
+    def moved_keys(self, name, args, t):
+        """Taint of a passthrough function: the result has the keys that the function gives it."""
+        if name in vr.ANY_KEY_FUNCTIONS:
+            return t_map(t, any_key)
+        if name in vr.RENUMBER_FUNCTIONS:
+            return t_map(t, renumber)
+        if name in vr.ELEMENT_FUNCTIONS:
+            return t_map(t, select, ANY)
+        if name in vr.COLLAPSE_FUNCTIONS:
+            return t_map(t, collapse)
+        if name == "array_keys":
+            return t_keys(t)
+        if name == "array_column":
+            column = args[1].node if len(args) > 1 else None
+            row = t_map(t, select, ANY)
+            if column is not None and column.type != "null":
+                row = t_map(row, select, self.key_of(column))
+            return t_place(row, (ANY,))
+        return t
 
     @staticmethod
     def has_e_modifier(pattern):
@@ -2036,8 +2779,8 @@ class Scope:
         site = (self.path, node.start_byte)
         if len(decls) > MAX_CANDIDATES:
             eng.over_cap.add(site)
-            eng.unknown.add(site)
-            return ()
+            eng.open_calls.update(decl.id for decl in decls)
+            return self.unknown_call(node, ats)
         eng.forked.add(site)
         result = ()
         for decl in decls:
@@ -2051,7 +2794,8 @@ class Scope:
         if self.owner is not None:
             eng.deps.setdefault(decl.id, set()).add(self.owner.id)
         summ = eng.summaries.get(decl.id)
-        if summ is None or summ.empty():
+        if summ is None or not summ.effects:
+            self.mark_called(decl)
             return ()
         np = len(decl.params)
         ptaint = {}
@@ -2069,31 +2813,88 @@ class Scope:
             else:
                 targets = []
             for p in targets:
-                ptaint.setdefault(p, []).append((ai, ats[ai]))
-        return self.apply_summary(decl, summ, node, ptaint, assumed)
+                t = ats[ai]
+                if decl.params[p].variadic:   # the parameter is an array of the arguments
+                    t = t_place(t, (ANY if a.spread or a.name else str(ai - p),))
+                ptaint.setdefault(p, []).append((ai, t))
+        keys = {}
+
+        def bind(index):
+            if index not in keys:
+                keys[index] = self.argument_key(decl, args, index)
+            return keys[index]
+        return self.apply_summary(decl, summ, node, ptaint, bind, assumed)
+
+    def mark_called(self, decl):
+        if self.owner is None or self.owner.id != decl.id:
+            self.eng.called.add(decl.id)
+
+    def argument_key(self, decl, args, index):
+        """The array key that a call passes in one parameter."""
+        a = self.argument(decl, args, index)
+        if a is None:
+            return decl.params[index].default
+        return ANY if a.spread else self.key_of(a.node)
+
+    @staticmethod
+    def argument(decl, args, index):
+        """The Arg of a call that fills one parameter (a spread can fill it), or None if the call has none."""
+        return next((a for position, a in enumerate(args) if a.spread or a.name == decl.params[index].name
+                     or a.name is None and position == index), None)
+
+    def open_callbacks(self, name, args):
+        """WordPress can call a registered callback with any argument."""
+        node = next((a.node for position, a in enumerate(args)
+                     if a.name == "callback" or a.name is None and position == vr.CALLBACK_ARGUMENTS[name]), None)
+        nodes = [node]
+        if name == "register_rest_route":
+            nodes = []
+            stack = [node]
+            while stack:
+                n = stack.pop()
+                if n is None or n.type != "array_creation_expression":
+                    continue
+                for item in n.named_children:
+                    kids = [c for c in item.named_children if c.type != "comment"]
+                    if len(kids) > 1 and self.lit(kids[0]) in vr.CALLBACK_KEYS:
+                        nodes.append(kids[-1])
+                    elif kids:
+                        stack.append(kids[-1])
+        for n in nodes:
+            self.eng.open_calls.update(decl.id for decl in self.callable_decls(n))
 
     def callable_decl(self, node):
-        """Resolve array($this, 'name') / 'function_name' callables to project code."""
+        """The one project declaration that a callable names, or None."""
+        decls = self.callable_decls(node)
+        if len(decls) > 1:
+            self.eng.ambiguous.add((self.path, node.start_byte))
+        return decls[0] if len(decls) == 1 else None
+
+    def callable_decls(self, node):
+        """Resolve array($this, 'name'), 'Class::name' and 'function_name' callables to project code."""
         if node is None:
-            return None
-        if node.type == "string":
-            literal = self.lit(node)
-            decls = self.eng.function_candidates(literal, self.ns, self.imports) if literal else []
-            if len(decls) > 1:
-                self.eng.ambiguous.add((self.path, node.start_byte))
-            return decls[0] if len(decls) == 1 else None
+            return []
+        if node.type in ("string", "encapsed_string"):
+            literal = self.lit(node) or ""
+            cls, _, method = literal.rpartition("::")
+            if cls:
+                decl = self.eng.find_method(vr.fold(cls), method.lower())
+                return [decl] if decl is not None else []
+            return self.eng.function_candidates(literal, self.ns, self.imports) if literal else []
         if node.type != "array_creation_expression":
-            return None
+            return []
         items = [c for c in node.named_children if c.type == "array_element_initializer"]
         if len(items) != 2:
-            return None
+            return []
         first = items[0].named_children[-1] if items[0].named_children else None
         second = items[1].named_children[-1] if items[1].named_children else None
         method = self.lit(second)
+        if first is not None and first.type == "by_ref":
+            first = self.first_named(first)
         if first is None or not method:
-            return None
+            return []
         key = None
-        if first.type == "variable_name" and self.vname(first) == "this":
+        if first.type == "variable_name" and self.vname(first) == "this" or self.text(first) == "__CLASS__":
             key = self.class_key
         elif first.type == "string" and self.lit(first):
             key = self.eng.class_key(self.lit(first), self.ns, self.imports)
@@ -2103,53 +2904,53 @@ class Scope:
                 word = self.text(parts[0]).lower()
                 key = self.class_key if word in ("self", "static") else self.eng.class_key(
                     self.text(parts[0]), self.ns, self.imports)
-        return self.eng.find_method(key, method.lower()) if key else None
+        decl = self.eng.find_method(key, method.lower()) if key else None
+        return [decl] if decl is not None else []
 
-    def apply_summary(self, decl, summ, node, ptaint, assumed=NONE):
-        """Apply the callee summary; ``assumed`` marks every result when the target is a guess."""
-        eng = self.eng
+    def apply_summary(self, decl, summ, node, ptaint, bind, assumed=NONE):
+        """Apply the callee summary at one call.
+
+        ``ptaint``: parameter -> [(argument index, facts)]. ``bind`` gives the key that the call passes in
+        a parameter. ``assumed`` marks every result when the target is a guess.
+        """
+        self.mark_called(decl)
         call_span = span_of(node)
-        result = ()
-        for p, entries in ptaint.items():
-            hits = summ.hits.get(p, {}).values()
-            variants = summ.ret_params.get(p, {}).values()
-            for ai, taint in entries:
-                call_step = (self.path, call_span, "argument %d passed to %s()" % (ai + 1, decl.display))
+        result = []
+        for kind, param, effect in summ.items():
+            used = effect.fact
+            if param is None:
+                f = bind_fact(used, bind)
+                if f is None:
+                    continue
+                f = f._replace(assumed=f.assumed | assumed)
+                if kind == "return":
+                    step = (self.path, call_span, "returned by %s()" % decl.display)
+                    f = f._replace(steps=cap_steps(f.steps + (step,)), inter=True)
+                self.deliver(kind, effect.target, f, result)
+                continue
+            for ai, taint in ptaint.get(param, ()):
+                step = (self.path, call_span, "argument %d passed to %s()" % (ai + 1, decl.display))
                 for f in taint:
-                    base = f.assumed | assumed
-                    for h in hits:
-                        if neutralized(h.sink.cls, f.neut | h.neut):
-                            continue
-                        merged = Fact(f.origin, cap_steps(f.steps + (call_step,) + h.steps[:-1]),
-                                      f.neut | h.neut, f.weak | h.weak,
-                                      (f.sans + h.sans)[:MAX_SANITIZERS], True, base | h.assumed)
-                        self.report(h.sink, (merged,))
-                    for (pc, pname, _, _), pv in summ.prop_writes.get(p, {}).items():
-                        pneut = f.neut | pv.neut
-                        if pneut >= ALL:
-                            continue
-                        nf = Fact(f.origin, cap_steps(f.steps + (call_step,) + pv.steps), pneut,
-                                  f.weak | pv.weak, (f.sans + pv.sans)[:MAX_SANITIZERS], True,
-                                  base | pv.assumed)
-                        if nf.origin.param is not None:
-                            if self.summary is not None:
-                                self.summary.add_prop_write(
-                                    nf.origin.param, pc, pname,
-                                    RetVariant(nf.neut, nf.weak, nf.steps, nf.sans, nf.assumed))
-                        else:
-                            eng.add_prop_facts((pc, pname), (nf,))
-                    for v in variants:
-                        neut = f.neut | v.neut
-                        if neut >= ALL:
-                            continue
-                        result = t_join(result, (Fact(
-                            f.origin, cap_steps(f.steps + (call_step,)), neut, f.weak | v.weak,
-                            (f.sans + v.sans)[:MAX_SANITIZERS], True, base | v.assumed),))
-        for f in summ.ret_sources.values():
-            step = (self.path, call_span, "returned by %s()" % decl.display)
-            result = t_join(result, (f._replace(steps=cap_steps(f.steps + (step,)), inter=True,
-                                                assumed=f.assumed | assumed),))
-        return result
+                    neut = f.neut | used.neut
+                    if neut >= ALL or kind == "hit" and neutralized(effect.target.cls, neut):
+                        continue
+                    path = follow(f, used, bind)
+                    if path is None:
+                        continue
+                    steps = f.steps + (step,) + (() if kind == "return" else used.steps)
+                    self.deliver(kind, effect.target, Fact(
+                        f.origin, cap_steps(steps), neut, f.weak | used.weak, (f.sans + used.sans)[:MAX_SANITIZERS],
+                        True, f.assumed | used.assumed | assumed, **path), result)
+        return t_join(tuple(result[:1]), tuple(result[1:])) if len(result) > 1 else tuple(result)
+
+    def deliver(self, kind, target, f, result):
+        """Send one effect of a callee to its sink, its property or the call result."""
+        if kind == "hit":
+            self.report(target, (f,))
+        elif kind == "property":
+            self.put_prop(target[0], target[1], f)
+        else:
+            result.append(f)
 
     def ev_member_call(self, node, st):
         obj = node.child_by_field_name("object")
@@ -2181,8 +2982,8 @@ class Scope:
                                   frozenset({"sqli"}), NONE)
                 # Format-string taint was reported at this prepare() call; do not
                 # report the same flow again at the outer query sink.
-                fmt = tuple(f._replace(neut=f.neut | {"sqli"}) for f in (ats[0] if ats else ()))
-                return t_join(fmt, rest)
+                fmt = tuple(f._replace(neut=f.neut | {"sqli"}) for f in t_text(ats[0] if ats else ()))
+                return t_join(fmt, t_map(rest, collapse))
             return ()
         sanitizer = vr.SANITIZER_METHODS.get(mname)
         if sanitizer is not None:
@@ -2200,13 +3001,12 @@ class Scope:
             decl = self.eng.find_method(self.class_key, mname)
             if decl is not None:
                 return self.call_project(decl, node, args, ats)
-            return self.unknown_method(node)
+            return self.unknown_method(node, ats)
         return self.call_receiver(obj, mname, node, args, ats)
 
-    def unknown_method(self, node):
+    def unknown_method(self, node, ats):
         self.eng.unresolved_methods += 1
-        self.eng.unknown.add((self.path, node.start_byte))
-        return ()
+        return self.unknown_call(node, ats)
 
     def receiver_classes(self, obj):
         """Classes that `new` gives the receiver, or None when its class is unknown."""
@@ -2222,11 +3022,11 @@ class Scope:
         classes = self.receiver_classes(obj)
         if classes is None:
             decls = self.eng.methods_by_name.get(mname)
-            return self.fork(decls, node, args, ats) if decls else self.unknown_method(node)
+            return self.fork(decls, node, args, ats) if decls else self.unknown_method(node, ats)
         found = {decl.id: decl for decl in (self.eng.find_method(key, mname) for key in classes)
                  if decl is not None}
         if not found:
-            return self.unknown_method(node)
+            return self.unknown_method(node, ats)
         result = ()
         for did in sorted(found):
             result = t_join(result, self.call_project(found[did], node, args, ats))
@@ -2262,20 +3062,21 @@ class Scope:
         mname = self.text(nm).lower()
         if scope.type not in ("name", "qualified_name", "relative_scope", "relative_name"):
             return self.call_receiver(scope, mname, node, args, ats)
-        class_key = None
-        if scope.type == "relative_scope":
-            word = self.text(scope).lower()
-            if word in ("self", "static"):
-                class_key = self.class_key
-            elif word == "parent":
-                info = self.eng.classes.get(self.class_key)
-                class_key = info.parent if info is not None else None
-        elif scope.type in ("name", "qualified_name"):
-            class_key = self.eng.class_key(self.text(scope), self.ns, self.imports)
+        class_key = self.scope_class(scope)
         decl = self.eng.find_method(class_key, mname) if class_key else None
         if decl is not None:
             return self.call_project(decl, node, args, ats)
-        return self.unknown_method(node)
+        return self.unknown_method(node, ats)
+
+    def scope_class(self, scope):
+        """Class key of `self`, `static`, `parent` or a class name before `::`, or None."""
+        word = self.text(scope).lower()
+        if scope.type in ("name", "qualified_name"):
+            return self.eng.class_key(self.text(scope), self.ns, self.imports)
+        if word in ("self", "static"):
+            return self.class_key
+        info = self.eng.classes.get(self.class_key) if word == "parent" else None
+        return info.parent if info is not None else None
 
     def new_class(self, node):
         """Class key of a `new Name(...)` expression, or None for other expressions and dynamic classes."""
@@ -2313,10 +3114,6 @@ class Scope:
         return ()
 
 
-def fact_sigs(t):
-    return [fact_key(f)[:4] + mark_sig(f) for f in t]
-
-
 _EV = {
     "variable_name": Scope.ev_variable,
     "subscript_expression": Scope.ev_subscript,
@@ -2335,8 +3132,7 @@ _EV = {
     "by_ref": Scope.ev_wrap,
     "variadic_unpacking": Scope.ev_wrap,
     "clone_expression": Scope.ev_wrap,
-    "array_creation_expression": Scope.ev_union,
-    "array_element_initializer": Scope.ev_union,
+    "array_creation_expression": Scope.ev_array,
     "sequence_expression": Scope.ev_sequence,
     "match_expression": Scope.ev_match,
     "encapsed_string": Scope.ev_encapsed,
@@ -2349,7 +3145,7 @@ _EV = {
     "print_intrinsic": Scope.ev_print,
     "throw_expression": Scope.ev_throw,
     "anonymous_function": Scope.ev_closure,
-    "arrow_function": Scope.ev_arrow,
+    "arrow_function": Scope.ev_closure,
     "function_call_expression": Scope.ev_function_call,
     "member_call_expression": Scope.ev_member_call,
     "nullsafe_member_call_expression": Scope.ev_member_call,
