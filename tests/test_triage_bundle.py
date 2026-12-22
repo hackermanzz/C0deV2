@@ -5,8 +5,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
-from codevisor.review import triage_bundle
+from codevisor.review import triage_bundle, triage_tools
 from codevisor.analysis import vuln_scan
 from codevisor.review.validator_protocol import (VALIDATOR_SYSTEM, parse_review, validate_validator_bundle,
                                 validator_prompt)
@@ -107,7 +108,7 @@ class ContentTests(BundleFixture):
         kinds = [e["kind"] for e in bundle["entries"]]
         self.assertEqual(kinds, ["wp_ajax_nopriv"])
         self.assertEqual(bundle["entries"][0]["handler"]["name"], "demo_search")
-        self.assertNotIn("reach", bundle["entries"][0])
+        self.assertFalse({"reach", "assumed_reach", "assumed"} & set(bundle["entries"][0]))
         self.assertFalse(bundle["truncated"])
         self.assertEqual(bundle["guards"], [])
         json.dumps(bundle)
@@ -155,6 +156,20 @@ class ContentTests(BundleFixture):
         first = json.dumps(self.bundle(finding), sort_keys=False)
         second = json.dumps(self.bundle(finding), sort_keys=False)
         self.assertEqual(first, second)
+
+
+class AssumedEntryTests(BundleFixture):
+    files = {"plugin/a.php": b"<?php\nadd_action('wp_ajax_nopriv_x', 'h');\nfunction h($o) { $o->run(); }\n"
+                             b"class A { function run() { echo $_GET['a']; } }\n"
+                             b"class B { function run() { return 1; } }\n"}
+
+    def test_assumed_entry_is_marked_for_the_model(self):
+        finding = next(f for f in self.report["findings"] if f["class"] == "xss")
+        (entry,) = self.bundle(finding)["entries"]
+        self.assertTrue(entry["assumed"])
+        self.assertNotIn("assumed_reach", entry)
+        (row,) = json.loads(triage_tools.tool_get_entry_points(SimpleNamespace(entries=[entry]), {}))
+        self.assertTrue(row["assumed"])
 
 
 class SourceCalleeTests(unittest.TestCase):

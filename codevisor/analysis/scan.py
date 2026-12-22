@@ -75,7 +75,7 @@ def render_text(report):
     for item in report["findings"]:
         reach = item["reachability"]
         entry = next(iter(reach["entries"]), None)
-        exposure = reach["exposure"] + (f" {entry['kind']}" if entry else "")
+        exposure = reach["exposure"].replace("_", " ") + (f" {entry['kind']}" if entry else "")
         lines.append(f"[{item['priority']}] {item['severity'].upper()}/{item['confidence']} {item['cwe']} "
                      f"{item['class']} {item['sink']['path']}:{item['sink']['span']['start_line']}  {item['title']} "
                      f"(source {item['source']['path']}:{item['source']['span']['start_line']}, {exposure})")

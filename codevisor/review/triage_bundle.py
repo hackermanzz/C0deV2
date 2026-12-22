@@ -455,7 +455,9 @@ def _bundle(folder, findings_report: dict, finding_id: str, shared) -> dict:
     truncated = False
 
     # entries relevant to this finding
-    wanted = {item["id"] for item in (finding.get("reachability") or {}).get("entries", [])}
+    reached = (finding.get("reachability") or {}).get("entries", [])
+    wanted = {item["id"] for item in reached}
+    assumed = {item["id"] for item in reached if item.get("assumed")}
     if finding.get("entry_id"):
         wanted.add(finding["entry_id"])
     pool = builder.entries_report["entries"]
@@ -465,7 +467,9 @@ def _bundle(folder, findings_report: dict, finding_id: str, shared) -> dict:
     entries = []
     for entry in pool:
         if entry["id"] in wanted:
-            item = {k: v for k, v in entry.items() if k != "reach"}
+            item = {k: v for k, v in entry.items() if k not in ("reach", "assumed_reach")}
+            if entry["id"] in assumed:
+                item["assumed"] = True
             entries.append(item)
     entries = entries[:8]
 

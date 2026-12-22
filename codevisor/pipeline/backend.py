@@ -22,6 +22,7 @@ from codevisor.review.validator_review import enqueue_validator_review
 from codevisor.analysis.review_model import build_review_model
 from codevisor.pipeline.rendering import GRAPH_LIBRARY, V_LIBRARY, aggregate_fits, aggregate_limit_marker, graph_ext
 from codevisor.pipeline.revision_store import RevisionError, RevisionInputError, RevisionStore, publish_owner
+from codevisor.sandbox.site_sandbox import record_project
 
 
 def resubmit_file(file, upload_folder=None, owner=None, revision_id=None, review_provider="local", render_mode="classic",
@@ -768,6 +769,7 @@ def extract_files(file_handle, *, review_provider="local"):
         json.dump(review, output, separators=(",", ":"))
     write_explorer_artifacts(destination_folder, model, control_flow, review, review_provider)
     _record_upload(file_handle)
+    record_project(destination_folder, file_handle)
     return destination_folder
 
 

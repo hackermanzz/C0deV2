@@ -33,6 +33,16 @@ RESULT = cp.make_result(RUN_ID, "confirmed", "oracle_observed", "Marker seen.", 
                         observations=[{"label": "oracle", "text": "seen"}],
                         evidence_path="confirmations/r/F/20260101T000000Z-abababab", duration_ms=1234)
 
+APP = {"php": "8.3", "php_source": "default", "web_root": "shop", "url_path": "shop", "siblings": False,
+       "database": {"host": "localhost", "port": 3306, "user": "root", "password": "", "name": "shopping"},
+       "env": {}, "sql_file": "shop/shop.sql", "sql_mode": None, "sql_server": None}
+START = {"run_id": RUN_ID, "revision": "shop-" + "c" * 32, "archive": "shop.zip", "archive_sha256": "d" * 64,
+         "app": APP}
+STARTED = cp.make_start_result(RUN_ID, "open", sandbox={"state": "open", "logins": [], "path": "shop/",
+                                                        "url": "http://cvm-1234abcd.localhost:50123/"})
+BAD_STARTS = ({}, {**START, "app": {**APP, "web_root": "../x"}}, {**START, "app": {**APP, "extra": 1}},
+              {**START, "archive": "../x.zip"}, {**START, "extra": 1}, [START])
+
 QUERY_LOG = {"log": "\t\t    61 Query\tSELECT 1\n", "matched": 1, "shown": 1}
 
 
@@ -55,6 +65,7 @@ class Environment:
         self.address = str(Path(folder.name) / "confirm.sock")
         self.helper = Mock()
         self.helper.handle.return_value = RESULT
+        self.helper.start.return_value = STARTED
         self.helper.close.return_value = 3
         self.helper.query_log.return_value = QUERY_LOG
         self.link = ConfirmLink(self.helper, self.address)
@@ -116,6 +127,24 @@ class LinkTests(unittest.TestCase):
             handle.return_value = bad
             with self.assertRaises(ValueError):
                 self.ask({"kind": "run", "request": REQUEST})
+
+    def test_start_is_validated_before_the_helper_and_after_its_reply(self):
+        start = self.env.helper.start
+        self.assertEqual(self.ask({"kind": "start", "request": START}), STARTED)
+        start.assert_called_once_with(START)
+        for bad in BAD_STARTS:
+            self.assertIsNone(self.ask({"kind": "start", "request": bad}), str(bad)[:60])
+        self.assertIsNone(self.ask({"kind": "start", "request": START, "extra": 1}))
+        self.assertEqual(start.call_count, 1)
+        self.assertTrue(self.env.link.running.acquire(blocking=False))
+        try:
+            self.assertEqual(self.ask({"kind": "start", "request": START}), {"busy": True})
+        finally:
+            self.env.link.running.release()
+        for bad in ({**STARTED, "run_id": "0" * 32}, {**STARTED, "state": "failed"}, None):
+            start.return_value = bad
+            with self.assertRaises(ValueError):
+                self.ask({"kind": "start", "request": START})
 
     def test_close_reports_removed_resources_and_failures(self):
         self.assertEqual(self.ask({"kind": "close", "run_id": RUN_ID}), {"closed": True, "removed": 3})
@@ -210,6 +239,34 @@ class BrokerRouteTests(unittest.TestCase):
         exchange.side_effect = None
         exchange.return_value = RESULT
         self.assertEqual(env.request("POST", "/confirm/run", REQUEST)[0], 200)
+
+    def test_start_route(self):
+        env = Environment(self)
+        self.assertEqual(env.request("POST", "/confirm/start", START), (200, STARTED))
+        for bad in BAD_STARTS:
+            self.assertEqual(env.request("POST", "/confirm/start", bad)[0], 400, str(bad)[:60])
+        self.assertEqual(env.request("POST", "/confirm/start", REQUEST)[0], 400)
+        self.assertEqual(env.request("POST", "/confirm/run", START)[0], 400)
+        self.assertEqual(env.helper.start.call_count, 1)
+        self.assertTrue(env.broker.confirm.acquire(blocking=False))
+        try:
+            self.assertEqual(env.request("POST", "/confirm/start", START)[0], 503)
+        finally:
+            env.broker.confirm.release()
+        self.assertTrue(env.link.running.acquire(blocking=False))
+        try:
+            self.assertEqual(env.request("POST", "/confirm/start", START)[0], 503)
+        finally:
+            env.link.running.release()
+        for bad in ({**STARTED, "run_id": "0" * 32}, RESULT, None):
+            env.helper.start.return_value = bad
+            self.assertEqual(env.request("POST", "/confirm/start", START)[0], 502)
+        with patch("codevisor.review.review_broker.send_confirm_request", lambda payload, **kw: (
+                confirm_link.HELPER if payload == "status" else {**STARTED, "run_id": "0" * 32})):
+            self.assertEqual(env.request("POST", "/confirm/start", START)[0], 502)
+        env.link.shutdown()
+        env.link.server_close()
+        self.assertEqual(env.request("POST", "/confirm/start", START)[0], 404)
 
     def test_query_log_route(self):
         env = Environment(self)

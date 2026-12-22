@@ -10,7 +10,13 @@ Priority formula (``annotate_findings``), clamped to 0..100:
     severity   high 50 / medium 30 / low 15
   + confidence high 25 / medium 15 / low 5
   + exposure   unauthenticated 25 / authenticated 10 / unknown 0
-  - 10 when every attached entry has a capability guard on its path
+               possibly_unauthenticated 8 / possibly_authenticated 4
+  - 10 when every attached entry has a capability guard on its path (proven paths only)
+
+A path is proven when the resolver finds one target for each call on it. A path is
+assumed when it follows an ambiguous method call into one of a few candidates.
+Assumed paths give only the ``possibly_`` exposures. Guards and authorization
+findings use proven paths only.
 """
 
 from __future__ import annotations
@@ -25,8 +31,9 @@ from tree_sitter import Node, Parser
 
 from codevisor.analysis.hook_values import Evaluator, Unknown
 from codevisor.analysis.php_symbols import PHP, inspect_source, php_fold
+from codevisor.analysis.taint_engine import MAX_CANDIDATES
 
-SCHEMA = 1
+SCHEMA = 2
 MAX_HOPS = 3
 MAX_ENTRIES_PER_FINDING = 5
 MAX_HOOK_CALLBACKS = 16
@@ -70,7 +77,8 @@ CURRENT_USER_ID = re.compile(r"^\s*get_current_user_id\s*\(\s*\)\s*$", re.I)
 
 SEVERITY_POINTS = {"high": 50, "medium": 30, "low": 15}
 CONFIDENCE_POINTS = {"high": 25, "medium": 15, "low": 5}
-EXPOSURE_POINTS = {"unauthenticated": 25, "authenticated": 10, "unknown": 0}
+EXPOSURE_POINTS = {"unauthenticated": 25, "authenticated": 10,
+                   "possibly_unauthenticated": 8, "possibly_authenticated": 4, "unknown": 0}
 CAPABILITY_PENALTY = 10
 
 LIMITATIONS = [
@@ -79,7 +87,9 @@ LIMITATIONS = [
     "properties and functions returning literals (see hook_values.py); other dynamic names are diagnostics.",
     "Evaluated registrations are per caller and loop iteration; only simple guards such as if ($flag) are "
     "applied, so a hook registered under other runtime conditions may still be listed.",
-    "Method calls on arbitrary receivers resolve only when the method name is unique in the project.",
+    "Method calls on arbitrary receivers resolve only when the method name is unique in the project. "
+    f"If the name has 2 to {MAX_CANDIDATES} declarations, the call gives only a \"possibly\" exposure, "
+    "and never a guard or an authorization finding.",
     "Guards are collected from the handler and project callees up to 3 hops; ordering and branching are not modelled.",
     "A capability guard anywhere on that call tree suppresses authorization findings for the entry.",
     "Inheritance, imports and dynamic dispatch beyond the rules above are not resolved; $this->$name() with "
@@ -212,7 +222,9 @@ class _Project:
                     self.methods[_fold(decl.name)].append(unit)
                     self.methods_short[(_fold(cls.rsplit("\\", 1)[-1]), _fold(method))].append(unit)
                     self.methods_name[_fold(method)].append(unit)
+        self.method_classes = {cls for cls, _ in self.methods_short}
         self._callees: dict[tuple, list] = {}
+        self._assumed_callees: dict[tuple, list] = {}
         self._unit_calls: dict[tuple, list] = {}
         self._values = None
         self._property_classes = None
@@ -339,6 +351,28 @@ class _Project:
         self._callees[unit] = found
         return found
 
+    def assumed_callees(self, unit) -> list[tuple[tuple, object]]:
+        """(candidate, call) for each ambiguous method call that has at most MAX_CANDIDATES candidates."""
+        cached = self._assumed_callees.get(unit)
+        if cached is not None:
+            return cached
+        f = self.files[unit[0]]
+        found = []
+        for call in self.unit_calls(unit):
+            if call.mode == "function" or self.resolve_call(f, call) is not None:
+                continue
+            receiver, method = _split_method(call.spelling)
+            if _fold(receiver) == "parent" or _fold(receiver).endswith("wpdb"):
+                continue
+            if call.candidates and "::" in call.candidates[0] \
+                    and _fold(receiver.rsplit("\\", 1)[-1]) not in self.method_classes:
+                continue  # the call names a class outside the project
+            candidates = self.methods_name.get(_fold(method), [])
+            if len(candidates) <= MAX_CANDIDATES:
+                found.extend((candidate, call) for candidate in candidates)
+        self._assumed_callees[unit] = found
+        return found
+
     def hook_callbacks(self, f: _File, call) -> list:
         """Project callbacks registered for the literal hook name a do_action/apply_filters call runs."""
         node = f.root.descendant_for_byte_range(call.span["start_byte"], call.span["end_byte"])
@@ -367,8 +401,11 @@ class _Project:
                         self._hook_units[hook].append(callback)
         return self._hook_units.get(name, [])[:MAX_HOOK_CALLBACKS]
 
-    def reach(self, unit) -> dict:
-        """Breadth-first closure: unit -> (hops, parent unit, call from parent)."""
+    def reach(self, unit, assumed: bool = False) -> dict:
+        """Breadth-first closure: unit -> (hops, parent unit, call from parent).
+
+        ``assumed`` also follows every candidate of an ambiguous method call.
+        """
         seen = {unit: (0, None, None)}
         queue = deque([unit])
         while queue:
@@ -376,11 +413,29 @@ class _Project:
             hops = seen[current][0]
             if hops >= MAX_HOPS:
                 continue
-            for target, call in self.callees(current):
+            edges = self.callees(current)
+            if assumed:
+                edges = edges + self.assumed_callees(current)
+            for target, call in edges:
                 if target not in seen:
                     seen[target] = (hops + 1, current, call)
                     queue.append(target)
         return seen
+
+    def assumed_reach(self, unit) -> list[dict]:
+        """Units that only an assumed path reaches, with the ambiguous calls on that path."""
+        proven, reach = self.reach(unit), self.reach(unit, assumed=True)
+        items = []
+        for target, (hops, _, _) in reach.items():
+            if target in proven:
+                continue
+            guesses = [f"{_clip(call.spelling, 60)}() at {parent[0]}:{call.span['start_line']} "
+                       f"runs {self.decl(child).name}()"
+                       for parent, call, child in _chain(reach, target)
+                       if (child, call) in self.assumed_callees(parent)]
+            items.append({"path": target[0], "span": dict(self.unit_span(target)), "hops": hops,
+                          "guesses": guesses})
+        return items
 
     # -- text helpers ---------------------------------------------------
     def string_value(self, f: _File, node: Node | None) -> str | None:
@@ -730,6 +785,7 @@ def discover_entry_points(sources: list[tuple[str, bytes]]) -> dict:
             "unauthenticated": unauthenticated, "permission_callback": permission,
             "registration": {"path": f.path, "span": registration_span},
             "handler": handler, "guards": guards, "reach": reach_items,
+            "assumed_reach": project.assumed_reach(unit) if unit is not None else [],
             **({"inference": inference} if inference else {}),
         })
         if dispatch:
@@ -771,6 +827,7 @@ def discover_entry_points(sources: list[tuple[str, bytes]]) -> dict:
                 "unauthenticated": True, "permission_callback": None,
                 "registration": {"path": path, "span": registration},
                 "handler": handler, "guards": _collect_guards(project, reach), "reach": reach_items,
+                "assumed_reach": project.assumed_reach(unit) if unit is not None else [],
             })
 
     entries.sort(key=lambda e: (e["registration"]["path"], e["registration"]["span"]["start_byte"], e["id"]))
@@ -1212,49 +1269,58 @@ def priority_score(finding: dict, reachability: dict) -> int:
     score = (SEVERITY_POINTS.get(finding.get("severity"), 0)
              + CONFIDENCE_POINTS.get(finding.get("confidence"), 0)
              + EXPOSURE_POINTS[reachability["exposure"]])
-    if entries and all(item["guards"]["capability"] for item in entries):
+    if entries and not entries[0].get("assumed") and all(item["guards"]["capability"] for item in entries):
         score -= CAPABILITY_PENALTY
     return max(0, min(100, score))
 
 
-def _reachability(entries: list[dict], scope_hops: dict) -> dict:
+def _reachability(entries: list[dict], scope_hops: dict, assumed: bool = False) -> dict:
+    """``assumed``: only assumed paths connect these entries to the code."""
     items = []
     for entry in entries:
         items.append({
             "id": entry["id"], "kind": entry["kind"], "hook": entry["hook"], "route": entry["route"],
             "unauthenticated": entry["unauthenticated"], "hops": scope_hops[entry["id"]],
             "guards": {key: bool(entry["guards"].get(key)) for key in ("nonce", "capability", "logged_in")},
+            **({"assumed": True} if assumed else {}),
         })
     order = {True: 0, False: 1, None: 2}
     items.sort(key=lambda item: (order[item["unauthenticated"]], item["hops"], item["id"]))
     values = [item["unauthenticated"] for item in items]
     exposure = "unauthenticated" if True in values else "authenticated" if False in values else "unknown"
+    if assumed and exposure != "unknown":
+        exposure = f"possibly_{exposure}"
     return {"entries": items[:MAX_ENTRIES_PER_FINDING], "exposure": exposure}
 
 
-def _entries_for_scope(index: list[dict], scope: dict | None, source: dict | None = None) -> tuple[list[dict], dict]:
-    """Entries reaching the sink scope, or the function where the finding's source is read."""
+def _entries_for_scope(index: list[dict], scope: dict | None, source: dict | None = None,
+                       reach: str = "reach") -> tuple[list[dict], dict]:
+    """Entries reaching the sink scope, or the function where the finding's source is read.
+
+    The second value gives the nearest item of the entry's ``reach`` list by entry ID.
+    """
     if not scope or not scope.get("span") or not scope.get("path"):
         return [], {}
     source_span = source.get("span") if source else None
-    matched, hops = [], {}
+    matched, nearest = [], {}
     for entry in index:
         best = None
-        for item in entry["reach"]:
+        for item in entry[reach]:
             if item["path"] == scope["path"]:
                 if item.get("main_only"):
                     hit = scope.get("kind") == "file"
                 else:
                     hit = _contains(item["span"], scope["span"])
-                if hit:
-                    best = item["hops"] if best is None else min(best, item["hops"])
+                if hit and (best is None or item["hops"] < best["hops"]):
+                    best = item
             if (source_span and item["path"] == source.get("path") and not item.get("main_only")
-                    and _contains(item["span"], source_span)):
-                best = item["hops"] if best is None else min(best, item["hops"])
+                    and _contains(item["span"], source_span)
+                    and (best is None or item["hops"] < best["hops"])):
+                best = item
         if best is not None:
             matched.append(entry)
-            hops[entry["id"]] = best
-    return matched, hops
+            nearest[entry["id"]] = best
+    return matched, nearest
 
 
 def annotate_findings(report: dict, entries: dict) -> dict:
@@ -1262,8 +1328,17 @@ def annotate_findings(report: dict, entries: dict) -> dict:
     index = [e for e in entries.get("entries", []) if e.get("reach")]
     findings = result.get("findings", [])
     for finding in findings:
-        matched, hops = _entries_for_scope(index, finding.get("scope"), finding.get("source"))
-        reachability = _reachability(matched, hops)
+        matched, nearest = _entries_for_scope(index, finding.get("scope"), finding.get("source"))
+        assumed = not matched
+        if assumed:
+            matched, nearest = _entries_for_scope(index, finding.get("scope"), finding.get("source"),
+                                                  "assumed_reach")
+        reachability = _reachability(matched, {ident: item["hops"] for ident, item in nearest.items()}, assumed)
+        if assumed and matched:
+            first = nearest[reachability["entries"][0]["id"]]
+            finding.setdefault("limitations", []).append(
+                "No proven call path from an entry point reaches this code. The nearest path assumes that "
+                + " and that ".join(first["guesses"]) + ".")
         finding["reachability"] = reachability
         finding["priority"] = priority_score(finding, reachability)
     findings.sort(key=lambda item: (-item["priority"], item.get("id", "")))

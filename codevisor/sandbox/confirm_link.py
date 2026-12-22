@@ -1,8 +1,9 @@
 """Private Unix socket between the review broker and the Docker sandbox service (connect_confirm.py).
 
 The sandbox service owns the socket on a volume that only it and the broker mount. Each connection carries one
-JSON line: "status", {"kind": "run", "request": ...}, {"kind": "close", "run_id": ...} or
-{"kind": "query_log", "run_id": ..., "search": ...}, and one JSON line back.
+JSON line: "status", {"kind": "run", "request": ...}, {"kind": "start", "request": ...} (start a standalone
+application), {"kind": "close", "run_id": ...} or {"kind": "query_log", "run_id": ..., "search": ...}, and one
+JSON line back.
 """
 
 import json
@@ -12,7 +13,7 @@ import threading
 from socketserver import StreamRequestHandler, ThreadingUnixStreamServer
 
 from codevisor.sandbox.confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_MAX_RESPONSE, QUERY_SEARCH_LIMIT, RUN_ID, validate_result,
-                              validate_run_request)
+                              validate_run_request, validate_start_request, validate_start_result)
 
 ADDRESS = "/run/codevisor-confirm/confirm.sock"
 ENVELOPE = 4096
@@ -22,7 +23,7 @@ BUSY = {"busy": True}
 
 
 def send_request(payload, timeout=0.35, address=ADDRESS):
-    """Ask the sandbox service: "status", or a "run", "close" or "query_log" request (see the module docstring).
+    """Ask the sandbox service: "status", or a "run", "start", "close" or "query_log" request (see the module docstring).
     The answer is bounded by the kind."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout)
@@ -60,6 +61,17 @@ class LinkHandler(StreamRequestHandler):
                         validate_result(result, run["run_id"])
                     finally:
                         server.running.release()
+            elif isinstance(request, dict) and request.keys() == {"kind", "request"} and request["kind"] == "start" \
+                    and validate_start_request(request["request"]) is None:
+                start = request["request"]
+                if not server.running.acquire(blocking=False):
+                    result = BUSY
+                else:
+                    try:
+                        result = server.helper.start(start)
+                        validate_start_result(result, start["run_id"])
+                    finally:
+                        server.running.release()
             elif isinstance(request, dict) and request.keys() == {"kind", "run_id"} and request["kind"] == "close" \
                     and isinstance(request["run_id"], str) and RUN_ID.fullmatch(request["run_id"]):
                 # One sandbox operation at a time: while a test runs, End answers busy instead of waiting.
@@ -88,8 +100,8 @@ class LinkHandler(StreamRequestHandler):
 
 
 class ConfirmLink(ThreadingUnixStreamServer):
-    """Serves the broker's requests with `helper` (connect_confirm.Helper: handle(request), close(run_id),
-    query_log(run_id, search))."""
+    """Serves the broker's requests with `helper` (connect_confirm.Helper: handle(request), start(request),
+    close(run_id), query_log(run_id, search))."""
 
     daemon_threads = True
 

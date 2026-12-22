@@ -64,7 +64,8 @@ TOOLS = [
          "line": {"type": "integer", "minimum": 1}},
          "additionalProperties": False}},
     {"name": "get_entry_points",
-     "description": "Web entry points that reach this finding, with authentication and guard information.",
+     "description": "Web entry points that reach this finding, with authentication and guard information. "
+                    "assumed: true means that the path follows a guessed call target; check it in the source.",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
 ]
 
@@ -301,6 +302,7 @@ def tool_get_entry_points(bundle, arguments):
             "handler": {"name": e["handler"].get("name"), "at": _loc(e["handler"]) if e["handler"].get("path") else None},
             "guards": {k: [f"{g['path']}:{g['span']['start_line']}" for g in v]
                        for k, v in (e.get("guards") or {}).items()},
+            **({"assumed": True} if e.get("assumed") else {}),
         })
     return compact(rows) if rows else "no web entry point reaches this finding"
 

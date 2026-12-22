@@ -67,8 +67,11 @@ from codevisor.analysis.explorer_index import PAGE_SIZE, open_explorer_index
 from codevisor.web.studio import (CONFIRM_GROUPS, CONFIRM_LABELS, CONFIRM_REASON_TEXT, annotate_variables, block_previews,
                     confirm_attempts_view, confirm_environment, confirm_group, confirm_key, confirm_manual_view,
                     confirm_sandbox_view,
-                    confirm_spec_summary, project_functions, source_window, validator_cards)
+                    confirm_spec_summary, project_functions, site_signature, site_state, site_view, source_window,
+                    validator_cards)
 from codevisor.sandbox import confirm_protocol
+from codevisor.sandbox.site_sandbox import (CHOICES, effective_type, enqueue_site, project_for, read_record, read_site,
+                                            save_choice, site_active, site_plan)
 from codevisor.sandbox.finding_confirm import (close_sandbox, confirmation_active, enqueue_confirmation, helper_connected,
                              mark_sandbox_closed, read_closed_sandboxes, read_confirmation, read_query_log,
                              read_transcripts, select_candidates)
@@ -684,6 +687,8 @@ def studio_confirm(filename):
     if report is None or report.get("state") != "ready":
         abort(409, description="This revision has no usable findings. Run review for this revision first.")
     refuse_during_validator_review(filename)
+    if set_to_standalone(folder):
+        abort(409, description=STANDALONE_NO_TESTS)
     confirmation, triage = confirmation_for(filename, folder, report), triage_for(folder, report)
     chosen = confirm_provider(confirmation, triage)
     if request.form.get("scope") == "top":
@@ -748,20 +753,7 @@ def studio_confirm_end(filename, finding):
     folder = owned_revision_folder(filename)
     run_id = kept_sandbox_run(filename, folder, finding)
     if run_id is not None:
-        outcome = close_sandbox(os.getenv("CODEVISOR_CLOUD_SOCKET"), run_id)
-        if outcome == "busy":
-            abort(409, description="The sandbox helper is running another test. Press End again when it finishes.")
-        if outcome == "unavailable":
-            abort(409, description="The sandbox service is not running, so the sandbox could not be removed. "
-                                   "Check that the Docker sandbox service is up, then press End again.")
-        if outcome != "closed":
-            abort(503, description="The sandbox helper could not remove the sandbox.")
-        try:
-            mark_sandbox_closed(revision_store(), filename, session["owner"], run_id)
-        except PermissionError:
-            abort(404)
-        except (OSError, ValueError):
-            abort(503, description="The sandbox was removed, but Studio could not record it.")
+        end_sandbox(filename, run_id)
     return redirect(url_for("studio_revision", filename=filename, view="findings", finding=finding,
                             **finding_filters()) + "#finding-detail", code=303)
 
@@ -773,13 +765,36 @@ def studio_confirm_query_log(filename, finding):
     run_id = kept_sandbox_run(filename, folder, finding)
     if run_id is None:
         abort(409, description="The sandbox for this finding was ended.")
+    return query_log_response(run_id, "for this finding")
+
+
+def end_sandbox(filename, run_id):
+    """Remove a kept sandbox through the service and record that the owner ended it."""
+    outcome = close_sandbox(os.getenv("CODEVISOR_CLOUD_SOCKET"), run_id)
+    if outcome == "busy":
+        abort(409, description="The sandbox helper is running another test. Press End again when it finishes.")
+    if outcome == "unavailable":
+        abort(409, description="The sandbox service is not running, so the sandbox could not be removed. "
+                               "Check that the Docker sandbox service is up, then press End again.")
+    if outcome != "closed":
+        abort(503, description="The sandbox helper could not remove the sandbox.")
+    try:
+        mark_sandbox_closed(revision_store(), filename, session["owner"], run_id)
+    except PermissionError:
+        abort(404)
+    except (OSError, ValueError):
+        abort(503, description="The sandbox was removed, but Studio could not record it.")
+
+
+def query_log_response(run_id, subject):
+    """A kept sandbox's query log as plain text; ?q= filters it."""
     search = " ".join(request.args.get("q", "").split())[:confirm_protocol.QUERY_SEARCH_LIMIT]
     outcome, log = read_query_log(os.getenv("CODEVISOR_CLOUD_SOCKET"), run_id, search)
     if outcome == "unavailable":
         abort(409, description="The sandbox service is not running. Check that the Docker sandbox service is up, "
                                "then try again.")
     if outcome == "missing":
-        abort(409, description="The sandbox for this finding is no longer running.")
+        abort(409, description="The sandbox %s is no longer running." % subject)
     if outcome != "ok":
         abort(503, description="The sandbox service could not read the query log.")
     scope = "entries containing %r" % search if search else "entries"
@@ -789,6 +804,154 @@ def studio_confirm_query_log(filename, finding):
     response = Response(header + log["log"], mimetype="text/plain")
     response.headers["Cache-Control"] = "no-store"
     return response
+
+
+STANDALONE_NO_TESTS = ("This revision is set to Standalone app. "
+                       "Automatic tests for standalone pages are not available yet.")
+UNKNOWN_PROJECT = "The project type is not known: the retained upload is missing or changed."
+
+
+def set_to_standalone(folder):
+    """From the saved project record only. No detection."""
+    record = read_record(folder)
+    return record is not None and effective_type(record) == "standalone"
+
+
+def project_record(folder):
+    """The saved or newly detected project record, or None. A failure here must not break a page."""
+    try:
+        return project_for(revision_store(), folder, session["owner"])
+    except Exception as error:
+        app.logger.warning("Could not read the project type: %s", type(error).__name__)
+        return None
+
+
+def site_job_active(filename):
+    try:
+        return site_active(enqueue_connection, filename)
+    except RedisError:
+        return False
+
+
+def project_panel(filename, folder):
+    """View data for the project panel, or None when the type cannot be known."""
+    record = project_record(folder)
+    if record is None:
+        return None
+    kind = effective_type(record)
+    plan, problems, connected = None, [], False
+    if kind == "standalone":
+        plan, problems = site_plan(record)
+        try:
+            connected = helper_connected()
+        except Exception:
+            connected = False
+    return site_view(record, kind, plan, problems, read_site(folder), site_job_active(filename), connected,
+                     read_closed_sandboxes(folder))
+
+
+def site_redirect(filename):
+    return redirect(url_for("studio_revision", filename=filename, view="findings", **finding_filters())
+                    + "#site-sandbox", code=303)
+
+
+def posted_settings(form):
+    """Connection settings and SQL file of the project form, or None when it sent none."""
+    database = {key: form["db_" + key].strip() for key in ("host", "port", "user", "name")
+                if form.get("db_" + key, "").strip()}
+    # The form fills in a default host and port. Without a user, name or password, there is nothing to save.
+    if not ({"user", "name"} & set(database) or form.get("db_password") or form.get("db_password_empty")):
+        database = {}
+    if "port" in database:
+        if not database["port"].isascii() or not database["port"].isdigit() or len(database["port"]) > 5:
+            abort(409, description="The database port must be a number.")
+        database["port"] = int(database["port"])
+    # An empty password field keeps the known password. The checkbox sets an empty one.
+    if form.get("db_password_empty"):
+        database["password"] = ""
+    elif form.get("db_password"):
+        database["password"] = form["db_password"]
+    settings = {"database": database} if database else {}
+    if "sql_file" in form:
+        settings["sql_file"] = form["sql_file"]
+    return settings or None
+
+
+@app.post("/studio/<filename>/project")
+def studio_project(filename):
+    folder = owned_revision_folder(filename)
+    choice = request.form.get("choice", "")
+    if choice not in CHOICES:
+        abort(400, description="Unknown project type.")
+    try:
+        save_choice(revision_store(), folder, session["owner"], choice, posted_settings(request.form))
+    except ValueError as error:
+        abort(409, description=str(error))
+    except PermissionError:
+        abort(404)
+    except OSError:
+        abort(503, description="Studio could not save the project type.")
+    return site_redirect(filename)
+
+
+@app.post("/studio/<filename>/site/start")
+def studio_site_start(filename):
+    folder = owned_revision_folder(filename)
+    php = request.form.get("php", "")
+    if php and php not in confirm_protocol.PHP_CHOICES:
+        abort(400, description="Unknown PHP version.")
+    record = project_record(folder)
+    if record is None:
+        abort(409, description=UNKNOWN_PROJECT)
+    # site_plan also refuses a revision that is not set to Standalone app.
+    problems = site_plan(record, php or None)[1]
+    if problems:
+        abort(409, description=" ".join(problems))
+    if site_job_active(filename):
+        abort(409, description="A start is already queued or running for this revision.")
+    if not helper_connected():
+        abort(409, description="The sandbox service is not running. Check that the Docker sandbox service is up, "
+                               "then try again.")
+    try:
+        queued = enqueue_site(folder, session["owner"], php or None, queue=low)
+    except RedisError:
+        abort(503, description="Could not confirm that the start was queued.")
+    if not queued:
+        abort(409, description="The start was not queued. Reload this page and try again.")
+    return site_redirect(filename)
+
+
+@app.get("/studio/<filename>/site/status")
+def studio_site_status(filename):
+    folder = owned_revision_folder(filename)
+    site, active = read_site(folder), site_job_active(filename)
+    return {"state": site_state(site, active) or "none", "signature": site_signature(site, active)}
+
+
+def site_run(folder):
+    """Run id of the revision's open sandbox (None once it was ended); 409 aborts."""
+    site = read_site(folder) or {}
+    sandbox = site.get("sandbox") if isinstance(site.get("sandbox"), dict) else {}
+    run_id = sandbox.get("run_id")
+    if sandbox.get("state") != "open" or not isinstance(run_id, str) or not confirm_protocol.RUN_ID.fullmatch(run_id):
+        abort(409, description="No sandbox is open for this revision.")
+    return None if run_id in read_closed_sandboxes(folder) else run_id
+
+
+@app.post("/studio/<filename>/site/end")
+def studio_site_end(filename):
+    run_id = site_run(owned_revision_folder(filename))
+    if run_id is not None:
+        end_sandbox(filename, run_id)
+    return site_redirect(filename)
+
+
+@app.get("/studio/<filename>/site/query-log")
+def studio_site_query_log(filename):
+    run_id = site_run(owned_revision_folder(filename))
+    if run_id is None:
+        abort(409, description="The sandbox for this revision was ended.")
+    return query_log_response(run_id, "for this revision")
 
 
 # Screenshots are read from the sandbox service's evidence folder (mounted read-only in the web service).
@@ -1177,10 +1340,12 @@ def triage_for(folder, report):
     return read_triage(folder, {item["id"] for item in all_findings(report)}) if report else None
 
 
-def confirm_action(confirmation, triage, finding):
+def confirm_action(confirmation, triage, finding, standalone=False):
     """What the detail panel offers: no button, a disabled one (sandbox service down or busy) or a usable one."""
     if "suppressed_by" in finding:
         return {"show": False, "reason": "suppressed"}
+    if standalone:
+        return {"show": False, "reason": "standalone"}
     if not confirm_protocol.is_testable(finding):
         return {"show": False, "reason": "untestable"}
     if confirm_provider(confirmation, triage) is None:
@@ -1638,6 +1803,10 @@ def studio_revision(filename):
     navigation = dict(filename=filename, q=query or None, page=scopes["page"] if scopes["page"] > 1 else None,
                       markers=marker_page if marker_page > 1 else None, category=category, focus=focus,
                       controls=control_page if control_page > 1 else None)
+    # The panel runs first: it detects and saves the type of an old revision.
+    panel = mode == "findings" and findings_report is not None
+    project = project_panel(filename, folder) if panel else None
+    standalone = panel and set_to_standalone(folder)
     findings_view = {}
     if findings_report is not None:
         everything = findings_report.get("findings", [])
@@ -1665,7 +1834,7 @@ def studio_revision(filename):
                          # Findings the "Test likely-real findings" button would send to the sandbox.
                          "test_ready": len(select_candidates(findings_report, triage, confirmation))
                          if confirmation is not None else 0,
-                         "test_provider": confirm_provider(confirmation, triage) is not None}
+                         "test_provider": not standalone and confirm_provider(confirmation, triage) is not None}
     reviewing, other = job_activity(filename) if mode == "findings" and validators else (False, False)
     return render_template(
         "studio_revision.html", filename=filename, mode=mode, scopes=scopes, scope=scope, query=query,
@@ -1675,7 +1844,9 @@ def studio_revision(filename):
         triage=triage, triage_state=triage_status(filename, folder) if mode == "findings" else None,
         confirmation=confirmation, confirm_state=confirmation_status(confirmation) if confirmation else None,
         confirm_labels=CONFIRM_LABELS, confirm_reasons=CONFIRM_REASON_TEXT,
-        confirm_action=confirm_action(confirmation, triage, finding) if confirmation and finding else None,
+        confirm_action=confirm_action(confirmation, triage, finding, standalone)
+        if confirmation and finding else None,
+        project=project, php_choices=confirm_protocol.PHP_CHOICES,
         **confirm_panel(folder, confirmation, finding),
         summary=summary_status(filename, folder, (folder / FINDINGS_NAME).read_bytes() if (folder / FINDINGS_NAME).is_file() else None)
         if mode == "findings" and findings_report else None,

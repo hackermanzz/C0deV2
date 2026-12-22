@@ -1,4 +1,5 @@
-"""Sandbox service for dynamic confirmation: runs one validated spec in a disposable offline WordPress sandbox.
+"""Sandbox service for dynamic confirmation: runs one validated spec in a disposable offline WordPress sandbox,
+or starts a standalone PHP application in such a sandbox and keeps it open.
 
 Runs as the Compose `sandbox` service, the only component that drives Docker (through the mounted Docker socket).
 It reads the retained upload from the revisions volume and answers the review broker on confirm_link's socket.
@@ -20,7 +21,9 @@ from codevisor.sandbox import confirm_plugin as plugin
 from codevisor.sandbox import confirm_sandbox as sandbox_module
 from codevisor.sandbox.confirm_link import ADDRESS, ConfirmLink
 from codevisor.sandbox.confirm_protocol import (CONFIRM_TIMEOUT, LIMITS, MAX_OBSERVATIONS, MAX_OPEN_SANDBOXES, RUN_ID, make_result,
-                              validate_run_request, validate_sandbox, validate_transcript)
+                              make_start_result, validate_run_request, validate_sandbox, validate_start_request,
+                              validate_transcript)
+from codevisor.sandbox.confirm_standalone import StandaloneSandbox, site_files, site_target
 
 ROOT = Path(__file__).resolve().parents[2]
 EVIDENCE_DIR = "confirmations"
@@ -119,7 +122,7 @@ def _json(value):
 class Helper:
     def __init__(self, *, root=ROOT, fetch=None, runner=None, dependency_dir=DEPENDENCY_DIR, rebuild=False,
                  harness_loader=None, sandbox_factory=sandbox_module.Sandbox, prepare=None, now=time.time,
-                 log=lambda line: None):
+                 log=lambda line: None, standalone_factory=StandaloneSandbox, prepare_app=None):
         self.root = Path(root)
         self.fetch = fetch
         self.runner = runner or sandbox_module.run_docker
@@ -129,6 +132,10 @@ class Helper:
         self.sandbox_factory = sandbox_factory
         self.prepare = prepare or (lambda headers, php: environment.prepare(
             headers, php, runner=lambda args, timeout=1800, data=None: self._env_runner(args, timeout, data),
+            rebuild=self.rebuild, log=log))
+        self.standalone_factory = standalone_factory
+        self.prepare_app = prepare_app or (lambda php: environment.prepare_app(
+            php, runner=lambda args, timeout=1800, data=None: self._env_runner(args, timeout, data),
             rebuild=self.rebuild, log=log))
         self.now = now
         self.log = log
@@ -155,19 +162,9 @@ class Helper:
             state["sandbox"] = {"state": "not_kept", "reason": "The test did not finish, so no sandbox was kept."}
         try:
             result = self._run(request, state)
-        except Outcome as outcome:
-            result = {"result": outcome.result, "reason": outcome.reason, "detail": outcome.detail,
-                      "observations": [], "evidence": {}}
-        except sandbox_module.SandboxError as error:
-            result = {"result": error.result, "reason": error.reason, "detail": str(error), "observations": [],
-                      "evidence": {}}
-        except (subprocess.TimeoutExpired, TimeoutError):
-            result = {"result": "harness_error", "reason": "timeout", "detail": "Run timed out",
-                      "observations": [], "evidence": {}}
         except Exception as error:
-            self.log("unexpected %s" % type(error).__name__)
-            result = {"result": "harness_error", "reason": "sandbox_failed",
-                      "detail": "Unexpected %s" % type(error).__name__, "observations": [], "evidence": {}}
+            outcome, reason, detail = self._failure(error)
+            result = {"result": outcome, "reason": reason, "detail": detail, "observations": [], "evidence": {}}
         duration = int((time.monotonic() - started) * 1000)
         return self._finish(request, state, result, duration)
 
@@ -238,6 +235,100 @@ class Helper:
             state["files"]["logs/setup.log"] = box.setup_log()
             state["info"]["sandbox"] = getattr(box, "setup_info", {})
         return outcome
+
+    def _failure(self, error):
+        """(result, reason, detail) for an exception that stopped a run or a start."""
+        if isinstance(error, (Outcome, sandbox_module.SandboxError)):
+            return error.result, error.reason, str(error)
+        if isinstance(error, (subprocess.TimeoutExpired, TimeoutError)):
+            return "harness_error", "timeout", "Run timed out"
+        self.log("unexpected %s" % type(error).__name__)
+        return "harness_error", "sandbox_failed", "Unexpected %s" % type(error).__name__
+
+    # One standalone application --------------------------------------------------------------------------
+
+    def start(self, request):
+        """Start a standalone application and keep its sandbox open. Always returns a validated start result."""
+        started = time.monotonic()
+        run_id = request.get("run_id") if isinstance(request, dict) else None
+        if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+            return make_start_result("0" * 32, "failed", "invalid_response", "Malformed start request")
+        problem = validate_start_request(request)
+        if problem:
+            return make_start_result(run_id, "failed", "invalid_response",
+                                     "Malformed start request" if problem in PROBLEM_CODES else problem)
+        state = {"evidence": None, "environment": None, "record": {}, "box": None, "bytes": 0}
+        sandbox, reason, detail = None, None, ""
+        try:
+            sandbox = self._open_application(request, state)
+        except Exception as error:
+            _, reason, detail = self._failure(error)
+        return self._finish_start(request, state, sandbox, reason, detail[:LIMITS["detail"]],
+                                  int((time.monotonic() - started) * 1000))
+
+    def _open_application(self, request, state):
+        app, run_id = request["app"], request["run_id"]
+        data = self.fetch(request)
+        if hashlib.sha256(data).hexdigest() != request["archive_sha256"]:
+            raise Outcome("not_testable", "digest_mismatch", "The retained upload does not match its recorded digest")
+        state["evidence"] = Evidence(self.root, request["revision"], "site", run_id, self.now())
+        state["bytes"] = len(data)
+        try:
+            members = plugin.members_for(data, request["archive"], lambda name: (
+                name == app["sql_file"] or site_target(name, app) is not None))
+        except plugin.PluginError as error:
+            raise Outcome("not_testable", "unusable_archive", "Unusable archive: %s" % error)
+        files = site_files(members, app)
+        sql = None
+        if app["sql_file"] is not None:
+            sql = members.get(app["sql_file"])
+            if sql is None:
+                raise Outcome("not_testable", "unusable_archive", "The upload has no file %s" % app["sql_file"])
+        if len(sandbox_module.list_kept(self.runner)) >= MAX_OPEN_SANDBOXES:
+            raise Outcome("harness_error", "too_many_sandboxes",
+                          "%d sandboxes are already open. End one in Studio, then start this application."
+                          % MAX_OPEN_SANDBOXES)
+        try:
+            env = self.prepare_app(app["php"])
+        except environment.BuildError as error:
+            raise Outcome("harness_error", "unsupported_environment" if error.missing else "sandbox_failed",
+                          str(error))
+        state["environment"] = {"php": env["php"], "mariadb": env["mariadb"], "url_path": app["url_path"],
+                                **{key: app[key] for key in ("php_source", "sql_mode", "sql_server", "sql_file")}}
+        database = app["database"] and {key: value for key, value in app["database"].items() if key != "password"}
+        state["record"] = {**env, **state["environment"], "web_root": app["web_root"], "database": database}
+        state["box"] = box = self.standalone_factory(
+            run_id, app_image=env["images"]["app"]["tag"], db_image=env["images"]["mariadb"]["tag"],
+            runner_image=env["images"]["runner"]["tag"], app=app, files=files, sql=sql, runner=self.runner,
+            max_seconds=SANDBOX_SECONDS, keep=True)
+        with box as live:
+            return live.open_for_owner()
+
+    def _finish_start(self, request, state, sandbox, reason, detail, duration):
+        evidence, box, run_id = state["evidence"], state["box"], request["run_id"]
+        status = "open" if sandbox is not None else "failed"
+        setup_log = box.setup_log() if box is not None else ""
+        path = None
+        if evidence is not None:
+            summary = {"schema": 1, "run_id": run_id, "revision": request["revision"], "finding": "site",
+                       "state": status, "reason": reason, "detail": detail, "duration_ms": duration,
+                       "started": evidence.stamp, "archive": {
+                           "name": request["archive"], "sha256": request["archive_sha256"], "bytes": state["bytes"]}}
+            record = dict(state["record"], egress=(getattr(box, "setup_info", None) or {}).get("egress"))
+            try:
+                evidence.write({"environment.json": _json(record), "summary.json": _json(summary),
+                                "logs/setup.log": setup_log})
+                path = evidence.relative
+            except OSError:
+                self.log("evidence could not be written")
+        fields = {"environment": state["environment"], "setup_log": setup_log, "evidence_path": path,
+                  "duration_ms": duration}
+        try:
+            return make_start_result(run_id, status, reason, detail, sandbox=sandbox, **fields)
+        except ValueError:
+            # Never leave a sandbox open that nobody can reach or end.
+            self.close(run_id)
+            return make_start_result(run_id, "failed", "invalid_response", "The sandbox details were unusable.")
 
     def close(self, run_id):
         """Remove a kept sandbox (or whatever is left of the run). Idempotent."""

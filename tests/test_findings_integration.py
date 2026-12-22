@@ -10,6 +10,7 @@ from zipfile import ZipFile
 
 from lxml import html
 
+from codevisor.analysis.vuln_scan import count_findings
 from codevisor.pipeline import backend
 from codevisor.web.app import app
 from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME, prepare_explorer
@@ -83,7 +84,7 @@ class FindingsIntegrationTests(TestCase):
                 publish.assert_called_once()
                 report = self.report(folder)
                 self.assertEqual((report["schema"], report["state"]), (1, "ready"))
-                self.assertEqual(report["engines"], {"taint": 5, "entry_points": 1})
+                self.assertEqual(report["engines"], {"taint": 5, "entry_points": 2})
                 self.assertIn("sqli", report["counts"]["by_class"])
                 finding = self.sqli(folder)
                 self.assertEqual(finding["sink"]["path"], "source/plugin.php")
@@ -93,6 +94,26 @@ class FindingsIntegrationTests(TestCase):
                 self.assertEqual(set(report["sources"]), {"source/plugin.php", "source/includes/safe.php"})
                 self.assertFalse([item for item in report["findings"]
                                   if item["sink"]["path"] == "source/includes/safe.php"])
+
+    def test_assumed_exposure_is_shown_as_possible(self):
+        folder = self.publish()
+        report = self.report(folder)
+        finding = self.sqli(folder)
+        for item in report["findings"]:
+            if item["id"] == finding["id"]:
+                item["reachability"]["exposure"] = "possibly_unauthenticated"
+                item["reachability"]["entries"][0]["assumed"] = True
+        report["counts"] = count_findings(report["findings"])
+        (folder / FINDINGS_NAME).write_text(json.dumps(report))
+        page = self.page("/studio/wp?view=findings&exposure=possibly_unauthenticated")
+        (row,) = page.xpath("//*[@id='finding-list']/article")
+        self.assertEqual(row.get("data-finding"), finding["id"])
+        self.assertEqual(row.xpath(".//small[@class='row-path']/span[contains(@class,'chip')]/text()"),
+                         ["possibly unauthenticated"])
+        # The row names the source line, not the hook that only a guess connects.
+        self.assertIn("plugin.php:", row.xpath("string(.//small[@class='row-path']/a[1])"))
+        self.assertIn("possibly unauthenticated", page.xpath("string(//ul[@aria-label='Exposure'])"))
+        self.assertIn("possibly unauthenticated", page.xpath("string(//div[@class='filter-status'])"))
 
     def test_view_filters_pagination_and_validation(self):
         folder = self.publish()

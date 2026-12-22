@@ -13,7 +13,7 @@ Do one milestone at a time. After each milestone, report the results and wait fo
 |---|---|---|---|
 | A | `array_map` callbacks, keys from fixed lists, simple project checks, hook callbacks | No | `taint_engine.py`, `vuln_rules.py` |
 | B (built; live review open) | Project validators, reviewed by Claude | Yes | New review job, `taint_engine.py`, Studio |
-| C | Exposure of assumed findings | No | `entry_points.py` |
+| C (built; 0 sample findings leave `unknown`) | Exposure of assumed findings | No | `entry_points.py` |
 
 Section 7 lists the work that is not in this plan.
 
@@ -205,6 +205,8 @@ Rules for the system prompt:
 - State the number of functions on which the model was wrong. Do not estimate.
 
 ## 6. Milestone C: exposure of assumed findings
+
+Built on 2026-12-22. [Results and measured causes](../TESTING.md#exposure-of-assumed-findings). The first point below is not correct for the samples: ambiguous calls are not the cause of `unknown`.
 
 - `entry_points.py` has its own resolver. It cannot follow an ambiguous method call, so 93 of 167 assumed findings show the exposure `unknown`.
 - Follow an ambiguous method call into at most 3 candidates, the same limit as `MAX_CANDIDATES`. Mark each reached function, and everything after it, as assumed.

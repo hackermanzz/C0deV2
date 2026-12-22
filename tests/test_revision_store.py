@@ -185,6 +185,22 @@ class RevisionStoreTests(unittest.TestCase):
         self.submit(b"x" * 100)
 
 
+class PrivateRecordTests(unittest.TestCase):
+    def test_project_and_site_records_can_be_updated_in_place(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "r"
+            folder.mkdir()
+            (folder / ".owner").write_text("me", encoding="utf-8")
+            store = RevisionStore(root)
+            for name in (".project.json", ".site-sandbox.json"):
+                store.update_private_artifact("r", "me", name, lambda path: b"{}")
+                self.assertEqual((folder / name).read_bytes(), b"{}")
+                with self.assertRaises(PermissionError):
+                    store.update_private_artifact("r", "other", name, lambda path: b"x")
+            with self.assertRaises(ValueError):
+                store.update_private_artifact("r", "me", ".upload.json", lambda path: b"{}")
+
+
 class FlaskRevisionStoreTests(unittest.TestCase):
     def setUp(self):
         from codevisor.web import app as flask_app

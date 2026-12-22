@@ -17,7 +17,7 @@ TOOL_VERSION = "1"
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 SEVERITIES = ("high", "medium", "low")
 CONFIDENCES = ("high", "medium", "low")
-EXPOSURES = ("unauthenticated", "authenticated", "unknown")
+EXPOSURES = ("unauthenticated", "authenticated", "possibly_unauthenticated", "possibly_authenticated", "unknown")
 LEVELS = {"high": "error", "medium": "warning", "low": "note"}
 CLASS_LABELS = {"missing_authorization": "Missing authorization", "csrf": "Missing CSRF protection",
                 "protected_content_exposure": "Protected content exposure"}

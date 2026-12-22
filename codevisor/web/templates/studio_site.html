@@ -1,0 +1,93 @@
+<div id="site-sandbox" class="site-panel">
+{% if not project %}
+<p class="notice" role="status">The project type is not known: the retained upload is missing or changed.</p>
+{% else %}
+{% set standalone = project.type == 'standalone' %}
+<details class="filters site-details"{% if standalone or project.state == 'open' %} open{% endif %}>
+    <summary>Project type: {{ project.type_label }}{% if project.choice != 'automatic' %} (chosen by you){% endif %}</summary>
+    {% if project.reason %}<p>{{ project.reason }}</p>{% endif %}
+    {% if project.evidence %}<ul class="site-evidence">{% for item in project.evidence %}<li><code>{{ item.path }}{% if item.line %}:{{ item.line }}{% endif %}</code> {{ item.text }}</li>{% endfor %}</ul>{% endif %}
+    <form method="post" action="{{ url_for('studio_project', filename=filename, **finding_filters) }}" class="site-form">
+        <input type="hidden" name="request_token" value="{{ request_token() }}">
+        <label>Project type
+            <select name="choice">
+                <option value="automatic"{% if project.choice == 'automatic' %} selected{% endif %}>Automatic</option>
+                <option value="wordpress_plugin"{% if project.choice == 'wordpress_plugin' %} selected{% endif %}{% if not project.plugin %} disabled{% endif %}>WordPress plugin</option>
+                <option value="standalone"{% if project.choice == 'standalone' %} selected{% endif %}>Standalone app</option>
+            </select>
+        </label>
+        {% if standalone %}
+        <h3>What the sandbox will use</h3>
+        {% if project.facts %}<dl class="confirm-env">{% for label, value in project.facts %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}
+        {% if project.problems %}<ul class="site-problems notice">{% for text in project.problems %}<li>{{ text }}</li>{% endfor %}</ul>{% endif %}
+        {% if project.database %}
+        {% if project.sql_reason %}<p><small>{{ project.sql_reason }}</small></p>{% endif %}
+        <details class="site-settings"{% if project.ask %} open{% endif %}>
+            <summary>Connection settings</summary>
+            <label>Database host <input name="db_host" value="{{ project.fields.host }}" maxlength="120" autocomplete="off" spellcheck="false"></label>
+            <label>Database port <input name="db_port" value="{{ project.fields.port }}" maxlength="5" inputmode="numeric" autocomplete="off"></label>
+            <label>Database user <input name="db_user" value="{{ project.fields.user }}" maxlength="80" autocomplete="off" spellcheck="false"></label>
+            <label>Database password <input type="password" name="db_password" maxlength="128" autocomplete="new-password"></label>
+            <small>{% if project.password_set %}A password is known. Leave the field empty to keep it.{% else %}No password is known.{% endif %}</small>
+            <label class="site-check"><input type="checkbox" name="db_password_empty" value="1"> Use an empty password</label>
+            <label>Database name <input name="db_name" value="{{ project.fields.name }}" maxlength="64" autocomplete="off" spellcheck="false"></label>
+            <label>SQL file
+                <select name="sql_file">
+                    {% if project.sql_file is none %}<option value="" selected disabled>Choose an SQL file</option>{% endif %}
+                    {% for item in project.sql_candidates %}<option value="{{ item.path }}"{% if item.path == project.sql_file %} selected{% endif %}>{{ item.path }} ({{ item.tables }} {{ 'table' if item.tables == 1 else 'tables' }})</option>{% endfor %}
+                    <option value=""{% if project.sql_file == '' %} selected{% endif %}>Start with an empty database</option>
+                </select>
+            </label>
+        </details>
+        {% endif %}
+        {% endif %}
+        <button class="tool">Save</button>
+    </form>
+    <div id="site-state">
+    {% if standalone %}
+    <form method="post" action="{{ url_for('studio_site_start', filename=filename, **finding_filters) }}" class="site-start">
+        <input type="hidden" name="request_token" value="{{ request_token() }}">
+        <label>PHP
+            <select name="php" class="tool-select">
+                <option value="">Automatic</option>
+                {% for version in php_choices %}<option value="{{ version }}">PHP {{ version }}</option>{% endfor %}
+            </select>
+        </label>
+        <button class="tool primary"{% if project.disabled %} disabled{% endif %}>{{ icon('flask') }}<span>Start sandbox</span></button>
+        {% if project.disabled %}<small class="tool-hint">{{ project.disabled }}</small>
+        {% elif project.opened %}<small class="tool-hint">A new start ends the open sandbox first.</small>{% endif %}
+    </form>
+    {% endif %}
+    {% if project.state in ['queued', 'running'] %}
+    <p role="status" data-confirm-status="{{ url_for('studio_site_status', filename=filename) }}" data-signature="{{ project.signature }}" data-error="Could not refresh the sandbox start. Reload to see its result." data-refresh="{{ url_for(link, view='findings', finding=finding.id if finding else none, **dict(navigation, **finding_filters)) }}">
+        {% if project.state == 'queued' %}The sandbox start is queued.{% else %}The sandbox is starting. The first start of a PHP version can take some minutes.{% endif %}</p>
+    {% elif project.state == 'interrupted' %}<p class="notice" role="status">The start was interrupted. Start the sandbox again.</p>
+    {% elif project.state == 'failed' %}
+    <div class="notice" role="status">
+        <p>{{ project.start_text or 'The sandbox did not start.' }}</p>
+        {% if project.detail %}<p><small>Detail: {{ project.detail }}</small></p>{% endif %}
+    </div>
+    {% if project.setup_log %}<details><summary>Sandbox setup log</summary><pre class="transcript-code">{{ project.setup_log }}</pre></details>{% endif %}
+    {% elif project.state == 'ended' %}<p><small>The sandbox was ended and removed.</small></p>
+    {% endif %}
+    {% if project.opened %}
+    <div class="confirm-sandbox confirm-sandbox-open">
+        <h5>{{ icon('flask') }} Sandbox open on this computer</h5>
+        <p>The application stays up until you press <strong>End</strong>. Only this computer can reach it. It has no internet access.</p>
+        <p class="sandbox-links"><a href="{{ project.opened.url }}" target="_blank" rel="noopener noreferrer">Open site</a>
+            <code>{{ project.opened.url }}</code></p>
+        {% if project.opened.rows %}<dl class="confirm-env">{% for label, value in project.opened.rows %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}
+        <form method="get" class="sandbox-query-log" target="_blank" action="{{ url_for('studio_site_query_log', filename=filename) }}">
+            <input type="search" name="q" class="tool-select" maxlength="200" aria-label="Filter the query log" placeholder="Filter: marker, table name…">
+            <button class="tool" title="Opens the newest queries the sandbox's database ran, in a new tab">{{ icon('search') }}<span>Query log</span></button>
+        </form>
+        <form method="post" action="{{ url_for('studio_site_end', filename=filename, **finding_filters) }}">
+            <input type="hidden" name="request_token" value="{{ request_token() }}">
+            <button class="tool danger" title="Remove the sandbox's containers, network and data">{{ icon('cross') }}<span>End</span></button>
+        </form>
+    </div>
+    {% endif %}
+    </div>
+</details>
+{% endif %}
+</div>

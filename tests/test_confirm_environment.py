@@ -1,5 +1,6 @@
 import os
 import unittest
+from unittest.mock import patch
 
 from codevisor.sandbox import confirm_environment as ce
 
@@ -141,6 +142,30 @@ class EnvironmentTests(unittest.TestCase):
                 "%s-php7.4" % line for line in ce.LINES}))
         self.assertTrue(caught.exception.missing)
 
+
+    def test_application_image_is_tagged_by_its_dockerfile_and_cached(self):
+        tag = ce.app_tag("8.2")
+        self.assertRegex(tag, r"^codevisor-confirm-app:php8\.2-[0-9a-f]{12}$")
+        with patch.object(ce, "APP_DOCKERFILE", ce.RUNNER_DOCKERFILE):
+            self.assertNotEqual(ce.app_tag("8.2"), tag)
+        fake = Fake()
+        env = ce.prepare_app("8.2", runner=fake)
+        self.assertEqual((env["php"], env["mariadb"], env["php_line"]), ("8.3.1", "11.4.1", "8.2"))
+        self.assertEqual(env["images"]["app"]["tag"], tag)
+        self.assertEqual(sorted(env["images"]), ["app", "mariadb", "runner"])
+        steps = [c for c in fake.calls if c[0] in ("build", "pull") and tag in c or c[-1] == "php:8.2-apache"]
+        self.assertEqual([c[0] for c in steps], ["pull", "build"])
+        self.assertIn("PHP=8.2", steps[1])
+        fake = Fake(cached={tag, ce.RUNNER_TAG, ce.MARIADB_IMAGE})
+        ce.prepare_app("8.2", runner=fake)
+        self.assertFalse([c for c in fake.calls if c[0] in ("build", "pull")])
+
+    def test_missing_application_base_image(self):
+        def runner(args, timeout=0, data=None):
+            return (1, "", "manifest unknown") if args[0] == "pull" else (1, "", "none")
+        with self.assertRaises(ce.BuildError) as caught:
+            ce.prepare_app("8.2", runner=runner)
+        self.assertTrue(caught.exception.missing)
 
 if __name__ == "__main__":
     unittest.main()

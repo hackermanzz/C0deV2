@@ -17,6 +17,7 @@ SANDBOX_DIR = os.path.dirname(os.path.abspath(__file__))
 DOCKER_DIR = os.path.join(os.path.dirname(os.path.dirname(SANDBOX_DIR)), "docker", "confirm")
 WP_DOCKERFILE = os.path.join(DOCKER_DIR, "Dockerfile.wp")
 RUNNER_DOCKERFILE = os.path.join(DOCKER_DIR, "Dockerfile.runner")
+APP_DOCKERFILE = os.path.join(DOCKER_DIR, "Dockerfile.app")
 NEWEST_LINE = "7.2"
 RECOMMENDED_PHP = "8.3"
 MARIADB_IMAGE = "mariadb:11.4"
@@ -154,23 +155,40 @@ def repo_digests(tag, runner=run_docker):
 
 def build_wp_image(line, php, runner=run_docker, rebuild=False):
     """Derived WordPress image for one (line, php). Cached by tag unless rebuild."""
-    tag = wp_tag(line, php)
+    return _build(wp_tag(line, php), WP_DOCKERFILE, ("wordpress:cli-php%s" % php,
+                  "wordpress:%s-php%s-apache" % (line, php)), ("WP_LINE=" + line, "PHP=" + php),
+                  "WordPress image build failed for %s/php%s" % (line, php), runner, rebuild)
+
+
+def app_tag(php):
+    """The image of a standalone application is tagged by its Dockerfile's content, so a change is rebuilt."""
+    with open(APP_DOCKERFILE, "rb") as handle:
+        digest = hashlib.sha256(handle.read()).hexdigest()[:12]
+    return "codevisor-confirm-app:php%s-%s" % (php, digest)
+
+
+def build_app_image(php, runner=run_docker, rebuild=False):
+    """Apache and PHP image for standalone applications. Cached by tag unless rebuild."""
+    return _build(app_tag(php), APP_DOCKERFILE, ("php:%s-apache" % php,), ("PHP=" + php,),
+                  "Application image build failed for PHP %s" % php, runner, rebuild)
+
+
+def _build(tag, dockerfile, bases, build_args, failure, runner, rebuild):
     if not rebuild and image_id(tag, runner):
         return tag
     # The daemon pulls the bases itself. `build --pull` would make this network-less CLI fetch registry tokens.
     code, err = 0, ""
-    for base in ("wordpress:cli-php%s" % php, "wordpress:%s-php%s-apache" % (line, php)):
+    for base in bases:
         code, _, err = runner(["pull", "--quiet", base], timeout=1800)
         if code != 0:
             break
     if code == 0:
+        args = [part for item in build_args for part in ("--build-arg", item)]
         with tempfile.TemporaryDirectory(prefix="codevisor-confirm-ctx-") as empty:
-            code, _, err = runner(["build", "-f", WP_DOCKERFILE, "-t", tag, "--build-arg", "WP_LINE=" + line,
-                                   "--build-arg", "PHP=" + php, empty], timeout=1800)
+            code, _, err = runner(["build", "-f", dockerfile, "-t", tag, *args, empty], timeout=1800)
     if code != 0:
         missing = bool(re.search(r"not found|manifest unknown|no such manifest|pull access denied", err, re.I))
-        raise BuildError("WordPress image build failed for %s/php%s: %s" % (line, php, err.strip()[-300:]),
-                         missing=missing)
+        raise BuildError("%s: %s" % (failure, err.strip()[-300:]), missing=missing)
     return tag
 
 
@@ -257,6 +275,23 @@ def prepare(headers, php=None, runner=run_docker, rebuild=False, log=lambda line
         "wp_line": chosen[0], "php_line": chosen[1], "candidates": ["%s/php%s" % pair for pair in pairs],
         "images": {
             "wordpress": {"tag": tag, "id": image_id(tag, runner)},
+            "mariadb": {"tag": mariadb, "id": image_id(mariadb, runner), "repo_digests": repo_digests(mariadb, runner)},
+            "runner": {"tag": runner_tag, "id": image_id(runner_tag, runner)}},
+    }
+
+
+def prepare_app(php, runner=run_docker, rebuild=False, log=lambda line: None):
+    """Build or reuse every image a standalone application needs. `php` is one of PHP_CHOICES."""
+    tag = build_app_image(php, runner, rebuild)
+    log("application image %s" % tag)
+    mariadb = pull_mariadb(runner, rebuild)
+    runner_tag = build_runner_image(runner, rebuild)
+    return {
+        "php": image_env(tag, "PHP_VERSION", runner),
+        "mariadb": _plain_version(image_env(mariadb, "MARIADB_VERSION", runner)) or mariadb,
+        "php_line": php,
+        "images": {
+            "app": {"tag": tag, "id": image_id(tag, runner)},
             "mariadb": {"tag": mariadb, "id": image_id(mariadb, runner), "repo_digests": repo_digests(mariadb, runner)},
             "runner": {"tag": runner_tag, "id": image_id(runner_tag, runner)}},
     }

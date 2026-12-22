@@ -109,10 +109,11 @@
         <div class="confirm-sandbox confirm-sandbox-{{ confirm_sandbox.state }}">
             {% if confirm_sandbox.state == 'open' %}
             <h5>{{ icon('flask') }} Sandbox open on this computer</h5>
-            <p>The WordPress site this test ran on, with the plugin installed, stays up until you press <strong>End</strong>. It is reachable only from this computer, and it still has no internet access.</p>
+            {% if confirm_sandbox.admin %}<p>The WordPress site this test ran on, with the plugin installed, stays up until you press <strong>End</strong>. It is reachable only from this computer, and it still has no internet access.</p>
+            {% else %}<p>The application this test ran on stays up until you press <strong>End</strong>. Only this computer can reach it. It has no internet access.</p>{% endif %}
             <p class="sandbox-links"><a href="{{ confirm_sandbox.url }}" target="_blank" rel="noopener noreferrer">Open site</a>
-                · <a href="{{ confirm_sandbox.login }}" target="_blank" rel="noopener noreferrer">Log in</a>
-                · <a href="{{ confirm_sandbox.admin }}" target="_blank" rel="noopener noreferrer">wp-admin</a>
+                {% if confirm_sandbox.admin %}· <a href="{{ confirm_sandbox.login }}" target="_blank" rel="noopener noreferrer">Log in</a>
+                · <a href="{{ confirm_sandbox.admin }}" target="_blank" rel="noopener noreferrer">wp-admin</a>{% endif %}
                 <code>{{ confirm_sandbox.url }}</code></p>
             {% if confirm_sandbox.logins %}
             <details class="sandbox-logins"><summary>Test accounts ({{ confirm_sandbox.logins|length }})</summary>
@@ -135,7 +136,7 @@
         {% endif %}
         {% if confirm_manual %}
         <details class="confirm-manual" open><summary>How to verify by hand</summary>
-            <p class="ai-note"><small>Written by Claude with the test plan, for you to repeat the test yourself{% if confirm_sandbox and confirm_sandbox.state == 'open' %} in the sandbox above, logged in with its test accounts{% endif %}. Placeholders show this run's values{% if not confirm_manual.filled %} where the test ran{% endif %}. Check each step against the code before you rely on it.</small></p>
+            <p class="ai-note"><small>Written by Claude with the test plan, for you to repeat the test yourself{% if confirm_sandbox and confirm_sandbox.state == 'open' %} in the sandbox above{% if confirm_sandbox.logins %}, logged in with its test accounts{% endif %}{% endif %}. Placeholders show this run's values{% if not confirm_manual.filled %} where the test ran{% endif %}. Check each step against the code before you rely on it.</small></p>
             {% if confirm_manual.setup %}<h5>Before you start</h5><ul class="manual-setup">{% for text in confirm_manual.setup %}<li>{{ text }}</li>{% endfor %}</ul>{% endif %}
             <h5>Steps</h5><ol class="manual-steps">{% for text in confirm_manual.steps %}<li>{{ text }}</li>{% endfor %}</ol>
             <dl class="manual-verdict"><dt>Vulnerable if</dt><dd>{{ confirm_manual.vulnerable_if }}</dd>
@@ -198,6 +199,7 @@
         {% elif confirm_action and confirm_action.show %}<p>Not run for this finding. Press <strong>Run dynamic test</strong> above.</p>
         {% elif confirm_action and confirm_action.reason=='untestable' %}<p><small>This finding has no entry point or check that dynamic confirmation supports.</small></p>
         {% else %}<p>Not run for this finding.</p>{% endif %}
+        {% if confirm_action and confirm_action.reason == 'standalone' %}<p><small>This revision is set to Standalone app. Automatic tests for standalone pages are not available yet.</small></p>{% endif %}
         {% if confirm_action and not confirm_action.show and confirm_action.reason == 'provider' %}<p><small>Dynamic confirmation runs only for revisions reviewed with Claude.</small></p>{% endif %}
         <p class="ai-note"><small>Confirmed means the effect was observed in a disposable sandbox with no network. Not reproduced is not a safety verdict: the test may have missed the right settings or data.</small></p>
     </section>

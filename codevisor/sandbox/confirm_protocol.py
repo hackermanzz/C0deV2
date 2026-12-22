@@ -34,6 +34,7 @@ TRANSCRIPT_BODY_LIMIT = 16 * 1024
 SANDBOXES_NAME = ".findings-sandboxes.json"
 MAX_OPEN_SANDBOXES = 3
 SANDBOX_URL = re.compile(r"http://cvm-[0-9a-f]{8}\.localhost:[0-9]{2,5}/")
+SITE_PATH = re.compile(r"(?!\.{1,2}/)[A-Za-z0-9._-]{1,64}/")  # folder of a standalone application below its sandbox URL
 SANDBOX_STATES = ("open", "not_kept")
 LOGIN_NAME = re.compile(r"cvm_[a-z]{1,20}")
 LOGIN_PASSWORD = re.compile(r"[0-9a-f]{24}")
@@ -204,9 +205,9 @@ def action_for(entry):
 
 
 def testable_entries(finding):
-    """Reachability entries of a finding that have a template, in report order."""
+    """Reachability entries of a finding that a proven path connects and that have a template, in report order."""
     entries = (finding.get("reachability") or {}).get("entries") or []
-    return [entry for entry in entries if isinstance(entry, dict) and template_for(entry)]
+    return [entry for entry in entries if isinstance(entry, dict) and not entry.get("assumed") and template_for(entry)]
 
 
 def oracles_for(finding):
@@ -732,17 +733,25 @@ def validate_transcript(transcript):
 
 
 def validate_sandbox(sandbox):
-    """A kept sandbox's loopback address and throwaway logins, or why it was not kept."""
+    """A kept sandbox's loopback address and throwaway logins, or why it was not kept.
+
+    A standalone application has ``path`` (its folder below the address, "" for none) and no logins.
+    """
     if not isinstance(sandbox, dict) or sandbox.get("state") not in SANDBOX_STATES:
         raise ValueError("Malformed sandbox")
     if sandbox["state"] == "not_kept":
         if set(sandbox) != {"state", "reason"} or not _clean(sandbox["reason"], LIMITS["reason"]):
             raise ValueError("Malformed sandbox")
         return sandbox
-    if set(sandbox) != {"state", "url", "logins"} or not isinstance(sandbox["url"], str) \
-            or not SANDBOX_URL.fullmatch(sandbox["url"]):
+    if not {"state", "url", "logins"} <= set(sandbox) <= {"state", "url", "logins", "path"} \
+            or not isinstance(sandbox["url"], str) or not SANDBOX_URL.fullmatch(sandbox["url"]):
         raise ValueError("Malformed sandbox")
     logins = sandbox["logins"]
+    if "path" in sandbox:
+        if not isinstance(sandbox["path"], str) or logins != [] \
+                or (sandbox["path"] and not SITE_PATH.fullmatch(sandbox["path"])):
+            raise ValueError("Malformed sandbox")
+        return sandbox
     if not isinstance(logins, list) or not 1 <= len(logins) <= len(ROLES) or not all(
             isinstance(item, dict) and set(item) == {"role", "user", "password"} and item["role"] in ROLES
             and isinstance(item["user"], str) and LOGIN_NAME.fullmatch(item["user"])
@@ -750,6 +759,137 @@ def validate_sandbox(sandbox):
             for item in logins):
         raise ValueError("Malformed sandbox logins")
     return sandbox
+
+
+# Standalone applications ------------------------------------------------------------------------------------
+# The worker detects how an application starts (analysis/project_type.py) and sends that as `app`. The sandbox
+# service validates it again: every value comes from an untrusted archive or from the owner's settings.
+APP_KEYS = {"php", "php_source", "web_root", "url_path", "siblings", "database", "env", "sql_file", "sql_mode",
+            "sql_server"}
+DATABASE_KEYS = {"host", "port", "user", "password", "name"}
+PHP_SOURCES = ("operator", "sql file", "default")
+DB_HOST = re.compile(r"(?=.{1,120}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*")
+DB_NAME = re.compile(r"[A-Za-z0-9_$-]{1,64}")
+RESERVED_DATABASES = ("mysql", "sys", "information_schema", "performance_schema")
+RESERVED_PORTS = (8080, 8081)
+URL_PATH = re.compile(r"(?!\.{1,2}\Z)[A-Za-z0-9._-]{1,64}")
+# Environment names an application may read with getenv(). Names that change the server itself are refused.
+ENV_NAME = re.compile(r"(?!LD_|PHP|APACHE_|PATH\Z|HOME\Z)[A-Z][A-Z0-9_]{0,63}")
+SQL_MODE = re.compile(r"[A-Z_,]{0,300}")
+START_STATES = ("open", "failed")
+START_REASONS = ("unsupported_environment", "unusable_archive", "digest_mismatch", "sql_import_failed",
+                 "too_many_sandboxes", "sandbox_failed", "timeout", "helper_unavailable", "busy", "invalid_response")
+SETUP_LOG_LIMIT = 16000
+
+
+def _archive_path(value, empty=False):
+    """A clean relative POSIX path inside the archive."""
+    if value == "":
+        return empty
+    return _clean(value, 300) and "\\" not in value and "\t" not in value \
+        and all(part not in ("", ".", "..") for part in value.split("/")) and not re.match(r"[A-Za-z]:", value)
+
+
+def database_problem(database):
+    """Why these connection settings cannot be supplied in the sandbox, or None."""
+    if not isinstance(database, dict) or set(database) != DATABASE_KEYS:
+        return "The database settings need a host, port, user, password and name."
+    host, port = database["host"], database["port"]
+    if not isinstance(host, str) or not DB_HOST.fullmatch(host):
+        return "The database host must be a host name such as localhost."
+    if re.fullmatch(r"[0-9.]+", host) and not re.fullmatch(r"127(?:\.[0-9]{1,3}){3}", host):
+        return "The database host is a fixed IP address, which the sandbox cannot supply."
+    if type(port) is not int or not 1024 <= port <= 65535 or port in RESERVED_PORTS:
+        return "The database port must be from 1024 to 65535, and not 8080 or 8081."
+    if not _clean(database["user"], 80) or "\t" in database["user"]:
+        return "The database user must be 1 to 80 printable characters."
+    if database["password"] != "" and (not _clean(database["password"], 128) or "\t" in database["password"]):
+        return "The database password must be at most 128 printable characters."
+    if not isinstance(database["name"], str) or not DB_NAME.fullmatch(database["name"]) \
+            or database["name"].lower() in RESERVED_DATABASES:
+        return "The database name must be 1 to 64 letters, digits, _, $ or -."
+    return None
+
+
+def validate_app(app):
+    """Return None when the start plan of a standalone application is acceptable, else a short reason."""
+    try:
+        if not isinstance(app, dict) or set(app) != APP_KEYS:
+            return "The start plan has unexpected keys."
+        if app["php"] not in PHP_CHOICES or app["php_source"] not in PHP_SOURCES:
+            return "Unknown PHP version."
+        if not _archive_path(app["web_root"], empty=True) or type(app["siblings"]) is not bool:
+            return "The web root is not a folder of the archive."
+        if app["url_path"] != "" and not URL_PATH.fullmatch(app["url_path"]):
+            return "The URL folder is not usable."
+        if app["database"] is not None:
+            problem = database_problem(app["database"])
+            if problem:
+                return problem
+        env = app["env"]
+        if not isinstance(env, dict) or len(env) > 10 or (env and app["database"] is None) or not all(
+                isinstance(name, str) and ENV_NAME.fullmatch(name) and field in DATABASE_KEYS
+                for name, field in env.items()):
+            return "The environment settings are not usable."
+        if app["sql_file"] is not None and (app["database"] is None or not _archive_path(app["sql_file"])
+                                            or not app["sql_file"].lower().endswith(".sql")):
+            return "The SQL file is not usable."
+        if app["sql_mode"] is not None and not SQL_MODE.fullmatch(app["sql_mode"]):
+            return "The SQL mode is not usable."
+        if app["sql_server"] is not None and not _clean(app["sql_server"], 80):
+            return "The server version is not usable."
+        return None
+    except (TypeError, KeyError, AttributeError, ValueError):
+        return "Malformed start plan."
+
+
+def validate_start_request(request):
+    """Shape of the worker's /confirm/start body. Returns None or a reason."""
+    try:
+        if not isinstance(request, dict) or set(request) != {"run_id", "revision", "archive", "archive_sha256", "app"}:
+            return "keys"
+        if not RUN_ID.fullmatch(request["run_id"]) or not REVISION_NAME.fullmatch(request["revision"]) \
+                or not ARCHIVE_NAME.fullmatch(request["archive"]) or not SHA256.fullmatch(request["archive_sha256"]):
+            return "identity"
+        return validate_app(request["app"])
+    except (TypeError, AttributeError, KeyError, ValueError):
+        return "malformed"
+
+
+def make_start_result(run_id, state, reason=None, detail="", *, environment=None, sandbox=None, setup_log="",
+                      evidence_path=None, duration_ms=None):
+    """Build and validate the answer to a start request."""
+    return validate_start_result({
+        "run_id": run_id, "state": state, "reason": reason, "detail": detail[:LIMITS["detail"]],
+        "environment": environment, "sandbox": sandbox, "setup_log": setup_log[-SETUP_LOG_LIMIT:],
+        "evidence_path": evidence_path, "duration_ms": duration_ms}, run_id)
+
+
+def validate_start_result(result, run_id=None):
+    """Shape of the sandbox service's answer to a start request. Raises ValueError when it is not acceptable."""
+    keys = {"run_id", "state", "reason", "detail", "environment", "sandbox", "setup_log", "evidence_path", "duration_ms"}
+    if not isinstance(result, dict) or set(result) != keys or not isinstance(result["run_id"], str) \
+            or not RUN_ID.fullmatch(result["run_id"]) or (run_id is not None and result["run_id"] != run_id):
+        raise ValueError("Malformed start result")
+    if result["state"] == "open":
+        if result["reason"] is not None or validate_sandbox(result["sandbox"])["state"] != "open" \
+                or "path" not in result["sandbox"]:
+            raise ValueError("Malformed start result")
+    elif result["state"] != "failed" or result["reason"] not in START_REASONS or result["sandbox"] is not None:
+        raise ValueError("Malformed start result")
+    if not isinstance(result["detail"], str) or len(result["detail"]) > LIMITS["detail"] \
+            or not isinstance(result["setup_log"], str) or len(result["setup_log"]) > SETUP_LOG_LIMIT \
+            or not (result["environment"] is None or isinstance(result["environment"], dict)):
+        raise ValueError("Malformed start result")
+    path, duration = result["evidence_path"], result["duration_ms"]
+    if path is not None and (not isinstance(path, str) or not path.startswith("confirmations/")
+                             or ".." in path.split("/") or "\\" in path or len(path) > 300):
+        raise ValueError("Evidence path must be project-relative under confirmations/")
+    if duration is not None and (type(duration) is not int or duration < 0):
+        raise ValueError("Malformed duration")
+    if len(json.dumps(result, separators=(",", ":"))) > CONFIRM_MAX_RESPONSE:
+        raise ValueError("Result too large")
+    return result
 
 
 def validate_spec_request(request):

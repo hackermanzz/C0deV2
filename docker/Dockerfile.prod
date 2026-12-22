@@ -57,7 +57,7 @@ COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/
 WORKDIR /app
 COPY codevisor/__init__.py codevisor/
 COPY codevisor/review/__init__.py codevisor/review/triage_protocol.py codevisor/review/
-COPY codevisor/sandbox/__init__.py codevisor/sandbox/connect_confirm.py codevisor/sandbox/confirm_link.py codevisor/sandbox/confirm_protocol.py codevisor/sandbox/confirm_environment.py codevisor/sandbox/confirm_plugin.py codevisor/sandbox/confirm_sandbox.py codevisor/sandbox/confirm_harness.py codevisor/sandbox/confirm_oracles.py codevisor/sandbox/confirm_runner.py codevisor/sandbox/
+COPY codevisor/sandbox/__init__.py codevisor/sandbox/connect_confirm.py codevisor/sandbox/confirm_link.py codevisor/sandbox/confirm_protocol.py codevisor/sandbox/confirm_environment.py codevisor/sandbox/confirm_plugin.py codevisor/sandbox/confirm_sandbox.py codevisor/sandbox/confirm_standalone.py codevisor/sandbox/confirm_harness.py codevisor/sandbox/confirm_oracles.py codevisor/sandbox/confirm_runner.py codevisor/sandbox/
 COPY docker/confirm/ docker/confirm/
 USER visor
 CMD ["python", "-m", "codevisor.sandbox.connect_confirm"]

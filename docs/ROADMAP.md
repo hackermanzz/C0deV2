@@ -36,9 +36,13 @@ Keep Flask/RQ, file-backed navigation and the compile-only VLD adapter. The mile
 | 29 | Exact traces | Engine version 4 follows each untrusted value on its array key path through assignments, checks, calls, returns and properties. Findings on 41 sample archives went from 1,576 to 1,164. 2 of 20 sampled assumed findings are real flows. [Results](TESTING.md#exact-traces) |
 | 30 | Checks, fixed keys and callbacks | Engine version 5 understands `array_map` callbacks, loops over fixed lists, simple project checks and registered WordPress callbacks. Findings on 41 sample archives went from 1,164 to 1,115. All 49 removed findings were read and were false. [Results](TESTING.md#checks-fixed-keys-and-callbacks) |
 | 31 | Project validators reviewed by Claude | A worker job asks Claude to review project validators. A second scan reads the saved reviews and moves covered findings to "Suppressed by validator". The scan without reviews is identical on 41 sample archives. The live review is open. [Results](TESTING.md#project-validators-reviewed-by-claude) |
+| 32 | Exposure through ambiguous calls | Entry-point schema 2 follows an ambiguous method call into at most 3 candidates and shows "possibly unauthenticated" or "possibly authenticated". Proven exposures and authorization findings are identical on 41 sample archives. No finding in the samples leaves `unknown`, because other gaps cause it. [Results](TESTING.md#exposure-of-assumed-findings) |
+| 33 | Standalone PHP applications in the sandbox | Milestone A of the [plan](prompts/standalone-sandbox.md). Studio detects the project type. The owner can start a PHP application with its MySQL database offline, open it and end it. There are no automatic tests for these applications yet. [Results](TESTING.md#standalone-applications-in-the-sandbox) |
 
 **Next refinements.**
 
+- Build milestone B of the [standalone plan](prompts/standalone-sandbox.md): find and repair the differences between the code and the supplied SQL file. The sample portal needs it: its SQL file has no `cart` table.
+- Close the entry-point gaps that keep 189 sample findings at `unknown`: admin menu callbacks, included files, `new` calls, callbacks such as `[$this, $method]`, and `.tpl` entry files. [Measured causes](TESTING.md#exposure-of-assumed-findings)
 - Infer receiver types for typed parameters, typed properties and factory methods (`X::instance()`).
 - After the user approves it, run the live review of milestone B and compare its answers with a hand review ([plan](prompts/taint-gaps.md)).
 - Follow a check result through a variable, a comparison with `true` or `false`, `&&` as a statement, `continue`, and a bare `die;`. [Known gaps](TESTING.md#project-validators-reviewed-by-claude)

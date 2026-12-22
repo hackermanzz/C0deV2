@@ -59,8 +59,11 @@ def _safe_name(raw):
     return "/".join(part for part in parts if part not in ("", "."))
 
 
-def read_members(data):
-    """Return {name: bytes} for files in a ZIP, validating names, links and limits."""
+def read_members(data, wanted=None):
+    """Return {name: bytes} for files in a ZIP, validating names, links and limits.
+
+    With `wanted(name)`, a file that is not wanted passes the same checks but is not read and maps to None.
+    """
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as error:
@@ -82,6 +85,9 @@ def read_members(data):
         total += info.file_size
         if total > MAX_TOTAL:
             raise PluginError("Archive too large when extracted")
+        if wanted is not None and not wanted(name):
+            members[name] = None
+            continue
         with archive.open(info) as handle:
             content = handle.read(MAX_MEMBER + 1)
         if len(content) > MAX_MEMBER or len(content) != info.file_size:
@@ -90,13 +96,14 @@ def read_members(data):
     return members
 
 
-def _members_for(data, name):
+def members_for(data, name, wanted=None):
+    """read_members of an upload: a ZIP, or one .php file."""
     if name.lower().endswith(".php"):
         base = os.path.basename(name)
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}", base):
             raise PluginError("Unsafe file name")
         return {base: data}
-    return read_members(data)
+    return read_members(data, wanted)
 
 
 def _decode(content):
@@ -110,7 +117,7 @@ def inspect_upload(data, name):
     "root": root-or-None}. A root is {"dir", "main_file", "slug", "headers", "sources"}; `sources` tells which
     file supplied each field, because Tested up to and friends often live only in readme.txt.
     """
-    members = _members_for(data, name)
+    members = members_for(data, name)
     php_only = bool(members) and all(member.lower().endswith(".php") for member in members)
     roots = {}
     for member in sorted(members):
@@ -153,7 +160,7 @@ def slugify(text):
 
 def build_package(data, name, root, slug=None):
     """ZIP with one top folder `slug` holding the chosen plugin root, ready for `wp plugin install`."""
-    members = _members_for(data, name)
+    members = members_for(data, name)
     slug = slug or root["slug"]
     if not SLUG.fullmatch(slug):
         raise PluginError("Invalid plugin slug")

@@ -8,7 +8,8 @@ import copy
 import unittest
 from pathlib import Path
 
-from codevisor.analysis import entry_points
+from codevisor.analysis import entry_points, vuln_scan
+from codevisor.sandbox import confirm_protocol
 
 FIXTURES = Path(__file__).parent / "fixtures" / "entry_points" / "plugin"
 
@@ -619,6 +620,123 @@ class WrapperGuardTests(unittest.TestCase):
                "add_action('wp_ajax_x', 'h');\n")
         findings = findings_for("<?php\n" + php)
         self.assertEqual([f for f in findings if f["class"] == "missing_authorization"], [])
+
+
+class AssumedPathTests(unittest.TestCase):
+    """Exposure through an ambiguous method call: ``$o->run()`` with several project classes that have run()."""
+
+    @staticmethod
+    def scan(php: str):
+        sources = [("a.php", ("<?php\n" + php).encode())]
+        return vuln_scan.run_scan(sources), entry_points.discover_entry_points(sources)["entries"]
+
+    def xss(self, php: str) -> dict:
+        (finding,) = [f for f in self.scan(php)[0]["findings"] if f["class"] == "xss"]
+        return finding
+
+    A = "class A { function run() { echo $_GET['a']; } }\n"
+    B = "class B { function run() { return 1; } }\n"
+    HANDLER = "function h($o) { $o->run(); }\n"
+
+    def test_hook_decides_the_possible_exposure(self):
+        for hook, exposure, points in (("wp_ajax_nopriv_x", "possibly_unauthenticated", 8),
+                                       ("wp_ajax_x", "possibly_authenticated", 4), ("the_content", "unknown", 0)):
+            with self.subTest(hook=hook):
+                finding = self.xss(f"add_action('{hook}', 'h');\n" + self.HANDLER + self.A + self.B)
+                reach = finding["reachability"]
+                self.assertEqual(reach["exposure"], exposure)
+                self.assertEqual([(e["hook"], e["hops"], e["assumed"]) for e in reach["entries"]], [(hook, 1, True)])
+                base = (entry_points.SEVERITY_POINTS[finding["severity"]]
+                        + entry_points.CONFIDENCE_POINTS[finding["confidence"]])
+                self.assertEqual(finding["priority"], base + points)
+                self.assertIn("No proven call path from an entry point reaches this code. The nearest path assumes "
+                              "that $o->run() at a.php:3 runs A::run().", finding["limitations"])
+
+    def test_every_assumed_exposure_scores_below_every_proven_one(self):
+        points = entry_points.EXPOSURE_POINTS
+        self.assertLess(points["possibly_unauthenticated"], points["authenticated"])
+        self.assertLess(points["possibly_authenticated"], points["possibly_unauthenticated"])
+        self.assertEqual(set(points), set(vuln_scan.EXPOSURES))
+
+    def test_everything_after_an_assumed_call_is_assumed(self):
+        finding = self.xss("add_action('wp_ajax_nopriv_x', 'h');\n" + self.HANDLER + self.B
+                           + "class A { function run() { show(); } }\nfunction show() { echo $_GET['a']; }\n")
+        self.assertEqual(finding["reachability"]["exposure"], "possibly_unauthenticated")
+        self.assertEqual(finding["reachability"]["entries"][0]["hops"], 2)
+
+    def test_two_guesses_on_one_path_are_both_named(self):
+        finding = self.xss("add_action('wp_ajax_nopriv_x', 'h');\n" + self.HANDLER + self.B
+                           + "class A { function run($p) { $p->show(); } function show() {} }\n"
+                             "class C { function show() { echo $_GET['a']; } }\n")
+        self.assertTrue(any("runs A::run() and that $p->show() at a.php:5 runs C::show()." in text
+                            for text in finding["limitations"]), finding["limitations"])
+
+    def test_a_proven_path_wins_even_when_it_is_longer_or_less_exposed(self):
+        finding = self.xss("add_action('wp_ajax_nopriv_x', 'h');\nadd_action('wp_ajax_y', 'y');\n"
+                           "function y() { z(); }\nfunction z() { A::run(); }\n" + self.HANDLER + self.A + self.B)
+        self.assertEqual(finding["reachability"]["exposure"], "authenticated")
+        self.assertEqual([(e["hook"], e["hops"]) for e in finding["reachability"]["entries"]], [("wp_ajax_y", 2)])
+        self.assertNotIn("assumed", finding["reachability"]["entries"][0])
+        self.assertFalse(any("No proven call path" in text for text in finding["limitations"]))
+
+    def test_a_proven_path_with_unknown_login_wins(self):
+        finding = self.xss("add_action('wp_ajax_nopriv_x', 'h');\nadd_action('the_content', 'y');\n"
+                           "function y() { A::run(); }\n" + self.HANDLER + self.A + self.B)
+        self.assertEqual(finding["reachability"]["exposure"], "unknown")
+        self.assertEqual([e["hook"] for e in finding["reachability"]["entries"]], ["the_content"])
+
+    def test_candidate_limit(self):
+        three = self.B + "class C { function run() {} }\n"
+        start = "add_action('wp_ajax_nopriv_x', 'h');\n" + self.HANDLER + self.A
+        self.assertEqual(self.xss(start + three)["reachability"]["exposure"], "possibly_unauthenticated")
+        four = self.xss(start + three + "class D { function run() {} }\n")
+        self.assertEqual(four["reachability"], {"entries": [], "exposure": "unknown"})
+
+    def test_hop_limit(self):
+        chain = "function one($o) { two($o); }\nfunction two($o) { %s }\nfunction three($o) { $o->run(); }\n"
+        for body, exposure in (("$o->run();", "possibly_unauthenticated"), ("three($o);", "unknown")):
+            finding = self.xss("add_action('wp_ajax_nopriv_x', 'h');\nfunction h($o) { one($o); }\n"
+                               + chain % body + self.A + self.B)
+            self.assertEqual(finding["reachability"]["exposure"], exposure)
+
+    def test_calls_that_cannot_run_a_project_method_are_not_followed(self):
+        for call in ("WP_CLI::run();", "\\Other\\Tool::run();", "$wpdb->run();", "$this->wpdb->run();", "parent::run();"):
+            with self.subTest(call=call):
+                finding = self.xss("add_action('wp_ajax_nopriv_x', array('H', 'h'));\n"
+                                   f"class H extends Base {{ function h() {{ {call} }} }}\n" + self.A + self.B)
+                self.assertEqual(finding["reachability"], {"entries": [], "exposure": "unknown"})
+
+    def test_an_assumed_path_changes_no_guard_and_no_authorization_finding(self):
+        start = "add_action('wp_ajax_nopriv_x', 'h');\n" + self.HANDLER + self.B
+        guard = "class A { function run() { current_user_can('x'); check_ajax_referer('n'); update_option('a', $_GET['a']); } }\n"
+        report, (entry,) = self.scan(start + guard)
+        self.assertEqual([f["class"] for f in report["findings"]
+                          if f["class"] in ("missing_authorization", "csrf")], [])
+        self.assertEqual(entry["guards"], {"nonce": [], "capability": [], "logged_in": []})
+        self.assertEqual([item["hops"] for item in entry["reach"]], [0])
+        # The state change in the handler itself is reported although the assumed target has both guards.
+        report, _ = self.scan(start.replace("$o->run();", "$o->run(); update_option('b', $_GET['b']);") + guard)
+        self.assertEqual([f["class"] for f in report["findings"] if f["rule"].startswith("php.authz")],
+                         ["missing_authorization"])
+
+    def test_assumed_request_read_does_not_open_a_hook(self):
+        report, _ = self.scan("add_action('init', 'h');\nfunction h($o) { $o->run(); update_option('v', 2); }\n"
+                              + self.A + self.B)
+        self.assertEqual([f["class"] for f in report["findings"]], ["xss"])
+
+    def test_a_guard_on_an_assumed_path_does_not_lower_the_priority(self):
+        finding = self.xss("add_action('wp_ajax_x', 'h');\n"
+                           "function h($o) { current_user_can('x'); $o->run(); }\n" + self.A + self.B)
+        base = entry_points.SEVERITY_POINTS[finding["severity"]] + entry_points.CONFIDENCE_POINTS[finding["confidence"]]
+        self.assertTrue(finding["reachability"]["entries"][0]["guards"]["capability"])
+        self.assertEqual(finding["priority"], base + 4)
+
+    def test_an_assumed_entry_never_starts_a_dynamic_test(self):
+        php = "add_action('wp_ajax_nopriv_x', 'h');\n" + self.HANDLER + self.A
+        proven, assumed = self.xss(php), self.xss(php + self.B)
+        self.assertTrue(confirm_protocol.is_testable(proven))
+        self.assertEqual(confirm_protocol.testable_entries(assumed), [])
+        self.assertFalse(confirm_protocol.is_testable(assumed))
 
 
 if __name__ == "__main__":

@@ -13,6 +13,38 @@ docker run --rm --network none -e PYTHONPATH=/app codevisor:local python tests/b
 
 The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The pipeline tests use unittest skips when PHP/VLD is unavailable. Check the skip count before reporting a pass. Archive and VLD wrapper tests use only Python's standard library and can run individually on the host.
 
+## Standalone applications in the sandbox
+
+2026-12-23. Milestone A of the [plan](prompts/standalone-sandbox.md): type detection, override, start, SQL import, **Open site** and **End**.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,182 tests OK, 0 skips. 1,029 before the change. No older test was removed |
+| New tests | 153. Deliberate faults were tried in a copy for the new checks. Redundant checks that no test needed were removed |
+| Findings on 41 sample plugins and the portal | 1,361 before and after, identical |
+| Type of the 41 sample plugins | `wordpress_plugin` for all 41 |
+| WordPress fixtures `cvm-sqli` and `cvm-xss`, live | Same results as before: the vulnerable variant is confirmed, the safe variant is not reproduced |
+| Fixtures that connect to `localhost` and `127.0.0.1`, live | Both read their row on PHP 7.4, 8.2 and 8.4, with `mysqli` and PDO. Their files are unchanged |
+| Request from an application page to the internet, live | Blocked |
+| SQL import, live | `source`, `\!`, `system`, `tee`, `LOAD DATA`, `INTO OUTFILE`, a syntax error and a slow statement stop the import. No file is made. `CREATE USER` has an effect only in the database container |
+| Cleanup, live | No container, network or volume of these runs stays |
+
+**Portal** (`Online-Shopping-Portal-project-V2.0.zip`, SHA-256 `60bd6985`…, not in the repository). Detected: standalone, `mysqli`, web root `shopping`, database `shopping`, PHP 8.2 and SQL mode from the SQL file. It starts in 17 to 27 seconds when the images exist. A user can register and log in through the address on `127.0.0.1`. All 3,523 files are unchanged. The start also works on PHP 7.4 and 8.4.
+
+**Browser.** Checked at 1024 and 375 pixels with a standalone application, a plugin, a revision without a saved type, and an application with unknown settings. No page scrolls sideways. This used a separate test stack, not the installed services.
+
+Repeat the unit tests with `python -m unittest tests.test_project_type tests.test_site_sandbox tests.test_confirm_standalone tests.test_site_studio tests.test_standalone_protocol`.
+
+Known gaps:
+
+- The portal's SQL file has no `cart` table. Pages that need it stop in their header, for example the form on `signup.php`. The registration request itself works. Milestone B covers this.
+- Connection values from `new Db(...)` arguments or `$config['x'] = ...` assignments are not read. Studio asks the owner for them.
+- A theme that contains one plugin header is detected as a plugin.
+- If the application has a fixed URL folder and also reads files next to its web root, `..` in a path does not reach those files.
+- If the sandbox service restarts during a start, the unfinished sandbox keeps one of the 3 slots. Remove it with `python -m codevisor.sandbox.connect_confirm --close <run id>` in the sandbox service.
+- The statements of the SQL file are in the query log.
+- The run index of a revision does not list application starts.
+
 ## Studio workspace and notebook
 
 2026-12-19. Acceptance required a closed list on new review, a temporary detail panel, a single project bar, a working upload dialog, return to a saved view and owner-only notes kept separately per revision. The baseline image passed the existing saved input note test. The prior reader opened Source after upload and reserved space for an empty inspector.
@@ -731,6 +763,38 @@ The three protected findings of `duplicator.5.3.0` do not move. The other two pr
 - A wrong review with high confidence hides real findings until the owner rejects it.
 - Function search does not list functions in files that PHP could not compile.
 - After a manual review, the saved findings summary is out of date and must be written again.
+
+## Exposure of assumed findings
+
+2026-12-22. Milestone C of the [plan](prompts/taint-gaps.md). The entry-point schema is now 2. The taint engine version stays 5.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,029 tests OK, 0 skips. 1,014 before the change |
+| New tests | 15. Five deliberate faults in `entry_points.py` each make at least one of them fail |
+| Changed older tests | The entry-point schema number, and one bundle check that now also covers the new keys |
+| Findings on 41 sample archives | 1,117 before and after. Each finding is identical. No archive is truncated |
+| Authorization findings | 593 before and after, identical |
+| Entries, guards and proven reach | 5,664 entries, identical |
+| Assumed findings that leave `unknown` | 0 of 69. 19 have a proven entry with an unknown login state. 50 have no entry |
+| Functions that only an assumed path reaches | 1,625 |
+| Scan time, sum over 41 archives, side by side with 6 workers each | 485.8 s before, 475.2 s after |
+
+**Hand review.** No finding moved, so 20 random assumed paths were read instead of 20 findings. The guessed target was correct in 11 of 20. An earlier sample gave 9 of 20 and showed that `WP_CLI::log()` was followed into a project class. Such calls are now excluded.
+
+**Causes of `unknown`.** 189 findings have no entry: 50 assumed and 139 others. Callers were followed without a hop limit.
+
+| Cause | Findings |
+|---|---|
+| `duplicator.5.3.0` installer. Its web entry is `installer.tpl`, which the scanner does not read | 52 |
+| The path starts in a function without a known caller, such as an admin menu callback or a constructor called by `new` | 61 |
+| The path starts in the top-level code of a file, usually a file that another file includes | 58 |
+| A path exists, but it has more than 3 hops | 15 |
+| The value is read in the top-level code of a script entry, and the sink is in a function | 3 |
+
+48 AJAX and REST registrations in the samples have no resolved handler. 25 are in `duplicator.5.3.0`. The authorization check does not run for them.
+
+Limits. Saved revisions keep their old exposures until they are scanned again. An assumed exposure is a lead: about half of the sampled guesses were wrong.
 
 ## Claude Opus and findings summary
 

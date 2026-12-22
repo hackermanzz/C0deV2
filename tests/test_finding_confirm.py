@@ -373,6 +373,30 @@ class ConfirmJobTests(TestCase):
         self.assertEqual((record["state"], record["result"], record["reason"]), ("failed", "harness_error", "busy"))
         self.assertIn("run the test again", record["detail"])
 
+    def test_standalone_revision_runs_no_wordpress_test(self):
+        record = {"schema": 1, "archive_sha256": "0" * 64, "detected": {"type": "standalone"}, "app": None,
+                  "choice": "automatic", "settings": {}}
+        path = self.folder / ".project.json"
+        path.write_text(json.dumps(record), encoding="utf-8")
+        self.assertEqual(self.run_job(self.ids[:2]), "done")
+        self.assertEqual((self.server.spec_calls, self.server.run_calls), ([], []))
+        for ident in self.ids[:2]:
+            saved = self.saved()["findings"][ident]
+            self.assertEqual((saved["result"], saved["reason"]), ("not_testable", "no_template"))
+            self.assertIn("set to Standalone app", saved["detail"])
+        path.write_text(json.dumps({**record, "choice": "wordpress_plugin"}), encoding="utf-8")
+        self.run_job(self.ids[:1])
+        self.assertEqual(self.saved()["findings"][self.ids[0]]["result"], "confirmed")
+
+    def test_intake_records_the_project_type(self):
+        archive = self.root / ("wp-" + "b" * 32)
+        archive.mkdir()
+        shutil.copy(self.folder / "plugin.zip", archive)
+        with patch.object(backend, "record_project") as record:
+            backend.resubmit_file(str(archive / "plugin.zip"), owner=self.owner, review_provider="off",
+                                  render_mode="studio")
+        record.assert_called_once_with(str(archive), str(archive / "plugin.zip"))
+
     def test_digest_mismatch_never_contacts_the_helper(self):
         (self.folder / "plugin.zip").write_bytes(b"tampered")
         self.assertEqual(self.run_job(self.ids[:2]), "done")

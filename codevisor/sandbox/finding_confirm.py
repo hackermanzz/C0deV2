@@ -253,11 +253,12 @@ def _execute(run, selected, socket_path, provider, model):
         return "stale"
     make = None
     waited = False
+    blocked = _standalone_reason(run.folder)
     for index, ident in enumerate(selected):
         if not run.store.can_prepare_explorer(run.folder.name, run.owner):
             return "stale"
         finding = next(item for item in run.report["findings"] if item["id"] == ident)
-        reason = _local_reason(finding)
+        reason = blocked or _local_reason(finding)
         if reason is not None:
             run.finish(ident, "not_testable", reason[0], reason[1])
             if not run.save():
@@ -299,6 +300,16 @@ def _execute(run, selected, socket_path, provider, model):
         if not run.save():
             return "stale"
     return "done"
+
+
+def _standalone_reason(folder):
+    """Why a WordPress test cannot run on this revision: it is a standalone application."""
+    from codevisor.sandbox import site_sandbox  # site_sandbox imports this module
+    record = site_sandbox.read_record(folder)
+    if record is None or site_sandbox.effective_type(record) != "standalone":
+        return None
+    return ("no_template", "This revision is set to Standalone app. Automatic tests for standalone pages are not "
+            "available yet.")
 
 
 def _local_reason(finding):

@@ -96,7 +96,7 @@ Studio reads the owner's decisions separately from the scanner report and AI ass
 
 ### Standalone site removal
 
-The standalone WordPress preview was separate from the existing confirmation workflow and has been retired. Studio should expose no standalone site controls or routes, Compose should publish no preview port, and the account service and existing workflow should remain unchanged.
+The standalone WordPress preview was separate from the existing confirmation workflow and has been retired. Studio should expose no standalone site controls or routes, Compose should publish no preview port, and the account service and existing workflow should remain unchanged. The sandbox for standalone PHP applications is a different feature: it uses the confirmation service and its cleanup. See [Standalone PHP applications](#standalone-php-applications).
 
 ### Browser sign-in in Docker
 
@@ -239,7 +239,14 @@ Data flow. `backend.extract_files` calls `explorer_artifacts.write_explorer_arti
 
 Why AST taint beside VLD evidence. VLD opcodes anchor operations to lines but do not keep operand expressions or argument positions. The input map and flow leads therefore stop at selected request reads and resolved calls. The taint engine parses source with the pinned tree-sitter grammar to follow variables through assignments, concatenation, array writes, calls into project functions and sanitizers to a catalog of sinks. The VLD listing remains the compile-only check and the source of scope anchors.
 
-Priority (0..100, `entry_points.priority_score`): severity high 50, medium 30, low 15; plus confidence high 25, medium 15, low 5; plus exposure unauthenticated 25, authenticated 10, unknown 0; minus 10 when every reaching entry has a capability guard.
+Priority (0..100, `entry_points.priority_score`): severity high 50, medium 30, low 15; plus confidence high 25, medium 15, low 5; plus exposure unauthenticated 25, authenticated 10, possibly unauthenticated 8, possibly authenticated 4, unknown 0; minus 10 when every reaching entry has a capability guard and the path is proven.
+
+Assumed exposure (entry-point schema 2). `_Project.reach` follows only calls with one resolved target. `assumed_reach` also follows an ambiguous method call into each candidate, up to `MAX_CANDIDATES` (3), and keeps only the functions that no proven path reaches. The limit of 3 hops applies to both.
+
+- `annotate_findings` uses the assumed list only if no entry has a proven path to the finding. The exposure is then `possibly_unauthenticated`, `possibly_authenticated` or `unknown`, and each entry has `assumed: true`. A limitation names each guessed call.
+- Guards, authorization findings, content findings and the request-read check use `reach`. An assumed path cannot change them.
+- `confirm_protocol.testable_entries` skips assumed entries, so they do not start a dynamic test.
+- A call that names a class outside the project, `parent::` and `$wpdb` are not followed.
 
 Exports. `/studio/<filename>/findings.json` and `/studio/<filename>/findings.sarif` use the owner-only revision folder lookup. SARIF 2.1.0 carries rule IDs, CWE and class tags, sink region with byte offset and length, source as a related location, steps as a code flow and the finding ID as `codeVisualizer/v1`. It contains labels, never source lines.
 
@@ -373,6 +380,34 @@ Evidence. Evidence is written to `confirmations/<revision>/<finding>/<UTC>-<run8
 - `logs/`
 
 The same folder level also holds `confirmations/<revision>/index.json`, which lists each run. Studio shows the compact result, the versions, observations, the spec summary, rejections and the evidence path. SARIF adds `properties["codevisor/confirmation"]`. No result hides a finding.
+
+### Standalone PHP applications
+
+This is milestone A of the [plan](prompts/standalone-sandbox.md). The owner can start an uploaded PHP application. No automatic test runs on it.
+
+Flow:
+
+1. The worker calls `site_sandbox.record_project` before it publishes a revision. `project_type.detect_project` parses the sources and does not run them. The result goes to `.project.json`. Studio detects the type of an older revision when its findings page opens.
+2. The owner can change the type and the connection settings (`POST /studio/<file>/project`). `site_sandbox.site_plan` makes a start plan, or gives the reasons why the application cannot start.
+3. `POST /studio/<file>/site/start` queues `site_sandbox.open_site`. The job sends the plan to the broker (`POST /confirm/start`). The broker sends it to the sandbox service.
+4. `connect_confirm.Helper.start` checks the archive digest and starts a `StandaloneSandbox`. The state goes to `.site-sandbox.json`.
+5. **End** removes the sandbox. A new start ends the earlier sandbox of the same revision first.
+
+Containers. `BaseSandbox` has the network, runner, relay, egress check and cleanup that both sandboxes use.
+
+- `web` (`docker/confirm/Dockerfile.app`: Apache, PHP, `mysqli`, `pdo_mysql`, `gd`, `mbstring`) shares the network of `db` and its socket folder. Thus `localhost`, `127.0.0.1` and a custom host name work, and the application's files do not change.
+- The socket folder is a labelled volume in memory. `web` mounts it read-only. No host folder is mounted.
+- All containers have a read-only root, no capabilities except `SETUID` and `SETGID`, and limits for memory and processes. Only the relay publishes a port, on `127.0.0.1`.
+- A file next to the web root is copied only if the code reads it. It stays outside the folder that Apache serves.
+
+SQL file. It is untrusted.
+
+- It is imported in the `db` container by a client in `--sandbox` and `--binary-mode`. This client cannot run shell commands or read other files. Local file loads are off, and server file access is limited to an empty folder.
+- The limits are 32 MiB and 120 seconds. An error stops the start.
+- The service then creates the account that the application expects. The harness uses a separate account with a random password.
+- The SQL mode follows the server version in the header of the SQL file.
+
+Passwords. `.project.json` holds the database password of the application, because the start needs it. Studio shows only where the password comes from. The password is not in the logs, the query log or the evidence.
 
 ## Resource limits and residual risk
 

@@ -14,7 +14,8 @@ from codevisor.review.claude_link import (ADDRESSES as CLAUDE_ADDRESSES, parse_s
                          validate_spec_request)
 from codevisor.sandbox.confirm_link import HELPER as CONFIRM_HELPER, send_request as send_confirm_request
 from codevisor.sandbox.confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_TIMEOUT, QUERY_SEARCH_LIMIT, RUN_ID, SPEC_TIMEOUT,
-                              validate_result, validate_run_request)
+                              validate_result, validate_run_request, validate_start_request,
+                              validate_start_result)
 from codevisor.review.codex_link import send_request
 from codevisor.review.review_protocol import (CLAUDE_CODE_PROVIDERS, CLAUDE_CODE_TIMEOUT, CODEX_TIMEOUT, MAX_BYTES, MODEL_TIMEOUT, SYSTEM, parse_reviews,
                              response_schema, validate_facts)
@@ -194,15 +195,16 @@ class ReviewHandler(BaseHTTPRequestHandler):
             slot.release()
         self.reply(200, result)
 
-    def do_confirm(self):
+    def do_confirm(self, kind, validate_request, validate_reply):
+        """One sandbox test ("run") or application start ("start"): validated request in, validated result out."""
         try:
             self.request.settimeout(CONFIRM_TIMEOUT + 30)
             size = int(self.headers.get("Content-Length", "0"))
             if not 1 <= size <= CONFIRM_MAX_REQUEST:
                 raise ValueError("Invalid request size")
             body = json.loads(self.rfile.read(size))
-            if validate_run_request(body) is not None:
-                raise ValueError("Invalid run request")
+            if validate_request(body) is not None:
+                raise ValueError("Invalid sandbox request")
         except (OSError, ValueError, RecursionError):
             self.reply(400, {})
             return
@@ -213,11 +215,11 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.reply(503, {})
             return
         try:
-            result = send_confirm_request({"kind": "run", "request": body}, timeout=CONFIRM_TIMEOUT + 15)
+            result = send_confirm_request({"kind": kind, "request": body}, timeout=CONFIRM_TIMEOUT + 15)
             if isinstance(result, dict) and result.get("busy") is True and len(result) == 1:
                 self.reply(503, {})
                 return
-            validate_result(result, body["run_id"])
+            validate_reply(result, body["run_id"])
         except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError, RecursionError):
             self.reply(502, {})
             return
@@ -291,7 +293,10 @@ class ReviewHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == "/confirm/run":
-            self.do_confirm()
+            self.do_confirm("run", validate_run_request, validate_result)
+            return
+        if self.path == "/confirm/start":
+            self.do_confirm("start", validate_start_request, validate_start_result)
             return
         if self.path == "/confirm/close":
             self.do_confirm_close()

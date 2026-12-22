@@ -2,9 +2,10 @@
 
 import json
 import re
+from hashlib import sha256
 
 from codevisor.analysis.taint_engine import function_id
-from codevisor.sandbox.confirm_protocol import PLACEHOLDER, SANDBOX_URL
+from codevisor.sandbox.confirm_protocol import PLACEHOLDER, SANDBOX_URL, SITE_PATH
 
 RADIUS = 10
 LINE_BYTES = 720
@@ -198,6 +199,12 @@ def confirm_sandbox_view(record, closed):
         return None
     if sandbox.get("run_id") in closed:
         return {"state": "ended"}
+    path = sandbox.get("path")
+    if isinstance(path, str):
+        # A standalone application: its folder below the address, and no WordPress links or accounts.
+        if path and not SITE_PATH.fullmatch(path):
+            return None
+        return {"state": "open", "url": url + path, "admin": None, "login": None, "logins": []}
     logins = [item for item in sandbox.get("logins") or [] if isinstance(item, dict)
               and all(isinstance(item.get(key), str) for key in ("role", "user", "password"))]
     return {"state": "open", "url": url, "admin": url + "wp-admin/", "login": url + "wp-login.php", "logins": logins}
@@ -290,6 +297,92 @@ def confirm_spec_summary(spec):
     return {"template": spec.get("template"), "role": spec.get("role"), "oracle": oracle.get("kind"),
             "fixtures": len(fixtures), "rationale": spec.get("rationale"), "watches": watches,
             "baseline": isinstance(oracle.get("baseline"), list)}
+
+
+PROJECT_TYPES = {"wordpress_plugin": "WordPress plugin", "standalone": "Standalone app", "unsupported": "Not supported"}
+PHP_SOURCE_TEXT = {"operator": "you chose it", "sql file": "from the SQL file", "default": "the default"}
+SITE_START_TEXT = {
+    "unsupported_environment": "No PHP and database environment is available for this start.",
+    "unusable_archive": "The upload cannot be used. It has unsafe names or too many files.",
+    "digest_mismatch": "The kept upload no longer matches the one that was analysed.",
+    "sql_import_failed": "The database did not import the SQL file.",
+    "too_many_sandboxes": "Too many sandboxes are open. End one, then start again.",
+    "sandbox_failed": "The sandbox could not be set up or run. Try again.",
+    "timeout": "The start took too long and was stopped. Try again.",
+    "helper_unavailable": "The sandbox service was not reachable.",
+    "busy": "The sandbox service was busy. Try again shortly.",
+    "invalid_response": "The sandbox service returned an unusable answer. Try again.",
+}
+
+
+def site_state(site, active):
+    """The state to show for a start. A queued or running record of a dead job is "interrupted"."""
+    state = (site or {}).get("state")
+    if active:
+        return state or "queued"
+    return "interrupted" if state in {"queued", "running"} else state
+
+
+def site_signature(site, active):
+    """Changes when a queued or running start changes, so the page knows when to reload the panel."""
+    value = json.dumps([site_state(site, active) or "none", (site or {}).get("run_id")])
+    return sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
+def site_view(record, kind, plan, problems, site, active, connected, closed):
+    """The project panel of the findings view. The database password never leaves this function."""
+    detected, app = record.get("detected") or {}, record.get("app") or {}
+    connection, sql = app.get("connection") or {}, app.get("sql") or {}
+    settings = record.get("settings") or {}
+    found, supplied = connection.get("values") or {}, settings.get("database") or {}
+    known = {**found, **supplied, **((plan or {}).get("database") or {})}
+    sql_file = settings.get("sql_file", sql.get("file") if sql.get("state") == "found" else None)
+    if sql.get("state") == "none":
+        sql_file = sql_file or ""
+    database = bool(app.get("api")) or connection.get("state") in {"resolved", "ask"} or bool(supplied)
+    # A saved setting that repeats the value of the source is not the owner's own password.
+    typed = "password" in supplied and supplied["password"] != found.get("password")
+    facts = []
+    if plan:
+        facts.append(("PHP", "%s (%s)" % (plan["php"], PHP_SOURCE_TEXT.get(plan["php_source"], plan["php_source"]))))
+    if database:
+        facts += [("Database API", app.get("api") or "not known"), ("Database name", known.get("name") or "not known"),
+                  ("Database user", known.get("user") or "not known"),
+                  ("Database host", known.get("host") or "not known"),
+                  ("Password", "password: set by you" if typed else
+                   "password: from the source" if "password" in found else "password: not known"),
+                  ("SQL file", "not chosen" if sql_file is None else sql_file or "none, an empty database")]
+    if plan:
+        facts.append(("SQL mode", "the server default" if plan["sql_mode"] is None else plan["sql_mode"] or "empty"))
+    if app:
+        folder = app.get("web_root") or "the top folder of the upload"
+        url_path = app.get("url_path")
+        facts.append(("Page folder", folder + (", at the URL folder /%s/" % url_path if url_path else "")))
+    state = site_state(site, active)
+    reason = "Solve the listed problems first." if problems else \
+        "A start is already queued or running." if active else \
+        "Waiting for the sandbox. Check that the Docker sandbox service is running." if not connected else ""
+    # A queued, running or failed start keeps the earlier sandbox until the service removes it.
+    opened = confirm_sandbox_view(site, closed)
+    if opened and opened["state"] == "open":
+        environment = site.get("environment") or {} if state == "open" else {}
+        opened["rows"] = [(label, str(environment[key])[:300] or "empty") for key, label in (
+            ("php", "PHP"), ("mariadb", "MariaDB"), ("sql_mode", "SQL mode"), ("sql_file", "SQL file"))
+            if environment.get(key) is not None]
+    else:
+        opened = None
+    return {"type": kind, "type_label": PROJECT_TYPES.get(kind, "Not supported"),
+            "choice": record.get("choice") or "automatic", "plugin": detected.get("type") == "wordpress_plugin",
+            "reason": detected.get("reason"), "evidence": detected.get("evidence") or [],
+            "facts": facts, "problems": problems, "database": database, "signature": site_signature(site, active),
+            "ask": connection.get("state") == "ask", "password_set": "password" in supplied or "password" in found,
+            "fields": {key: str(known.get(key, default)) for key, default in (
+                ("host", "localhost"), ("port", 3306), ("user", ""), ("name", ""))},
+            "sql_file": sql_file, "sql_reason": sql.get("reason") if sql.get("state") != "found" else "",
+            "sql_candidates": sql.get("candidates") or [], "disabled": reason,
+            "state": state, "opened": opened, "start_text": SITE_START_TEXT.get((site or {}).get("reason"), ""),
+            "detail": str((site or {}).get("detail") or "")[:500],
+            "setup_log": str((site or {}).get("setup_log") or "")}
 
 
 VALIDATOR_KINDS = {"returns_clean": "Returns a safe value", "true_if_safe": "Returns true only for a safe value",

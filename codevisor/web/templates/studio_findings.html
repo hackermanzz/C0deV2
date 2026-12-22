@@ -17,12 +17,13 @@
         {% elif rec and rec.verdict and rec.verdict.verdict=='likely_false_positive' %}
         <small>{{ fp_causes.get(rec.verdict.fp_cause, 'Other reason') }} · {{ rec.verdict.summary }}</small>
         {% endif %}
-        {% set entry = reach.entries[0] if reach.entries else none %}
-        <small class="row-path" title="{{ reach.exposure }} · source {{ item.source.path }}:{{ item.source.span.start_line }} · sink {{ item.sink.path }}:{{ item.sink.span.start_line }}">
+        {% set entry = reach.entries[0] if reach.entries and not reach.entries[0].assumed else none %}
+        <small class="row-path" title="{{ reach.exposure|replace('_', ' ') }} · source {{ item.source.path }}:{{ item.source.span.start_line }} · sink {{ item.sink.path }}:{{ item.sink.span.start_line }}">
             <a href="{{ url_for(link, view='source', finding=item.id, at='source', **navigation) }}">{% if entry and (entry.hook or entry.route) %}<code>{{ entry.hook or entry.route }}</code>{% else %}{{ item.source.path.rsplit('/',1)[-1] }}:{{ item.source.span.start_line }}{% endif %}</a>
             <span aria-label="reaches">&rarr;</span>
             <a href="{{ url_for(link, view='source', finding=item.id, at='sink', **navigation) }}"><code>{{ item.sink.name or 'sink' }}</code> {{ item.sink.path.rsplit('/',1)[-1] }}:{{ item.sink.span.start_line }}</a>
-            {% if reach.exposure == 'unauthenticated' %}<span class="chip warn">no login</span>{% endif %}</small>
+            {% if reach.exposure == 'unauthenticated' %}<span class="chip warn">no login</span>
+            {% elif reach.exposure.startswith('possibly_') %}<span class="chip" title="The path from the entry point follows a guessed call target">{{ reach.exposure|replace('_', ' ') }}</span>{% endif %}</small>
         </div>
     </article>
 {% endmacro %}
@@ -54,6 +55,7 @@
     </div></details>
     {% endif %}
     </header>
+    {% if report %}{% include 'studio_site.html' %}{% endif %}
     {% if not report %}
     <p>This revision predates the vulnerability scan. <a href="{{ url_for('explore_revision',filename=filename,_anchor='explorer-review') }}">Open Explore</a> and choose &ldquo;Run review for this revision&rdquo; to scan it.</p>
     {% else %}
@@ -132,12 +134,12 @@
     <div class="facet"><span class="facet-label">{{ label }}</span>
     <ul class="control-counts" aria-label="{{ label }}">
         {% for name,count in counts|dictsort %}
-        <li><a href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, **{key:name}))) }}"{% if finding_filters.get(key)==name %} aria-current="true"{% endif %}><code>{{ name }}</code> <span class="count">{{ count }}</span></a></li>
+        <li><a href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, **{key:name}))) }}"{% if finding_filters.get(key)==name %} aria-current="true"{% endif %}><code>{{ name|replace('possibly_', 'possibly ') }}</code> <span class="count">{{ count }}</span></a></li>
         {% endfor %}
     </ul></div>
     {% endfor %}
     </details>
-    {% if finding_filters %}<div class="filter-status">{% for key,value in finding_filters.items() %}<span>{{ key }}: <code>{{ value }}</code></span>{% endfor %}
+    {% if finding_filters %}<div class="filter-status">{% for key,value in finding_filters.items() %}<span>{{ key }}: <code>{{ value|replace('possibly_', 'possibly ') }}</code></span>{% endfor %}
         <a href="{{ url_for(link, view='findings', **navigation) }}">Clear filters</a></div>{% endif %}
     <div id="finding-list">
     {% set seen = namespace(group='') %}

@@ -373,6 +373,15 @@ if (document.querySelector(".work")) {
     function refreshFindings(fresh) {
         const main = document.querySelector(".main-view");
         const offset = main.scrollTop;
+        // Keep the project form as the owner left it. Only its sandbox state is new.
+        const site = document.querySelector("#site-sandbox");
+        const freshSite = fresh.querySelector("#site-sandbox");
+        const state = site?.querySelector("#site-state");
+        const freshState = freshSite?.querySelector("#site-state");
+        if (state && freshState) {
+            state.replaceWith(freshState);
+            freshSite.replaceWith(site);
+        }
         // Background model jobs must not replace the owner's form while they type.
         for (const selector of ["section.findings", "#finding-detail .finding-meta", "#finding-detail .finding-toolbar",
                                 "#finding-detail .ai-verdict", "#finding-detail .confirm-section",
@@ -530,11 +539,15 @@ if (document.querySelector(".work")) {
         triageTimer = setTimeout(check, 1500);
     }
 
-    let confirmTimer;
+    let confirmTimers = [];
+    // Dynamic confirmation and the start of a standalone sandbox use the same status polling.
     function watchConfirm() {
-        clearTimeout(confirmTimer);
-        const panel = document.querySelector("[data-confirm-status]");
-        if (!panel) return;
+        confirmTimers.forEach(clearTimeout);
+        confirmTimers = [];
+        document.querySelectorAll("[data-confirm-status]").forEach(watchStatus);
+    }
+
+    function watchStatus(panel, index) {
         async function check() {
             try {
                 const response = await fetch(panel.dataset.confirmStatus);
@@ -543,7 +556,7 @@ if (document.querySelector(".work")) {
                 if (!panel.isConnected) return;
                 const active = status.state === "queued" || status.state === "running";
                 if (status.signature === panel.dataset.signature && active) {
-                    confirmTimer = setTimeout(check, document.hidden ? 8000 : 3000);
+                    confirmTimers[index] = setTimeout(check, document.hidden ? 8000 : 3000);
                     return;
                 }
                 const updated = await fetch(panel.dataset.refresh);
@@ -551,10 +564,10 @@ if (document.querySelector(".work")) {
                 const fresh = new DOMParser().parseFromString(await updated.text(), "text/html");
                 if (panel.isConnected) refreshFindings(fresh);
             } catch {
-                panel.textContent = "Could not refresh dynamic confirmation. Reload to see its results.";
+                panel.textContent = panel.dataset.error || "Could not refresh dynamic confirmation. Reload to see its results.";
             }
         }
-        confirmTimer = setTimeout(check, 1500);
+        confirmTimers[index] = setTimeout(check, 1500);
     }
 
     document.addEventListener("click", event => {

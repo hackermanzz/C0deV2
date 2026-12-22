@@ -1,0 +1,377 @@
+"""Studio project type, settings and the standalone sandbox panel, over real revisions."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import MagicMock, patch
+from zipfile import ZipFile
+
+from lxml import html
+
+from codevisor.pipeline import backend
+from codevisor.sandbox import confirm_protocol
+from codevisor.sandbox.site_sandbox import PROJECT_NAME, SITE_NAME, read_record
+from codevisor.web.app import app
+from tests.test_finding_triage import PLUGIN
+
+TOKEN = "t" * 64
+PASSWORD = "Recognisable-Pass-123"
+STANDALONE = {
+    "shop/index.php": '<?php\n$con = mysqli_connect("localhost", "shopuser", "%s", "shop");\n'
+                      '$id = $_GET["id"];\nmysqli_query($con, "SELECT * FROM items WHERE id=" . $id);\n'
+                      'echo $_GET["name"];\n' % PASSWORD,
+    "shop/database.sql": "CREATE TABLE items (id int, name text);\n",
+}
+HEADED = PLUGIN.replace("<?php", "<?php\n/* Plugin Name: Hello Plugin */", 1)
+RUN = "0123456789abcdef0123456789abcdef"
+URL = "http://cvm-01234567.localhost:40123/"
+OPEN = {"state": "open", "url": URL, "logins": [], "path": "shop/", "run_id": RUN}
+
+
+class SiteStudioTests(TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        config = patch.dict(app.config, {"UPLOAD_FOLDER": str(self.root), "TESTING": True})
+        config.start()
+        self.addCleanup(config.stop)
+        self.owner = "site-owner"
+        self.client = self.session(self.owner)
+        self.state = {"active": False, "helper": True}
+        for target, new in (("codevisor.web.app.site_active", lambda connection, name: self.state["active"]),
+                            ("codevisor.web.app.confirmation_active", lambda connection, name: False),
+                            ("codevisor.web.app.helper_connected", lambda socket_path=None: self.state["helper"]),
+                            ("codevisor.web.app.claude_connected", lambda: [])):
+            patcher = patch(target, new)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def session(self, owner):
+        client = app.test_client()
+        with client.session_transaction() as session:
+            session["owner"] = owner
+            session["request_token"] = TOKEN
+        return client
+
+    def revision(self, name, files):
+        folder = self.root / name
+        folder.mkdir()
+        with ZipFile(folder / "upload.zip", "w") as bundle:
+            for member, content in files.items():
+                bundle.writestr(member, content)
+        backend.resubmit_file(str(folder / "upload.zip"), owner=self.owner, review_provider="off",
+                              render_mode="studio")
+        return folder
+
+    def shop(self):
+        return self.revision("shop", STANDALONE)
+
+    def plugin(self):
+        return self.revision("plug", {"plugin.php": HEADED})
+
+    def post(self, url, **data):
+        return self.client.post(url, data={"request_token": TOKEN, **data})
+
+    def page(self, name, query=""):
+        response = self.client.get(f"/studio/{name}?view=findings{query}")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(PASSWORD.encode(), response.data)
+        return html.fromstring(response.data)
+
+    def panel(self, name):
+        return self.page(name).xpath("//*[@id='site-sandbox']")[0]
+
+    def text(self, element):
+        return " ".join(element.text_content().split())
+
+    def start_button(self, name):
+        buttons = self.panel(name).xpath(".//form[@class='site-start']//button")
+        return buttons[0] if buttons else None
+
+    def write_site(self, folder, **fields):
+        site = {"schema": 1, "state": "open", "run_id": RUN, "reason": None, "detail": "", "sandbox": None,
+                "environment": None, "setup_log": "", "started": 0, "finished": 0, "updated": 0, **fields}
+        (folder / SITE_NAME).write_text(json.dumps(site))
+
+    def saved(self, folder):
+        return (folder / PROJECT_NAME).read_bytes()
+
+    def test_plugin_revision_has_one_closed_line_and_no_start_button(self):
+        self.plugin()
+        panel = self.panel("plug")
+        details = panel.xpath("./details")[0]
+        self.assertIsNone(details.get("open"))
+        self.assertIn("Project type: WordPress plugin", self.text(details.xpath("./summary")[0]))
+        self.assertNotIn("chosen by you", self.text(panel))
+        self.assertIsNone(self.start_button("plug"))
+        self.assertFalse(panel.xpath(".//input[@name='db_host']"))
+        self.assertIsNone(panel.xpath(".//option[@value='wordpress_plugin']")[0].get("disabled"))
+
+    def test_standalone_revision_shows_the_plan_and_a_start_button(self):
+        self.shop()
+        panel = self.panel("shop")
+        self.assertEqual(panel.xpath("./details")[0].get("open"), "")
+        text = self.text(panel)
+        for expected in ("Project type: Standalone app", "shop/index.php", "Database name", "shopuser",
+                         "password: from the source", "shop/database.sql", "Start sandbox"):
+            self.assertIn(expected, text)
+        self.assertEqual(panel.xpath(".//option[@value='wordpress_plugin']")[0].get("disabled"), "disabled")
+        field = panel.xpath(".//input[@name='db_password']")[0]
+        self.assertEqual((field.get("type"), field.get("value")), ("password", None))
+        self.assertNotIn("disabled", self.start_button("shop").attrib)
+        versions = panel.xpath(".//form[@class='site-start']//option/@value")
+        self.assertEqual(versions, ["", *confirm_protocol.PHP_CHOICES])
+
+    def test_start_button_is_disabled_with_a_reason(self):
+        self.shop()
+        for key, value, reason in (("helper", False, "Docker sandbox service"),
+                                   ("active", True, "already queued or running")):
+            self.state.update(active=False, helper=True)
+            self.state[key] = value
+            self.assertIn("disabled", self.start_button("shop").attrib)
+            self.assertIn(reason, self.text(self.panel("shop")))
+        self.state.update(active=False, helper=True)
+        with patch("codevisor.web.app.site_plan", return_value=(None, ["Choose the SQL file."])):
+            self.assertIn("disabled", self.start_button("shop").attrib)
+            panel = self.panel("shop")
+            self.assertEqual(panel.xpath(".//ul[contains(@class,'site-problems')]/li/text()"), ["Choose the SQL file."])
+            self.assertIn("Solve the listed problems", self.text(panel))
+
+    def test_only_a_valid_choice_of_the_owner_is_saved(self):
+        folder = self.plugin()
+        url = "/studio/plug/project"
+        before = self.saved(folder)
+        self.assertEqual(self.client.post(url, data={"choice": "standalone"}).status_code, 403)
+        other = self.session("someone-else")
+        self.assertEqual(other.post(url, data={"choice": "standalone", "request_token": TOKEN}).status_code, 403)
+        self.assertEqual(self.post(url, choice="laravel").status_code, 400)
+        self.assertEqual(self.post(url).status_code, 400)
+        self.assertEqual(self.saved(folder), before)
+        response = self.post(url, choice="standalone")
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("view=findings", response.headers["Location"])
+        self.assertTrue(response.headers["Location"].endswith("#site-sandbox"))
+        self.assertEqual(read_record(folder)["choice"], "standalone")
+        self.assertIn("(chosen by you)", self.text(self.panel("plug")))
+
+    def test_plugin_choice_without_a_header_is_refused(self):
+        folder = self.shop()
+        before = self.saved(folder)
+        response = self.post("/studio/shop/project", choice="wordpress_plugin")
+        self.assertEqual(response.status_code, 409)
+        self.assertIn(b"plugin header", response.data)
+        self.assertEqual(self.saved(folder), before)
+
+    def test_settings_keep_the_password_until_the_owner_changes_it(self):
+        folder = self.shop()
+        url = "/studio/shop/project"
+        fields = {"choice": "standalone", "db_host": "localhost", "db_port": "3306", "db_user": "other",
+                  "db_name": "shop", "db_password": "", "sql_file": ""}
+        self.assertEqual(self.post(url, **fields).status_code, 303)
+        settings = read_record(folder)["settings"]
+        self.assertEqual(settings["database"], {"host": "localhost", "port": 3306, "user": "other",
+                                                "password": PASSWORD, "name": "shop"})
+        self.assertEqual(settings["sql_file"], "")
+        self.assertIn("password: from the source", self.text(self.panel("shop")))
+        self.assertIn("none, an empty database", self.text(self.panel("shop")))
+        self.post(url, **{**fields, "db_password": "Another-Secret-9"})
+        self.assertEqual(read_record(folder)["settings"]["database"]["password"], "Another-Secret-9")
+        page = self.client.get("/studio/shop?view=findings").data
+        self.assertNotIn(b"Another-Secret-9", page)
+        self.assertIn(b"password: set by you", page)
+        self.post(url, **{**fields, "db_password_empty": "1"})
+        self.assertEqual(read_record(folder)["settings"]["database"]["password"], "")
+
+    def test_bad_settings_are_refused(self):
+        folder = self.shop()
+        before = self.saved(folder)
+        for data in ({"db_port": "http", "db_user": "u", "db_name": "shop"}, {"db_port": "3306", "db_user": "u"}, {"sql_file": "other.sql"}):
+            self.assertEqual(self.post("/studio/shop/project", choice="standalone", **data).status_code, 409, data)
+        self.assertEqual(self.saved(folder), before)
+
+    def test_default_host_and_port_alone_are_not_settings(self):
+        folder = self.shop()
+        self.assertEqual(self.post("/studio/shop/project", choice="automatic", db_host="localhost",
+                                   db_port="3306").status_code, 303)
+        self.assertNotIn("database", read_record(folder)["settings"])
+
+    def test_revision_without_a_saved_type_is_detected(self):
+        folder = self.shop()
+        (folder / PROJECT_NAME).unlink()
+        self.assertIn("Project type: Standalone app", self.text(self.panel("shop")))
+        self.assertEqual(read_record(folder)["detected"]["type"], "standalone")
+
+    def test_missing_upload_keeps_the_page(self):
+        folder = self.shop()
+        (folder / PROJECT_NAME).unlink()
+        (folder / "upload.zip").unlink()
+        self.assertIn("The project type is not known", self.text(self.panel("shop")))
+        with patch("codevisor.web.app.project_for", side_effect=RuntimeError("boom")):
+            self.assertIn("The project type is not known", self.text(self.panel("shop")))
+        response = self.post("/studio/shop/site/start")
+        self.assertEqual(response.status_code, 409)
+
+    def test_start_enqueues_and_refusals_do_not(self):
+        self.shop()
+        url = "/studio/shop/site/start"
+        with patch("codevisor.web.app.enqueue_site", return_value=True) as queue:
+            self.assertEqual(self.client.post(url).status_code, 403)
+            self.assertEqual(self.session("someone-else").post(url, data={"request_token": TOKEN}).status_code, 403)
+            self.assertEqual(self.post(url, php="5.6").status_code, 400)
+            self.state["helper"] = False
+            self.assertEqual(self.post(url).status_code, 409)
+            self.state.update(helper=True, active=True)
+            self.assertEqual(self.post(url).status_code, 409)
+            self.state["active"] = False
+            with patch("codevisor.web.app.site_plan", return_value=(None, ["No SQL file is chosen."])):
+                response = self.post(url)
+                self.assertEqual(response.status_code, 409)
+                self.assertIn(b"No SQL file is chosen.", response.data)
+            queue.assert_not_called()
+            response = self.post(url, php="7.4")
+            self.assertEqual(response.status_code, 303)
+            self.assertTrue(response.headers["Location"].endswith("#site-sandbox"))
+            self.assertEqual(queue.call_args.args[1:], (self.owner, "7.4"))
+            self.post(url, php="")
+            self.assertIsNone(queue.call_args.args[2])
+            queue.return_value = False
+            self.assertEqual(self.post(url).status_code, 409)
+
+    def test_start_is_refused_for_a_plugin(self):
+        self.plugin()
+        with patch("codevisor.web.app.enqueue_site", return_value=True) as queue:
+            self.assertEqual(self.post("/studio/plug/site/start").status_code, 409)
+            queue.assert_not_called()
+
+    def test_queued_running_and_interrupted_states_with_status_polling(self):
+        folder = self.shop()
+        url = "/studio/shop/site/status"
+        self.assertEqual(self.client.get(url).json["state"], "none")
+        self.assertFalse(self.panel("shop").xpath(".//*[@data-confirm-status]"))
+        self.state["active"] = True
+        self.assertIn("start is queued", self.text(self.panel("shop")))
+        queued = self.client.get(url).json
+        marker = self.panel("shop").xpath(".//*[@data-confirm-status]")[0]
+        self.assertTrue(marker.get("data-confirm-status").endswith(url))
+        self.assertEqual(marker.get("data-signature"), queued["signature"])
+        self.write_site(folder, state="running", updated=10**12)
+        self.assertIn("sandbox is starting", self.text(self.panel("shop")))
+        self.assertNotEqual(self.client.get(url).json["signature"], queued["signature"])
+        self.state["active"] = False
+        self.assertEqual(self.client.get(url).json["state"], "interrupted")
+        self.assertIn("start was interrupted", self.text(self.panel("shop")))
+        self.assertEqual(self.session("someone-else").get(url).status_code, 403)
+
+    def test_failed_start_shows_the_reason_and_the_setup_log(self):
+        folder = self.shop()
+        self.write_site(folder, state="failed", reason="sql_import_failed", detail="ERROR 1064 at line 3",
+                        setup_log="importing database.sql")
+        panel = self.panel("shop")
+        text = self.text(panel)
+        self.assertIn("The database did not import the SQL file.", text)
+        self.assertIn("ERROR 1064 at line 3", text)
+        self.assertIsNone(panel.xpath(".//details[summary[text()='Sandbox setup log']]")[0].get("open"))
+        self.assertFalse(panel.xpath(".//a[text()='Open site']"))
+
+    def test_every_start_reason_has_a_sentence(self):
+        from codevisor.web.studio import SITE_START_TEXT
+        self.assertEqual(set(SITE_START_TEXT), set(confirm_protocol.START_REASONS))
+
+    def test_open_sandbox_has_no_wordpress_links(self):
+        folder = self.shop()
+        self.write_site(folder, sandbox=OPEN, environment={"php": "8.2", "mariadb": "11.4", "sql_mode": "",
+                                                           "sql_file": "shop/database.sql"})
+        panel = self.panel("shop")
+        self.assertEqual(panel.xpath(".//a[text()='Open site']/@href"), [URL + "shop/"])
+        text = self.text(panel)
+        for expected in ("Sandbox open on this computer", "A new start ends the open sandbox first."):
+            self.assertIn(expected, text)
+        box = panel.xpath(".//div[contains(@class,'confirm-sandbox-open')]")[0]
+        self.assertEqual(dict(zip(box.xpath(".//dt/text()"), box.xpath(".//dd/text()"))),
+                         {"PHP": "8.2", "MariaDB": "11.4", "SQL mode": "empty", "SQL file": "shop/database.sql"})
+        self.assertNotIn("wp-admin", text)
+        self.assertNotIn("WordPress site", text)
+        self.assertFalse(panel.xpath(".//a[contains(@href,'wp-')]"))
+        self.assertTrue(panel.xpath(".//form[contains(@action,'/site/query-log')]"))
+        self.assertTrue(panel.xpath(".//form[contains(@action,'/site/end')]"))
+
+    def test_a_failed_new_start_keeps_the_open_sandbox(self):
+        folder = self.shop()
+        self.write_site(folder, state="failed", reason="timeout", sandbox=OPEN)
+        panel = self.panel("shop")
+        self.assertIn("took too long", self.text(panel))
+        self.assertTrue(panel.xpath(".//a[text()='Open site']"))
+        self.post("/studio/shop/project", choice="automatic")
+        self.assertTrue(self.panel("shop").xpath(".//a[text()='Open site']"))
+
+    def test_end_closes_the_sandbox_and_shows_it_ended(self):
+        folder = self.shop()
+        url = "/studio/shop/site/end"
+        self.assertEqual(self.post(url).status_code, 409)
+        self.write_site(folder, sandbox=OPEN)
+        with patch("codevisor.web.app.close_sandbox", return_value="unavailable") as close:
+            self.assertEqual(self.client.post(url).status_code, 403)
+            self.assertEqual(self.session("someone-else").post(url, data={"request_token": TOKEN}).status_code, 403)
+            close.assert_not_called()
+            self.assertEqual(self.post(url).status_code, 409)
+            close.return_value = "closed"
+            response = self.post(url)
+            self.assertEqual(response.status_code, 303)
+            self.assertEqual(close.call_args.args[1], RUN)
+            panel = self.panel("shop")
+            self.assertIn("The sandbox was ended and removed.", self.text(panel))
+            self.assertFalse(panel.xpath(".//a[text()='Open site']"))
+            close.reset_mock()
+            self.assertEqual(self.post(url).status_code, 303)
+            close.assert_not_called()
+
+    def test_query_log_of_the_site(self):
+        folder = self.shop()
+        url = "/studio/shop/site/query-log"
+        self.assertEqual(self.client.get(url).status_code, 409)
+        self.write_site(folder, sandbox=OPEN)
+        log = {"log": "SELECT 1", "matched": 1, "shown": 1}
+        with patch("codevisor.web.app.read_query_log", return_value=("ok", log)) as read:
+            response = self.client.get(url + "?q=%20SELECT%20%20")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.mimetype, "text/plain")
+            self.assertIn(b"cvm-01234567", response.data)
+            self.assertEqual(read.call_args.args[1:], (RUN, "SELECT"))
+            self.assertEqual(self.session("someone-else").get(url).status_code, 403)
+            read.return_value = ("missing", None)
+            self.assertIn(b"for this revision is no longer running", self.client.get(url).data)
+
+    def test_standalone_revision_refuses_the_wordpress_test(self):
+        folder = self.plugin()
+        sentence = "Automatic tests for standalone pages are not available yet."
+        report = json.loads((folder / ".findings.json").read_bytes())
+        ident = report["findings"][0]["id"]
+        self.assertNotIn(sentence, self.text(self.page("plug", f"&finding={ident}")))
+        self.post("/studio/plug/project", choice="standalone")
+        page = self.page("plug", f"&finding={ident}")
+        self.assertIn(sentence, self.text(page))
+        self.assertFalse(page.xpath("//form[@class='confirm-actions']"))
+        with patch("codevisor.web.app.enqueue_confirmation") as queue:
+            response = self.post("/studio/plug/confirm", finding=ident)
+            self.assertEqual(response.status_code, 409)
+            self.assertIn(sentence.encode(), response.data)
+            queue.assert_not_called()
+
+    def test_finding_sandbox_of_a_standalone_application_has_no_wordpress_links(self):
+        from codevisor.web.studio import confirm_sandbox_view
+        view = confirm_sandbox_view({"sandbox": OPEN}, set())
+        self.assertEqual(view, {"state": "open", "url": URL + "shop/", "admin": None, "login": None, "logins": []})
+        self.assertIsNone(confirm_sandbox_view({"sandbox": {**OPEN, "path": "../"}}, set()))
+        folder = self.plugin()
+        report = json.loads((folder / ".findings.json").read_bytes())
+        ident = report["findings"][0]["id"]
+        record = {"state": "done", "result": "not_reproduced", "reason": "oracle_silent", "sandbox": OPEN}
+        document = {"schema": 1, "findings": {ident: record}, "job": {}}
+        with patch("codevisor.web.app.read_confirmation", lambda folder, ids=None: document):
+            page = self.page("plug", f"&finding={ident}")
+        box = page.xpath("//div[contains(@class,'confirm-sandbox ')]")[0]
+        self.assertEqual(box.xpath(".//p[@class='sandbox-links']/a/text()"), ["Open site"])
+        self.assertNotIn("WordPress site", self.text(box))
+        self.assertNotIn("Test accounts", self.text(box))

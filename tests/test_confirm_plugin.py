@@ -95,5 +95,21 @@ class PluginTests(unittest.TestCase):
             self.assertIsNone(cp.find_dependency(folder, "../woo"))
 
 
+    def test_unwanted_members_are_checked_but_not_read(self):
+        data = make_zip({"a/index.php": "x", "a/big.bin": "yy"})
+        self.assertEqual(cp.read_members(data, lambda name: name.endswith(".php")),
+                         {"a/index.php": b"x", "a/big.bin": None})
+        self.assertEqual(cp.read_members(data), {"a/index.php": b"x", "a/big.bin": b"yy"})
+        for bad in (make_zip({"../x": "1"}), make_zip({"a/b": "1"}, symlink="a/link")):
+            with self.assertRaises(cp.PluginError):
+                cp.read_members(bad, lambda name: False)
+        old = cp.MAX_TOTAL
+        cp.MAX_TOTAL = 2
+        try:
+            with self.assertRaises(cp.PluginError):
+                cp.read_members(data, lambda name: False)
+        finally:
+            cp.MAX_TOTAL = old
+
 if __name__ == "__main__":
     unittest.main()
