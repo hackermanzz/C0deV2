@@ -22,15 +22,15 @@ from codevisor.sandbox import finding_confirm
 from codevisor.sandbox.confirm_environment import RECOMMENDED_PHP
 from codevisor.sandbox.confirm_plugin import read_members
 from codevisor.sandbox.confirm_protocol import (CONFIRM_MAX_RESPONSE, CONFIRM_TIMEOUT, ENV_NAME, LIMITS, PHP_CHOICES,
-                                                database_problem, validate_app, validate_start_request,
-                                                validate_start_result)
+                                                START_MAX_REQUEST, database_problem, validate_app,
+                                                validate_start_request, validate_start_result)
 
 PROJECT_NAME = ".project.json"
 SITE_NAME = ".site-sandbox.json"
 CHOICES = ("automatic", "wordpress_plugin", "standalone")
 SITE_STATES = ("queued", "running", "open", "failed", "ended")
-SITE_KEYS = ("state", "run_id", "reason", "detail", "sandbox", "environment", "setup_log", "started", "finished",
-             "updated")
+SITE_KEYS = ("state", "run_id", "reason", "detail", "sandbox", "environment", "setup_log", "schema_report", "started",
+             "finished", "updated")
 # The longest a job can live: it waits for a busy service to end the earlier sandbox and to start the new one.
 JOB_TIMEOUT = 3 * CONFIRM_TIMEOUT + 600
 MEMBER_SUFFIXES = (".php", ".sql", ".json", ".htaccess", ".txt", ".md")
@@ -266,6 +266,34 @@ def site_plan(record, php=None):
     return (None, [problem]) if problem else (plan, [])
 
 
+def schema_statements(data, name, plan):
+    """The `schema_check` part of a start request: the SQL statements of the files that the sandbox gets.
+
+    None when there is no database or the code cannot be read; the application then starts without the check.
+    """
+    from codevisor.analysis.sql_statements import collect_statements
+    from codevisor.sandbox.confirm_standalone import site_target
+    if plan["database"] is None:
+        return None
+    try:
+        members = {name: data} if name.lower().endswith(".php") else \
+            read_members(data, wanted=lambda path: path.lower().endswith(".php"))
+        check = collect_statements({path: text for path, text in members.items()
+                                    if text is not None and site_target(path, plan) is not None})
+    except Exception as error:  # A problem in the uploaded code must not stop the start.
+        log.warning("Could not read the SQL statements (%s)", type(error).__name__)
+        return None
+    # Keep room for the other parts of the request.
+    room = START_MAX_REQUEST - 32 * 1024 - len(_encode(check["creates"]))
+    kept = []
+    for item in check["statements"]:
+        room -= len(_encode(item)) + 1
+        if room < 0:
+            break
+        kept.append(item)
+    return {**check, "statements": kept, "omitted": check["omitted"] + len(check["statements"]) - len(kept)}
+
+
 # The site record and its job -------------------------------------------------------------------------------
 
 
@@ -323,7 +351,7 @@ def site_active(connection, name):
         return False
 
 
-def enqueue_site(folder, owner, php=None, *, queue):
+def enqueue_site(folder, owner, php=None, repair=False, *, queue):
     """Queue the start of the revision's sandbox. False when one is active or on error."""
     folder = Path(folder)
     store = RevisionStore(folder.parent)
@@ -333,8 +361,9 @@ def enqueue_site(folder, owner, php=None, *, queue):
         previous = _saved_site(folder)
         if not _save_site(store, folder, owner, _site("queued", started=time.time(), **_open_link(folder))):
             return False
+        options = {**({"php": php} if php else {}), **({"repair": True} if repair else {})}
         try:
-            queue.enqueue_call(open_site, args=(str(folder), owner), kwargs={"php": php} if php else None,
+            queue.enqueue_call(open_site, args=(str(folder), owner), kwargs=options or None,
                                job_id=site_job_id(folder.name), timeout=JOB_TIMEOUT, result_ttl=86400,
                                failure_ttl=86400)
         except (RedisError, OSError, ValueError):
@@ -373,8 +402,11 @@ def _start(socket_path, request):
     return {"reason": reason, "detail": detail}
 
 
-def open_site(folder, owner, php=None, socket_path=None):
-    """RQ job: start the application's sandbox. Returns "open", "failed" or "stale"."""
+def open_site(folder, owner, php=None, socket_path=None, repair=False):
+    """RQ job: start the application's sandbox. Returns "open", "failed" or "stale".
+
+    `repair`: add the tables and columns that the code uses and the supplied database does not have.
+    """
     folder = Path(folder)
     store = RevisionStore(folder.parent)
     started = time.time()
@@ -408,15 +440,24 @@ def open_site(folder, owner, php=None, socket_path=None):
             return "stale"
     request = {"run_id": uuid.uuid4().hex, "revision": folder.name, "archive": upload["file"],
                "archive_sha256": upload["sha256"], "app": plan}
+    check = schema_statements((folder / upload["file"]).read_bytes(), upload["file"], plan)
+    if check is not None:
+        request["schema_check"] = {**check, "repair": repair}
+    elif repair:
+        return failed("schema_repair_failed", "The SQL statements of the application could not be read.")
     if validate_start_request(request) is not None:
         return failed("invalid_response", "The start request is not valid.")
     result = _start(socket_path, request)
     if result.get("state") != "open":
         return failed(result["reason"], result["detail"], run_id=request["run_id"],
-                      environment=result.get("environment"), setup_log=result.get("setup_log", ""))
+                      environment=result.get("environment"), setup_log=result.get("setup_log", ""),
+                      schema_report=result.get("schema"))
+    report = result.get("schema")
+    # The mark stays with the link: a later start that fails replaces the report, and not this sandbox.
+    repaired = {"repaired": True} if report and report["repaired"] else {}
     site = _site("open", run_id=request["run_id"], detail=result["detail"],
-                 sandbox={**result["sandbox"], "run_id": request["run_id"]}, environment=result["environment"],
-                 setup_log=result["setup_log"], started=started, finished=time.time())
+                 sandbox={**result["sandbox"], "run_id": request["run_id"], **repaired}, environment=result["environment"],
+                 setup_log=result["setup_log"], schema_report=report, started=started, finished=time.time())
     if _save_site(store, folder, owner, site):
         return "open"
     # Without a saved link nobody can open or end this sandbox.

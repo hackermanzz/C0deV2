@@ -23,6 +23,7 @@ SPEC_ATTEMPTS = 4
 AUTO_LIMIT = 5
 CONFIRM_MAX_REQUEST = 64 * 1024
 CONFIRM_MAX_RESPONSE = 512 * 1024
+START_MAX_REQUEST = 1024 * 1024  # a start request carries the application's SQL statements
 QUERY_SEARCH_LIMIT = 200  # characters of an operator's query-log filter
 # What the test used, shown in Studio: the plan, every harness script and payload, every request and response.
 TRANSCRIPT_NAME = ".findings-transcripts.json"
@@ -666,8 +667,10 @@ def validate_run_request(request):
 def validate_result(result, run_id=None):
     """Shape of the helper's result. Raises ValueError when it is not acceptable."""
     keys = {"run_id", "result", "reason", "detail", "environment", "observations", "evidence_path", "duration_ms"}
-    if not isinstance(result, dict) or not keys <= set(result) <= keys | {"transcript", "sandbox"}:
+    if not isinstance(result, dict) or not keys <= set(result) <= keys | {"transcript", "sandbox", "schema"}:
         raise ValueError("Malformed confirmation result")
+    if result.get("schema") is not None:
+        validate_schema_use(result["schema"])
     if result.get("transcript") is not None:
         validate_transcript(result["transcript"])
     if result.get("sandbox") is not None:
@@ -697,7 +700,7 @@ def validate_result(result, run_id=None):
 
 
 def make_result(run_id, result, reason, detail="", *, environment=None, observations=(), evidence_path=None,
-                duration_ms=None, transcript=None, sandbox=None):
+                duration_ms=None, transcript=None, sandbox=None, schema=None):
     """Build and validate a result (used by the helper, and by the worker for local outcomes)."""
     value = {"run_id": run_id, "result": result, "reason": reason, "detail": detail[:LIMITS["detail"]],
              "environment": environment, "observations": list(observations)[:MAX_OBSERVATIONS],
@@ -706,10 +709,13 @@ def make_result(run_id, result, reason, detail="", *, environment=None, observat
         value["transcript"] = transcript
     if sandbox is not None:
         value["sandbox"] = sandbox
+    if schema is not None:
+        value["schema"] = schema
     return validate_result(value, run_id)
 
 
-TRANSCRIPT_KEYS = {"spec", "values", "fixtures", "scripts", "steps", "requests", "oracle", "setup_log", "screenshots"}
+TRANSCRIPT_KEYS = {"spec", "values", "fixtures", "scripts", "steps", "requests", "oracle", "setup_log", "screenshots",
+                   "schema"}
 SCREENSHOT_FILE = re.compile(r"screenshots/[0-9]{2}-[a-z0-9-]{1,40}\.png")
 
 
@@ -727,6 +733,8 @@ def validate_transcript(transcript):
             raise ValueError("Malformed transcript")
     if "setup_log" in transcript and not isinstance(transcript["setup_log"], str):
         raise ValueError("Malformed transcript")
+    if transcript.get("schema") is not None:
+        validate_schema_use(transcript["schema"])
     if len(json.dumps(transcript, separators=(",", ":"), default=str)) > TRANSCRIPT_LIMIT:
         raise ValueError("Transcript too large")
     return transcript
@@ -778,7 +786,8 @@ ENV_NAME = re.compile(r"(?!LD_|PHP|APACHE_|PATH\Z|HOME\Z)[A-Z][A-Z0-9_]{0,63}")
 SQL_MODE = re.compile(r"[A-Z_,]{0,300}")
 START_STATES = ("open", "failed")
 START_REASONS = ("unsupported_environment", "unusable_archive", "digest_mismatch", "sql_import_failed",
-                 "too_many_sandboxes", "sandbox_failed", "timeout", "helper_unavailable", "busy", "invalid_response")
+                 "schema_repair_failed", "too_many_sandboxes", "sandbox_failed", "timeout", "helper_unavailable", "busy",
+                 "invalid_response")
 SETUP_LOG_LIMIT = 16000
 
 
@@ -843,23 +852,134 @@ def validate_app(app):
         return "Malformed start plan."
 
 
+# The schema check of a standalone application. The worker reads the SQL statements from the code
+# (analysis/sql_statements.py), and the sandbox service compares them with the supplied database
+# (sandbox/schema_check.py).
+MAX_STATEMENTS = 3000
+STATEMENT_LIMIT = 8000
+MAX_ADDITIONS = 200
+MAX_ADDITION_PLACES = 3
+MAX_SCHEMA_PROBLEMS = 100
+# Names that a repair may create. Everything else is reported and never created.
+_NAME = r"A-Za-z0-9_$\u00c0-\u1fff\u3040-\ud7ff"
+SCHEMA_NAME = re.compile(r"(?=.{1,64}\Z)[%s](?:[%s -]*[%s])?" % (_NAME, _NAME, _NAME))
+SCHEMA_DATABASES = ("supplied", "repaired")
+SCHEMA_LABELS = {("confirmed", "supplied"): "Confirmed as shipped",
+                 ("confirmed", "repaired"): "Confirmed after schema repair",
+                 ("not_reproduced", "supplied"): "Not reproduced", ("not_reproduced", "repaired"): "Not reproduced"}
+
+
+def _place(value, extra=()):
+    """{"path", "line"} in the archive, plus the text fields named in ``extra``."""
+    return isinstance(value, dict) and set(value) == {"path", "line", *extra} and _archive_path(value["path"]) \
+        and type(value["line"]) is int and value["line"] >= 1 \
+        and all(isinstance(value[key], str) and 0 < len(value[key]) <= 300 for key in extra)
+
+
+def validate_schema_check(check):
+    """The `schema_check` part of a start request. Returns None or a reason."""
+    if not isinstance(check, dict) or set(check) != {"statements", "creates", "omitted", "repair"} \
+            or type(check["repair"]) is not bool or type(check["omitted"]) is not int or check["omitted"] < 0:
+        return "The schema check is not usable."
+    statements, creates = check["statements"], check["creates"]
+    if not isinstance(creates, list) or len(creates) > MAX_STATEMENTS \
+            or not all(isinstance(name, str) and 0 < len(name) <= 200 for name in creates):
+        return "The schema check is not usable."
+    if not isinstance(statements, list) or len(statements) > MAX_STATEMENTS:
+        return "The schema check has too many statements."
+    for item in statements:
+        if not isinstance(item, dict) or set(item) != {"path", "line", "sql", "reason"} \
+                or not _place({"path": item["path"], "line": item["line"]}):
+            return "A statement of the schema check is not usable."
+        text, other = (item["sql"], item["reason"]) if item["reason"] is None else (item["reason"], item["sql"])
+        if other is not None or not isinstance(text, str) or not text.strip() or "\x00" in text \
+                or len(text) > (STATEMENT_LIMIT if item["reason"] is None else 300):
+            return "A statement of the schema check is not usable."
+    return None
+
+
+def _validate_additions(additions):
+    if not isinstance(additions, list) or len(additions) > MAX_ADDITIONS:
+        raise ValueError("Malformed schema additions")
+    for item in additions:
+        if not isinstance(item, dict) or set(item) != {"table", "column", "at"} \
+                or not isinstance(item["table"], str) or not SCHEMA_NAME.fullmatch(item["table"]) \
+                or not (item["column"] is None or isinstance(item["column"], str)
+                        and SCHEMA_NAME.fullmatch(item["column"])) \
+                or not isinstance(item["at"], list) or not 1 <= len(item["at"]) <= MAX_ADDITION_PLACES \
+                or not all(_place(place) for place in item["at"]):
+            raise ValueError("Malformed schema additions")
+
+
+def validate_schema_report(report):
+    """What the schema check found. Raises ValueError when it is not acceptable.
+
+    An addition without a column is a table with an `id` key. An addition with a column is that column as nullable
+    text. `repaired`: the additions are in the database of the sandbox. `problems`: statements that the check could
+    not settle. `broken`: statements that the supplied database accepts and the repaired one does not.
+    """
+    if not isinstance(report, dict) or set(report) != {"complete", "reason", "repaired", "checked", "not_checked",
+                                                       "additions", "problems", "broken"} \
+            or type(report["complete"]) is not bool or type(report["repaired"]) is not bool \
+            or not isinstance(report["reason"], str) or len(report["reason"]) > 500 \
+            or report["complete"] == bool(report["reason"]) \
+            or any(type(report[key]) is not int or report[key] < 0 for key in ("checked", "not_checked")):
+        raise ValueError("Malformed schema report")
+    _validate_additions(report["additions"])
+    if report["repaired"] and not report["additions"]:
+        raise ValueError("Malformed schema report")
+    for key, extra in (("problems", ("reason",)), ("broken", ())):
+        if not isinstance(report[key], list) or len(report[key]) > MAX_SCHEMA_PROBLEMS \
+                or not all(_place(item, extra) for item in report[key]):
+            raise ValueError("Malformed schema report")
+    return report
+
+
+def validate_schema_use(schema):
+    """The database that one test of a finding used. Raises ValueError when it is not acceptable.
+
+    `additions` are the additions that the finding needs. `guessed_type`: the test stored a value in a guessed column.
+    """
+    if not isinstance(schema, dict) or set(schema) != {"database", "additions", "guessed_type"} \
+            or schema["database"] not in SCHEMA_DATABASES or type(schema["guessed_type"]) is not bool:
+        raise ValueError("Malformed schema use")
+    _validate_additions(schema["additions"])
+    if (schema["database"] == "repaired") != bool(schema["additions"]) \
+            or schema["guessed_type"] and schema["database"] != "repaired":
+        raise ValueError("Malformed schema use")
+    return schema
+
+
+def schema_label(result, schema):
+    """The label that says which database a result applies to, or None for a result without that distinction."""
+    return SCHEMA_LABELS.get((result, schema["database"])) if schema else None
+
+
 def validate_start_request(request):
     """Shape of the worker's /confirm/start body. Returns None or a reason."""
     try:
-        if not isinstance(request, dict) or set(request) != {"run_id", "revision", "archive", "archive_sha256", "app"}:
+        required = {"run_id", "revision", "archive", "archive_sha256", "app"}
+        if not isinstance(request, dict) or not required <= set(request) <= required | {"schema_check"}:
             return "keys"
         if not RUN_ID.fullmatch(request["run_id"]) or not REVISION_NAME.fullmatch(request["revision"]) \
                 or not ARCHIVE_NAME.fullmatch(request["archive"]) or not SHA256.fullmatch(request["archive_sha256"]):
             return "identity"
-        return validate_app(request["app"])
+        problem = validate_app(request["app"])
+        if problem is None and "schema_check" in request:
+            problem = "The schema check needs a database." if request["app"]["database"] is None \
+                else validate_schema_check(request["schema_check"])
+        if problem:
+            return problem
+        return None if len(json.dumps(request, separators=(",", ":"))) <= START_MAX_REQUEST else "size"
     except (TypeError, AttributeError, KeyError, ValueError):
         return "malformed"
 
 
 def make_start_result(run_id, state, reason=None, detail="", *, environment=None, sandbox=None, setup_log="",
-                      evidence_path=None, duration_ms=None):
+                      evidence_path=None, duration_ms=None, schema=None):
     """Build and validate the answer to a start request."""
     return validate_start_result({
+        **({} if schema is None else {"schema": schema}),
         "run_id": run_id, "state": state, "reason": reason, "detail": detail[:LIMITS["detail"]],
         "environment": environment, "sandbox": sandbox, "setup_log": setup_log[-SETUP_LOG_LIMIT:],
         "evidence_path": evidence_path, "duration_ms": duration_ms}, run_id)
@@ -868,7 +988,8 @@ def make_start_result(run_id, state, reason=None, detail="", *, environment=None
 def validate_start_result(result, run_id=None):
     """Shape of the sandbox service's answer to a start request. Raises ValueError when it is not acceptable."""
     keys = {"run_id", "state", "reason", "detail", "environment", "sandbox", "setup_log", "evidence_path", "duration_ms"}
-    if not isinstance(result, dict) or set(result) != keys or not isinstance(result["run_id"], str) \
+    if not isinstance(result, dict) or not keys <= set(result) <= keys | {"schema"} \
+            or not isinstance(result["run_id"], str) \
             or not RUN_ID.fullmatch(result["run_id"]) or (run_id is not None and result["run_id"] != run_id):
         raise ValueError("Malformed start result")
     if result["state"] == "open":
@@ -881,6 +1002,8 @@ def validate_start_result(result, run_id=None):
             or not isinstance(result["setup_log"], str) or len(result["setup_log"]) > SETUP_LOG_LIMIT \
             or not (result["environment"] is None or isinstance(result["environment"], dict)):
         raise ValueError("Malformed start result")
+    if result.get("schema") is not None:
+        validate_schema_report(result["schema"])
     path, duration = result["evidence_path"], result["duration_ms"]
     if path is not None and (not isinstance(path, str) or not path.startswith("confirmations/")
                              or ".." in path.split("/") or "\\" in path or len(path) > 300):

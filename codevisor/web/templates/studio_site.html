@@ -53,9 +53,17 @@
                 {% for version in php_choices %}<option value="{{ version }}">PHP {{ version }}</option>{% endfor %}
             </select>
         </label>
+        {% if project.schema and project.schema.additions %}
+        <label>Database
+            <select name="repair" class="tool-select">
+                <option value="">As supplied</option>
+                <option value="1">Add the missing tables and columns</option>
+            </select>
+        </label>
+        {% endif %}
         <button class="tool primary"{% if project.disabled %} disabled{% endif %}>{{ icon('flask') }}<span>Start sandbox</span></button>
         {% if project.disabled %}<small class="tool-hint">{{ project.disabled }}</small>
-        {% elif project.opened %}<small class="tool-hint">A new start ends the open sandbox first.</small>{% endif %}
+        {% elif project.opened %}<small class="tool-hint">A new start ends the {{ 'stopped' if project.opened.state == 'stopped' else 'open' }} sandbox first.</small>{% endif %}
     </form>
     {% endif %}
     {% if project.state in ['queued', 'running'] %}
@@ -71,21 +79,43 @@
     {% elif project.state == 'ended' %}<p><small>The sandbox was ended and removed.</small></p>
     {% endif %}
     {% if project.opened %}
-    <div class="confirm-sandbox confirm-sandbox-open">
+    <div class="confirm-sandbox confirm-sandbox-{{ project.opened.state }}">
+        {% if project.opened.state == 'open' %}
         <h5>{{ icon('flask') }} Sandbox open on this computer</h5>
         <p>The application stays up until you press <strong>End</strong>. Only this computer can reach it. It has no internet access.</p>
         <p class="sandbox-links"><a href="{{ project.opened.url }}" target="_blank" rel="noopener noreferrer">Open site</a>
             <code>{{ project.opened.url }}</code></p>
+        {% if project.opened.repaired %}<p class="notice site-repaired">Database: repaired, not as supplied</p>{% endif %}
         {% if project.opened.rows %}<dl class="confirm-env">{% for label, value in project.opened.rows %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}
         <form method="get" class="sandbox-query-log" target="_blank" action="{{ url_for('studio_site_query_log', filename=filename) }}">
             <input type="search" name="q" class="tool-select" maxlength="200" aria-label="Filter the query log" placeholder="Filter: marker, table name…">
             <button class="tool" title="Opens the newest queries the sandbox's database ran, in a new tab">{{ icon('search') }}<span>Query log</span></button>
         </form>
+        {% else %}
+        <h5>{{ icon('flask') }} Sandbox stopped</h5>
+        <p>The containers of this sandbox are stopped, so its site cannot be opened. Press <strong>End</strong> to remove it.</p>
+        {% endif %}
         <form method="post" action="{{ url_for('studio_site_end', filename=filename, **finding_filters) }}">
             <input type="hidden" name="request_token" value="{{ request_token() }}">
             <button class="tool danger" title="Remove the sandbox's containers, network and data">{{ icon('cross') }}<span>End</span></button>
         </form>
     </div>
+    {% endif %}
+    {% if project.schema and (project.state in ['open', 'ended', 'failed'] or project.opened) %}
+    {% set report = project.schema %}
+    <details class="site-schema"{% if report.additions %} open{% endif %}>
+        <summary>Database check</summary>
+        <p>{{ report.summary }}</p>
+        {% if report.tables %}<ul class="site-evidence">{% for table in report.tables %}
+            <li>{% if table.new %}Missing table <code>{{ table.name }}</code>, with an <code>id</code> key <small>{% for place in table.places %}<code>{{ place }}</code> {% endfor %}</small>{% else %}Missing columns in table <code>{{ table.name }}</code>{% endif %}
+                {% if table.columns %}<ul>{% for column in table.columns %}<li>Column <code>{{ column.name }}</code> <small>{% for place in column.places %}<code>{{ place }}</code> {% endfor %}</small></li>{% endfor %}</ul>{% endif %}</li>{% endfor %}</ul>{% endif %}
+        <p><small>Statements checked: {{ report.checked }}. Statements not checked: {{ report.not_checked }}.</small></p>
+        {% if not report.complete %}<p class="notice">The check is not complete: {{ report.reason }}</p>{% endif %}
+        {% if report.broken %}<p class="notice">These statements worked on the supplied database and do not work after the repair:</p>
+        <ul class="site-evidence site-broken">{% for item in report.broken %}<li><code>{{ item.path }}:{{ item.line }}</code></li>{% endfor %}</ul>{% endif %}
+        {% if report.problems %}<details class="site-schema-problems"><summary>Statements that the check could not settle ({{ report.problems|length }})</summary>
+            <ul class="site-evidence">{% for item in report.problems %}<li><code>{{ item.path }}:{{ item.line }}</code> {{ item.reason }}</li>{% endfor %}</ul></details>{% endif %}
+    </details>
     {% endif %}
     </div>
 </details>

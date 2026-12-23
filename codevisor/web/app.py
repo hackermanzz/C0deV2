@@ -67,14 +67,15 @@ from codevisor.analysis.explorer_index import PAGE_SIZE, open_explorer_index
 from codevisor.web.studio import (CONFIRM_GROUPS, CONFIRM_LABELS, CONFIRM_REASON_TEXT, annotate_variables, block_previews,
                     confirm_attempts_view, confirm_environment, confirm_group, confirm_key, confirm_manual_view,
                     confirm_sandbox_view,
-                    confirm_spec_summary, project_functions, site_signature, site_state, site_view, source_window,
+                    confirm_spec_summary, project_functions, schema_report, schema_use_view,
+                    site_signature, site_state, site_view, source_window,
                     validator_cards)
 from codevisor.sandbox import confirm_protocol
 from codevisor.sandbox.site_sandbox import (CHOICES, effective_type, enqueue_site, project_for, read_record, read_site,
                                             save_choice, site_active, site_plan)
 from codevisor.sandbox.finding_confirm import (close_sandbox, confirmation_active, enqueue_confirmation, helper_connected,
                              mark_sandbox_closed, read_closed_sandboxes, read_confirmation, read_query_log,
-                             read_transcripts, select_candidates)
+                             read_transcripts, sandbox_running, select_candidates)
 from codevisor.analysis import vuln_rules
 from codevisor.analysis.vuln_scan import (CONFIDENCES, EXPOSURES, SEVERITIES, TOOL_VERSION, ai_summary, all_findings,
                              to_sarif)
@@ -846,8 +847,19 @@ def project_panel(filename, folder):
             connected = helper_connected()
         except Exception:
             connected = False
-    return site_view(record, kind, plan, problems, read_site(folder), site_job_active(filename), connected,
-                     read_closed_sandboxes(folder))
+    site, closed = read_site(folder), read_closed_sandboxes(folder)
+    return site_view(record, kind, plan, problems, site, site_job_active(filename), connected, closed,
+                     kept_running(site, closed))
+
+
+def kept_running(record, closed):
+    """Whether the containers of the record's open sandbox run; None when not known or when it holds none.
+
+    Asks the sandbox service only for an open sandbox that was not ended."""
+    view = confirm_sandbox_view(record, closed)
+    if not view or view["state"] != "open":
+        return None
+    return sandbox_running(os.getenv("CODEVISOR_CLOUD_SOCKET"), record["sandbox"].get("run_id"))
 
 
 def site_redirect(filename):
@@ -900,6 +912,9 @@ def studio_site_start(filename):
     php = request.form.get("php", "")
     if php and php not in confirm_protocol.PHP_CHOICES:
         abort(400, description="Unknown PHP version.")
+    repair = request.form.get("repair", "")
+    if repair not in ("", "1"):
+        abort(400, description="Unknown database choice.")
     record = project_record(folder)
     if record is None:
         abort(409, description=UNKNOWN_PROJECT)
@@ -909,11 +924,14 @@ def studio_site_start(filename):
         abort(409, description=" ".join(problems))
     if site_job_active(filename):
         abort(409, description="A start is already queued or running for this revision.")
+    if repair and not (schema_report(read_site(folder)) or {}).get("additions"):
+        abort(409, description="Start the application with the supplied database first.")
     if not helper_connected():
         abort(409, description="The sandbox service is not running. Check that the Docker sandbox service is up, "
                                "then try again.")
     try:
-        queued = enqueue_site(folder, session["owner"], php or None, queue=low)
+        queued = enqueue_site(folder, session["owner"], php or None, queue=low,
+                              **({"repair": True} if repair else {}))
     except RedisError:
         abort(503, description="Could not confirm that the start was queued.")
     if not queued:
@@ -964,7 +982,8 @@ def confirm_panel(folder, confirmation, finding):
     if not confirmation or not finding:
         return {"confirm_sandbox": None, "confirm_attempts": [], "confirm_manual": None}
     record = confirmation["findings"].get(finding["id"])
-    sandbox = confirm_sandbox_view(record, read_closed_sandboxes(folder))
+    closed = read_closed_sandboxes(folder)
+    sandbox = confirm_sandbox_view(record, closed, kept_running(record, closed))
     attempts = confirm_attempts_view(read_transcripts(folder).get(finding["id"]))
     return {"confirm_sandbox": sandbox, "confirm_attempts": attempts,
             "confirm_manual": confirm_manual_view((record or {}).get("spec"), attempts, sandbox)}
@@ -1367,7 +1386,8 @@ def confirm_action(confirmation, triage, finding, standalone=False):
 @app.template_global()
 def confirm_view(record, active):
     key = confirm_key(record, active)
-    return {"key": key, "environment": confirm_environment((record or {}).get("environment")),
+    return {"key": key, "schema": schema_use_view(record, key),
+            "environment": confirm_environment((record or {}).get("environment")),
             "spec": confirm_spec_summary((record or {}).get("spec"))}
 
 

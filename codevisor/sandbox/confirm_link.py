@@ -2,8 +2,8 @@
 
 The sandbox service owns the socket on a volume that only it and the broker mount. Each connection carries one
 JSON line: "status", {"kind": "run", "request": ...}, {"kind": "start", "request": ...} (start a standalone
-application), {"kind": "close", "run_id": ...} or {"kind": "query_log", "run_id": ..., "search": ...}, and one
-JSON line back.
+application), {"kind": "close", "run_id": ...}, {"kind": "query_log", "run_id": ..., "search": ...} or
+{"kind": "state", "run_id": ...} (do the containers of a kept sandbox run), and one JSON line back.
 """
 
 import json
@@ -12,7 +12,8 @@ import subprocess
 import threading
 from socketserver import StreamRequestHandler, ThreadingUnixStreamServer
 
-from codevisor.sandbox.confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_MAX_RESPONSE, QUERY_SEARCH_LIMIT, RUN_ID, validate_result,
+from codevisor.sandbox.confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_MAX_RESPONSE, QUERY_SEARCH_LIMIT, RUN_ID,
+                                                START_MAX_REQUEST, validate_result,
                               validate_run_request, validate_start_request, validate_start_result)
 
 ADDRESS = "/run/codevisor-confirm/confirm.sock"
@@ -23,8 +24,8 @@ BUSY = {"busy": True}
 
 
 def send_request(payload, timeout=0.35, address=ADDRESS):
-    """Ask the sandbox service: "status", or a "run", "start", "close" or "query_log" request (see the module docstring).
-    The answer is bounded by the kind."""
+    """Ask the sandbox service: "status", or a "run", "start", "close", "query_log" or "state" request (see the module
+    docstring). The answer is bounded by the kind."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout)
         client.connect(address)
@@ -45,7 +46,11 @@ class LinkHandler(StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(10)
         try:
-            request = read_message(self.rfile, CONFIRM_MAX_REQUEST + ENVELOPE)
+            request = read_message(self.rfile, START_MAX_REQUEST + ENVELOPE)
+            # Only a start request carries the application's SQL statements.
+            if not (isinstance(request, dict) and request.get("kind") == "start") \
+                    and len(json.dumps(request, separators=(",", ":"))) > CONFIRM_MAX_REQUEST + ENVELOPE:
+                raise ValueError("The request is too large")
             server = self.server
             result = None
             if request == "status":
@@ -94,6 +99,13 @@ class LinkHandler(StreamRequestHandler):
                 except (OSError, ValueError, subprocess.SubprocessError):
                     found = None
                 result = dict(found, found=True) if found else {"found": False, "log": "", "matched": 0, "shown": 0}
+            elif isinstance(request, dict) and request.keys() == {"kind", "run_id"} and request["kind"] == "state" \
+                    and isinstance(request["run_id"], str) and RUN_ID.fullmatch(request["run_id"]):
+                # Read-only, so it does not wait for a running test. null: Docker did not answer.
+                try:
+                    result = {"running": server.helper.running(request["run_id"])}
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    result = {"running": None}
             self.wfile.write(json.dumps(result, separators=(",", ":")).encode() + b"\n")
         except (OSError, ValueError, RecursionError):
             pass
@@ -101,7 +113,7 @@ class LinkHandler(StreamRequestHandler):
 
 class ConfirmLink(ThreadingUnixStreamServer):
     """Serves the broker's requests with `helper` (connect_confirm.Helper: handle(request), start(request),
-    close(run_id), query_log(run_id, search))."""
+    close(run_id), query_log(run_id, search), running(run_id))."""
 
     daemon_threads = True
 

@@ -34,7 +34,8 @@ class Docker:
         labels = " ".join(args)
         if args[0] == "ps":
             if "label=codevisor.confirm.keep" in labels:
-                return 0, ("k1 %s\n" % RUN_B).encode(), b""
+                key = "cvm-bbbbbbbb-relay" if "{{.Names}}" in labels else "k1"
+                return 0, ("%s %s\n" % (key, RUN_B)).encode(), b""
             if "label=codevisor.confirm=%s" % RUN_B in labels:
                 return 0, ("k1 %s\nk2 %s\n" % (RUN_B, RUN_B)).encode(), b""
             return 0, ("c1 %s\nk1 %s\nk2 %s\n" % (RUN_A, RUN_B, RUN_B)).encode(), b""
@@ -82,6 +83,84 @@ class SweepAndClose(unittest.TestCase):
 
     def test_list_kept(self):
         self.assertEqual(cs.list_kept(Docker()), [RUN_B])
+
+    def test_a_run_is_kept_only_with_its_relay(self):
+        names = {"cvm-bbbbbbbb-relay": RUN_B, "cvm-aaaaaaaa-wp": RUN_A, "cvm-aaaaaaaa-db": RUN_A,
+                 "cvm-bbbbbbbb-db": RUN_B, "cvm-cccccccc-relay": RUN_A}
+        listed = "".join("%s %s\n" % item for item in names.items()).encode()
+        self.assertEqual(cs.list_kept(lambda *a: (0, listed, b"")), [RUN_B])
+
+    def test_sweep_removes_an_unfinished_run(self):
+        for web, volumes in (("wp", []), ("web", ["va"])):
+            calls = []
+
+            def fake(args, input=None, timeout=60):
+                calls.append(list(args))
+                if args[0] == "ps":
+                    if "label=codevisor.confirm.keep" in args:
+                        key = ["cvm-aaaaaaaa-db %s", "cvm-aaaaaaaa-" + web + " %s", "cvm-bbbbbbbb-relay %s"]
+                    else:
+                        key = ["a1 %s", "a2 %s", "b1 %s"]
+                    return 0, "\n".join(k % run for k, run in zip(key, (RUN_A, RUN_A, RUN_B))).encode(), b""
+                if args[:2] == ["network", "ls"]:
+                    return 0, ("na %s\nnb %s\n" % (RUN_A, RUN_B)).encode(), b""
+                if args[:2] == ["volume", "ls"]:
+                    return 0, "".join("%s %s\n" % (v, RUN_A) for v in volumes).encode(), b""
+                return 0, b"", b""
+            self.assertEqual(cs.sweep(fake), 3 + len(volumes))
+            removed = [c[-1] for c in calls if c[:1] == ["rm"] or c[:2] in (["network", "rm"], ["volume", "rm"])]
+            self.assertEqual(removed, ["a1", "a2", "na", *volumes])
+
+    def test_sweep_removes_nothing_when_kept_runs_cannot_be_listed(self):
+        def raising(args):
+            if "label=codevisor.confirm.keep" in args:
+                raise OSError("no docker")
+
+        def failing(args):
+            return "label=codevisor.confirm.keep" in args
+        for fail_on in (failing, raising):
+            fake = Docker(fail_on=fail_on)
+            self.assertEqual(cs.sweep(fake), 0)
+            self.assertEqual(cs.list_kept(fake), [])
+            self.assertFalse([c for c in fake.calls if "rm" in c])
+
+
+class Running(unittest.TestCase):
+    def states(self, **states):
+        out = "".join("cvm-aaaaaaaa-%s %s\n" % item for item in states.items()).encode()
+        calls = []
+
+        def fake(args, input=None, timeout=60):
+            calls.append(list(args))
+            return 0, out, b""
+        return fake, calls
+
+    def test_relay_database_and_web_must_all_run(self):
+        for web in ("wp", "web"):
+            good = {"relay": "running", "db": "running", web: "running"}
+            fake, calls = self.states(runner="exited", **good)
+            self.assertTrue(cs.sandbox_running(RUN_A, fake))
+            self.assertEqual(calls, [["ps", "-a", "--filter", "label=codevisor.confirm=" + RUN_A, "--format",
+                                      "{{.Names}} {{.State}}"]])
+            for name in good:
+                for states in (dict(good, **{name: "exited"}), {k: v for k, v in good.items() if k != name}):
+                    self.assertFalse(cs.sandbox_running(RUN_A, self.states(**states)[0]), states)
+        with self.assertRaises(ValueError):
+            cs.sandbox_running("x", fake)
+
+    def test_no_answer_from_docker(self):
+        def silent(args, input=None, timeout=60):
+            return 1, b"", b"daemon down"
+
+        def missing(args, input=None, timeout=60):
+            raise FileNotFoundError("docker")
+        with self.assertRaises(cs.SandboxError):
+            cs.sandbox_running(RUN_A, silent)
+        for runner in (silent, missing):
+            with self.assertRaises(OSError):
+                cc.Helper(runner=runner).running(RUN_A)
+        fake, _ = self.states(relay="running", db="running", web="running")
+        self.assertTrue(cc.Helper(runner=fake).running(RUN_A))
 
 
 QUERY_LOG = (b"tail cut this line\n"
@@ -301,7 +380,8 @@ class HelperKeep(unittest.TestCase):
         self.assertEqual(result["transcript"]["setup_log"], "setup\n")
 
     def test_cap_reached_runs_without_keeping(self):
-        runs = "".join("c%d %s\n" % (n, ("%x" % n) * 32) for n in range(1, cp.MAX_OPEN_SANDBOXES + 1))
+        runs = "".join("cvm-%s-relay %s\n" % (("%x" % n) * 8, ("%x" % n) * 32)
+                       for n in range(1, cp.MAX_OPEN_SANDBOXES + 1))
         result = self.helper(lambda *a: (0, runs.encode(), b"")).handle(request(self.data, keep=True))
         self.assertEqual(result["sandbox"]["state"], "not_kept")
         self.assertIn("already open", result["sandbox"]["reason"])

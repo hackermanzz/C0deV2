@@ -15,7 +15,8 @@ from dataclasses import dataclass
 from tree_sitter import Parser
 
 from codevisor.analysis.entry_points import REQUEST_READ, _File, _Project, _script_entry
-from codevisor.analysis.hook_values import Evaluator, Frame, Unknown
+from codevisor.analysis.hook_values import (FUNCTION_NODES, MAX_CALLER_DEPTH, MAX_CALLERS, MAX_VALUES, Arr, Evaluator,
+                                            Frame, Unknown, _named, _union)
 from codevisor.analysis.php_symbols import PHP
 from codevisor.sandbox.confirm_plugin import HEADER_BYTES, parse_headers
 from codevisor.sandbox.confirm_protocol import PHP_CHOICES, URL_PATH, database_problem
@@ -52,6 +53,7 @@ CONNECT_METHODS = {"real_connect": ("host", "user", "password", "name", "port"),
 CONNECT_CLASSES = {"mysqli": ("host", "user", "password", "name", "port"), "pdo": ("dsn", "user", "password")}
 FIELDS = ("host", "port", "user", "password", "name")
 CALL_NODES = ("function_call_expression", "member_call_expression", "object_creation_expression")
+WRITE_NODES = ("assignment_expression", "augmented_assignment_expression", "reference_assignment_expression")
 
 SHIM = re.compile(rb"function\s+&?\s*(?:(?:mysqli?|pg|sqlite|sqlsrv|mssql|oci)_\w+|"
                   + "|".join(sorted(WORDPRESS_FUNCTIONS)).encode() + rb")\s*\(", re.I)
@@ -109,20 +111,21 @@ def detect_project(members: dict, name: str, standalone: bool = False) -> dict:
                if not path.startswith("__MACOSX/") and not posixpath.basename(path).startswith("._")}
     plugins = _plugin_roots(members)
     site = _wordpress_site(members)
-    theme = None if plugins else _theme(members)
+    theme = _theme(members, plugins)
     early = None
     if site:
         early = _result("unsupported", "The upload is a full WordPress site. Upload one plugin.", [site])
+    elif theme:
+        # One plugin inside the theme: keep its facts, so the owner can still choose "WordPress plugin".
+        early = _result("unsupported", "The upload is a WordPress theme. The sandbox does not start themes.", [theme],
+                        plugin=_plugin_facts(plugins[0][1]) if len(plugins) == 1 else None)
     elif len(plugins) == 1:
         path, headers = plugins[0]
         early = _result("wordpress_plugin", "The upload has one plugin header.",
-                        [_evidence(path, None, "Plugin Name header")],
-                        plugin={"name": headers["name"], "version": headers.get("version", "")})
+                        [_evidence(path, None, "Plugin Name header")], plugin=_plugin_facts(headers))
     elif plugins:
         early = _result("unsupported", "The upload has several plugins. Upload one plugin.",
                         [_evidence(path, None, "Plugin Name header") for path, _ in plugins])
-    elif theme:
-        early = _result("unsupported", "The upload is a WordPress theme. The sandbox does not start themes.", [theme])
     if early and not standalone:
         return early
 
@@ -190,10 +193,16 @@ def _wordpress_site(members: dict):
     return None
 
 
-def _theme(members: dict):
-    for path in sorted(members):
+def _plugin_facts(headers: dict) -> dict:
+    return {"name": headers["name"], "version": headers.get("version", "")}
+
+
+def _theme(members: dict, plugins: list):
+    """Evidence for a theme folder that holds every plugin main file: the outer folder decides the type."""
+    for path in sorted(members, key=lambda item: (item.count("/"), item)):
         if len(path.split("/")) <= 2 and posixpath.basename(path) == "style.css" and re.search(
-                rb"^[ \t/*#@]*Theme Name:", (members[path] or b"")[:HEADER_BYTES].replace(b"\r", b"\n"), re.I | re.M):
+                rb"^[ \t/*#@]*Theme Name:", (members[path] or b"")[:HEADER_BYTES].replace(b"\r", b"\n"), re.I | re.M) \
+                and all(_below(plugin, posixpath.dirname(path)) for plugin, _ in plugins):
             return _evidence(path, None, "Theme Name header")
     return None
 
@@ -456,18 +465,301 @@ class _Env:
 
 
 class _Values(Evaluator):
-    """The hook evaluator, extended for configuration: ``getenv``, per-file constants and shared variables."""
+    """The hook evaluator, extended for configuration: ``getenv``, per-file constants, shared variables,
+    element assignments and constructor arguments. A value that could differ is never picked from several."""
 
     def __init__(self, project):
         super().__init__(project)
-        self.shared = defaultdict(list)  # variable -> top-level assignments in any file
+        self.whole = defaultdict(list)     # variable -> (file, assignment, function or None)
+        self.elements = defaultdict(list)  # variable, "->property" -> (file, assignment, function or None, key nodes)
+        self.unclear = set()               # constructors with call sites that cannot be matched
+        self.outside = set()               # properties written through an object other than ``$this``
+        self._globals = {}
+        references = defaultdict(set)      # function -> positions of its by-reference parameters
+        calls = []
         for f in project.files.values():
-            for statement in f.root.named_children:
-                node = statement.named_children[0] if statement.type == "expression_statement" else None
-                if node is not None and node.type == "assignment_expression":
-                    left = node.child_by_field_name("left")
-                    if left.type == "variable_name":
-                        self.shared[f.text(left).lstrip("$")].append((f, node.child_by_field_name("right")))
+            for node in _nodes(f.root):
+                if node.type in WRITE_NODES:
+                    self._write(f, node, node.child_by_field_name("left"))
+                elif node.type == "function_call_expression":
+                    calls.append((f, node))
+                elif node.type == "function_definition":
+                    parameters = node.child_by_field_name("parameters")
+                    references[f.text(node.child_by_field_name("name")).lower()].update(
+                        index for index, parameter in enumerate(_named(parameters))
+                        if parameter.child_by_field_name("reference_modifier") is not None)
+                for target in self._changed(node):
+                    self._write(f, node, target, changed=True)
+        for f, node in calls:
+            arguments = _arguments(node)
+            for index in references.get(_call_target(node)[1], ()):
+                if index < len(arguments):
+                    self._write(f, node, arguments[index], changed=True)
+
+    @staticmethod
+    def _changed(node) -> list:
+        """What a statement other than an assignment changes in place."""
+        if node.type == "foreach_statement":
+            parts = _named(node)
+            binding = parts[1] if len(parts) > 1 else None
+            if binding is not None and binding.type == "pair":
+                binding = _named(binding)[-1]
+            return [parts[0]] if binding is not None and binding.type == "by_ref" else []
+        if node.type == "unset_statement":
+            return [child for child in _named(node) if child.type == "subscript_expression"]
+        if node.type == "assignment_expression":
+            left = node.child_by_field_name("left")
+            if left.type in {"list_literal", "array_creation_expression"}:  # destructuring
+                return [child for child in _nodes(left) if child.type == "subscript_expression"]
+        return []
+
+    def _write(self, f, node, left, changed=False):
+        """Record an assignment to ``left``. ``changed``: ``left`` changes in a way that cannot be read."""
+        keys = [None] if changed else []
+        while left is not None and left.type == "subscript_expression":
+            parts = _named(left)
+            keys.insert(0, parts[1] if len(parts) == 2 else None)
+            left = parts[0] if parts else None
+        if left is None:
+            return
+        scope = self.unit_of(f, node)[1]
+        if left.type == "variable_name":
+            name = f.text(left).lstrip("$")
+            if name == "GLOBALS" and keys and keys[0] is not None:
+                name, scope = self.project.string_value(f, keys.pop(0)), None
+            elif not keys:
+                self.whole[name].append((f, node, scope))
+                return
+            self.elements[name].append((f, node, scope, keys))
+        elif left.type in {"member_access_expression", "scoped_property_access_expression"}:
+            name = left.child_by_field_name("name")
+            target = left.child_by_field_name("object")
+            if name is not None and keys:
+                self.elements["->" + f.text(name).lstrip("$")].append((f, node, scope, keys))
+            elif name is not None and target is not None and f.text(target) != "$this":
+                self.outside.add(f.text(name))
+
+    def _global(self, f, scope, name) -> bool:
+        key = (f.path, scope.start_byte)
+        if key not in self._globals:
+            self._globals[key] = {f.text(child).lstrip("$") for node in _nodes(scope)
+                                  if node.type == "global_declaration" for child in node.named_children}
+        return name in self._globals[key]
+
+    def _visible(self, table, f, scope, name) -> list:
+        """The writes that can reach a read of ``name`` in ``scope``."""
+        items = table.get(name, [])
+        if not items:
+            return []
+        if scope is not None and not self._global(f, scope, name):
+            return [item for item in items if item[0] is f and item[2] is not None
+                    and item[2].start_byte == scope.start_byte]
+        return [item for item in items if item[2] is None or self._global(item[0], item[2], name)]
+
+    def _subscript(self, f, node, frame, scope, depth):
+        root, key_nodes = node, []
+        while root.type == "subscript_expression":
+            parts = _named(root)
+            if len(parts) != 2:
+                raise Unknown
+            key_nodes.insert(0, parts[1])
+            root = parts[0]
+        if root.type in {"member_access_expression", "scoped_property_access_expression"}:
+            name = root.child_by_field_name("name")
+            if name is not None and "->" + f.text(name).lstrip("$") in self.elements:
+                raise Unknown  # the elements of a property change at run time
+        if root.type != "variable_name":
+            return super()._subscript(f, node, frame, scope, depth)
+        name = f.text(root).lstrip("$")
+        unit_scope = self.unit_of(f, node)[1]
+        writes = self._visible(self.elements, f, unit_scope, name)
+        if not writes:
+            return super()._subscript(f, node, frame, scope, depth)
+        if frame.get(name)[1] or unit_scope is not None and any(
+                item[0] == name for item in self._parameters(unit_scope)):
+            raise Unknown
+        path = []
+        for key in key_nodes:
+            values = self.eval(f, key, frame, scope, depth + 1)
+            if len(values) != 1 or not isinstance(values[0], (str, int)):
+                raise Unknown
+            path.append(str(values[0]))
+        return self._guarded(("element", f.path, name, tuple(path)), lambda: self._element(
+            path, writes, self._visible(self.whole, f, unit_scope, name), depth))
+
+    def _element(self, path, writes, whole, depth) -> tuple:
+        """Every value that any assignment gives to the element ``path``. Several values are all returned."""
+        sources = []  # (file, assignment, function, number of keys the assignment names)
+        for wf, node, wscope, keys in writes:
+            for key, wanted in zip(keys, path):
+                literal = None
+                if key is not None:
+                    literal = wf.text(key) if key.type == "integer" else self.project.string_value(wf, key)
+                if literal is None:
+                    raise Unknown  # a computed key can name this element
+                if literal != wanted:
+                    break
+            else:
+                if len(keys) > len(path):
+                    raise Unknown
+                sources.append((wf, node, wscope, len(keys)))
+        sources += [(wf, node, wscope, 0) for wf, node, wscope in whole]
+        if len(sources) > MAX_VALUES:
+            raise Unknown
+        groups = []
+        for wf, node, wscope, named in sources:
+            if node.type != "assignment_expression":
+                raise Unknown
+            for value in self.eval(wf, node.child_by_field_name("right"), Frame(), wscope, depth + 1):
+                for key in path[named:]:
+                    if not isinstance(value, Arr):
+                        raise Unknown
+                    value, present = value.get(key)
+                    if not present:
+                        break
+                    if not isinstance(value, (str, int, Arr, type(None))):
+                        raise Unknown
+                else:
+                    groups.append((value,))
+        if not groups:
+            raise Unknown
+        return _union(groups)
+
+    # -- constructors ------------------------------------------------------
+    def _constructor(self, entry):
+        """(file, method) of the ``__construct`` that a class entry declares, or None."""
+        f, node, _ = entry
+        body = node.child_by_field_name("body")
+        for member in body.named_children if body is not None else []:
+            name = member.child_by_field_name("name") if member.type == "method_declaration" else None
+            if name is not None and f.text(name).lower() == "__construct":
+                return f, member
+        return None
+
+    def _inherited(self, cls: str):
+        for entry in self._lineage(cls):
+            found = self._constructor(entry)
+            if found:
+                return found
+        return None
+
+    def callers(self) -> dict:
+        """Also count ``new C(...)`` and ``parent::__construct(...)`` as calls of a constructor."""
+        if self._callers is not None:
+            return self._callers
+        table = super().callers()
+        for f in self.project.files.values():
+            if not f.valid:
+                continue
+            for node in _nodes(f.root):
+                cls = None
+                if node.type == "object_creation_expression":
+                    target = next((c for c in node.named_children if c.type != "arguments"), None)
+                    if target is None or target.type == "anonymous_class":
+                        continue
+                    if target.type not in {"name", "qualified_name", "relative_scope"}:
+                        if _arguments(node):  # `new $class(...)` can build any class
+                            self.unclear.update(
+                                (cf.path, cf.by_span.get((method.start_byte, method.end_byte)))
+                                for entries in self.classes().values() for entry in entries
+                                for cf, method in filter(None, [self._constructor(entry)]))
+                        continue
+                    cls = self._resolve_class(f, target, Frame())
+                    short = (cls or "").rsplit("\\", 1)[-1].lower()
+                    if cls and self._class(cls) is None:  # several classes have this name
+                        for name, entries in self.classes().items():
+                            if name.rsplit("\\", 1)[-1] == short:
+                                for cf, method in filter(None, map(self._constructor, entries)):
+                                    self.unclear.add((cf.path, cf.by_span.get((method.start_byte, method.end_byte))))
+                elif node.type == "scoped_call_expression":
+                    target, name = node.child_by_field_name("scope"), node.child_by_field_name("name")
+                    if (target is not None and name is not None and f.text(target).lower() == "parent"
+                            and f.text(name).lower() == "__construct"):
+                        cls = self._resolve_class(f, target, Frame())
+                found = self._inherited(cls) if cls else None
+                if found:
+                    cf, method = found
+                    unit = (cf.path, cf.by_span.get((method.start_byte, method.end_byte)))
+                    table.setdefault(unit, []).append((self.unit_of(f, node)[0], node))
+        return table
+
+    def _call_arguments(self, f, node):
+        if node.type != "object_creation_expression":
+            return super()._call_arguments(f, node)
+        # The grammar gives the arguments of ``new`` no field name.
+        positional, named = [], {}
+        for argument in (a for child in node.named_children if child.type == "arguments"
+                         for a in child.named_children if a.type == "argument"):
+            label = argument.child_by_field_name("name")
+            if label is not None:
+                named[f.text(label)] = _named(argument)[-1]
+            else:
+                positional.append(_named(argument)[-1])
+        return positional, named
+
+    def param_frames(self, unit, scope, depth):
+        """Ask instead of using defaults or a part of the call sites when the call sites are not all known."""
+        if scope is not None and self._parameters(scope):
+            callers = self.callers().get(unit, [])
+            if (unit in self.unclear or len(callers) > MAX_CALLERS
+                    or callers and (depth >= MAX_CALLER_DEPTH or unit in self._active)
+                    or any(child.type == "variadic_unpacking" for _, call in callers for child in _nodes(call))):
+                raise Unknown
+        return super().param_frames(unit, scope, depth)
+
+    def _property(self, cls, name, static, depth):
+        """Also read a promoted constructor parameter (``private string $host``)."""
+        related = [] if static else self._lineage(cls) + self._subclasses(cls)
+        if name in self.outside and self._exposed(related, name):
+            raise Unknown  # other code can replace the constructor argument
+        promoted = []
+        for cf, method in filter(None, map(self._constructor, related)):
+            parameters = method.child_by_field_name("parameters")
+            for parameter in parameters.named_children if parameters is not None else []:
+                found = parameter.child_by_field_name("name")
+                if parameter.type == "property_promotion_parameter" and found is not None \
+                        and cf.text(found).lstrip("$") == name:
+                    promoted.append((cf, method))
+        if not promoted:
+            return super()._property(cls, name, static, depth)
+        for cf, cnode, _ in related:
+            if any(node.type in WRITE_NODES and self._is_property(cf, node.child_by_field_name("left"), name, False)
+                   for node in _nodes(cnode)):
+                raise Unknown
+        return self._guarded(("promoted", cls.lower(), name), lambda: _union([
+            self._parameter(cf, method, name) for cf, method in promoted]))
+
+    def _exposed(self, related: list, name: str) -> bool:
+        """True when a constructor argument fills the property and code outside the class can write it."""
+        filled = False
+        for f, cnode, _ in related:
+            for node in _nodes(cnode):
+                if node.type in {"property_declaration", "property_promotion_parameter"} \
+                        and any(f.text(child).lstrip("$") == name for child in _nodes(node)
+                                if child.type == "variable_name") \
+                        and any(child.type == "visibility_modifier" and f.text(child).lower() != "public"
+                                for child in node.named_children):
+                    return False
+            found = self._constructor((f, cnode, None))
+            if not found:
+                continue
+            parameters = {parameter for parameter, _ in self._parameters(found[1])}
+            for node in _nodes(found[1]):
+                if node.type == "property_promotion_parameter":
+                    filled = filled or f.text(node.child_by_field_name("name")).lstrip("$") == name
+                elif node.type == "assignment_expression" \
+                        and self._is_property(f, node.child_by_field_name("left"), name, False):
+                    filled = filled or any(child.type == "variable_name" and f.text(child).lstrip("$") in parameters
+                                           for child in _nodes(node.child_by_field_name("right")))
+        return filled
+
+    def _parameter(self, f, method, name) -> tuple:
+        """The values that all call sites give to one parameter."""
+        unit = (f.path, f.by_span.get((method.start_byte, method.end_byte)))
+        values = [frame.get(name)[0] for frame in self.param_frames(unit, method, 0)]
+        if not all(isinstance(value, (str, int, Arr, type(None))) for value in values):
+            raise Unknown
+        return _union([(value,) for value in values])
 
     def eval(self, f, node, frame, scope, depth):
         # `getenv('X') ?: 'fallback'` and `??`: the sandbox does not need to set X, so use the fallback.
@@ -505,17 +797,48 @@ class _Values(Evaluator):
             value for df, right in own for value in self.eval(df, right, Frame(), None, depth + 1))))
 
     def _variable(self, f, node, frame, scope, depth):
+        name = f.text(node).lstrip("$")
+        if scope is not None and scope.type == "method_declaration" and not frame.get(name)[1] \
+                and f.text(scope.child_by_field_name("name")).lower() == "__construct" \
+                and any(item[0] == name for item in self._parameters(scope)):
+            # `$this->host = $host;` is read without a calling context: take the values of all call sites.
+            unit = self.unit_of(f, node)[0]
+            return _union([self._variable(f, node, Frame(bound.values, late_static=frame.late_static), scope, depth)
+                           for bound in self.param_frames(unit, scope, 0)])
+        values = self._plain_variable(f, node, frame, scope, depth)
+        # An array that element assignments change is not the array that the code wrote.
+        if any(isinstance(value, Arr) for value in values) and self._visible(self.elements, f, scope, name):
+            raise Unknown
+        return values
+
+    def _plain_variable(self, f, node, frame, scope, depth):
         try:
             return super()._variable(f, node, frame, scope, depth)
         except Unknown:
             name = f.text(node).lstrip("$")
             parameter = scope is not None and any(item[0] == name for item in self._parameters(scope))
-            if parameter or any(self._assignments_of(f, scope, name)) or name not in self.shared:
+            top = [(df, write) for df, write, wscope in self.whole.get(name, []) if wscope is None]
+            direct = [(df, write) for df, write in top
+                      if write.parent.type == "expression_statement" and write.parent.parent.type == "program"]
+            if parameter or any(self._assignments_of(f, scope, name)) or not direct:
                 raise
-            # Assignments that disagree give several values, which `settings` does not accept.
-            return self._guarded(("shared", name), lambda: tuple(dict.fromkeys(
-                value for df, right in self.shared[name]
-                for value in self.eval(df, right, Frame(), None, depth + 1))))
+            return self._guarded(("shared", name), lambda: self._shared(top, direct, depth))
+
+    def _shared(self, top, direct, depth) -> tuple:
+        """Assignments that disagree give several values, which `settings` does not accept."""
+        values = [value for df, write in direct
+                  for value in self.eval(df, write.child_by_field_name("right"), Frame(), None, depth + 1)]
+        # A branch can replace the value. In a file without a direct assignment, a branch value that cannot be
+        # read is ignored: unrelated pages assign request data to the same name.
+        files = {df.path for df, _ in direct}
+        for df, write in top:
+            if (df, write) not in direct:
+                try:
+                    values += self.eval(df, write.child_by_field_name("right"), Frame(), None, depth + 1)
+                except Unknown:
+                    if df.path in files:
+                        raise
+        return tuple(dict.fromkeys(values))
 
     def settings(self, f, node, call) -> tuple:
         """("value", v), ("env", names), ("many", None) or ("unknown", None) for one argument."""
@@ -598,6 +921,30 @@ def _call_settings(values: _Values, f, node, name: str, fields: tuple) -> dict:
     return found
 
 
+def _builders(sources: dict, paths: set) -> set:
+    """Files that declare or create a class of a connecting file: they fill its constructor arguments."""
+    declarations = {path: re.findall(rb"\bclass\s+(\w+)(?:\s+extends\s+[\\]?(?:\w+\\)*(\w+))?", data, re.I)
+                    for path, data in sources.items()}
+    names = {name.lower() for path in paths for pair in declarations[path] for name in pair if name}
+    if not names:
+        return set()
+    related = defaultdict(set)
+    for pairs in declarations.values():
+        for child, parent in pairs:
+            if parent:
+                related[child.lower()].add(parent.lower())
+                related[parent.lower()].add(child.lower())
+    pending = list(names)
+    while pending:
+        for name in related[pending.pop()] - names:
+            names.add(name)
+            pending.append(name)
+    creates = re.compile(rb"\bnew\s+(?:\\|\w+\\)*(?:" + b"|".join(sorted(names)) + rb")\b|\bnew\s+\$\w+\s*\(\s*[^\s)]",
+                         re.I)
+    return {path for path, data in sources.items()
+            if creates.search(data) or any(child.lower() in names for child, _ in declarations[path])}
+
+
 def _connection(code: _Code, api: str | None) -> dict:
     result = {"state": "none", "values": {}, "env": {}, "reason": "", "locations": []}
     if not code.connects:
@@ -605,14 +952,19 @@ def _connection(code: _Code, api: str | None) -> dict:
             result.update(state="ask", reason="No database connection call was found in the application's code.")
         return result
     paths = {path for path, _, _ in code.connects}
-    variables = {name for path in paths for name in re.findall(rb"\$(\w+)", code.sources[path])}
-    needed = re.compile(rb"\bdefine\s*\(|\bconst\s|\$(?:" + b"|".join(sorted(variables) or [b"\\0"])
-                        + rb")\b\s*(?:\[[^\]\n]*\]\s*)*=(?!=)", re.I)
-    # Callers fill the parameters of a function that connects.
-    functions = {name for path in paths for name in re.findall(rb"function\s+&?\s*(\w+)", code.sources[path])}
+    seeds = paths | _builders(code.sources, paths)
+    variables = {name for path in seeds for name in re.findall(rb"\$(\w+)", code.sources[path])} | {b"GLOBALS"}
+    # An assignment to a variable or to its element. No bracket is scanned twice, so the search stays linear.
+    # Also a write to a property, and a by-reference parameter that can change an array.
+    properties = variables | {name for path in seeds for name in re.findall(rb"->\s*(\w+)", code.sources[path])}
+    needed = re.compile(rb"\bdefine\s*\(|\bconst\s|&\s*\$|\$(?:" + b"|".join(sorted(variables))
+                        + rb")\b\s*(?:\[[^\[\]\n]*(?:\[[^\[\]\n]*\][^\[\]\n]*)?\]\s*)*(?:\?\?|[.+*/-])?=(?!=)"
+                        + rb"|->\s*(?:" + b"|".join(sorted(properties)) + rb")\b\s*(?:\?\?|[.+*/-])?=(?!=)", re.I)
+    # Callers fill the parameters of a function that connects or that creates the connecting class.
+    functions = {name for path in seeds for name in re.findall(rb"function\s+&?\s*(\w+)", code.sources[path])}
     called = re.compile(rb"\b(?:" + b"|".join(sorted(functions) or [b"\\0"]) + rb")\s*\(", re.I)
     project = _Project([(path, data) for path, data in code.sources.items()
-                        if path in paths or needed.search(data) or called.search(data)])
+                        if path in seeds or needed.search(data) or called.search(data)])
     values = _Values(project)
     seen = defaultdict(list)  # setting -> (kind, value, "path:line")
     locations = []

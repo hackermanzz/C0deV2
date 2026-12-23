@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import re
 import tarfile
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ import zipfile
 from pathlib import Path
 
 from codevisor.sandbox import confirm_environment as ce
+from codevisor.sandbox import confirm_protocol as cp
 from codevisor.sandbox import confirm_sandbox as cs
 from codevisor.sandbox import confirm_standalone as st
 from codevisor.sandbox import connect_confirm as cc
@@ -54,7 +56,7 @@ def request(data, **over):
 class Docker:
     """A fake Docker CLI that answers what a successful start needs and records each call with its input."""
 
-    def __init__(self, fail_on=None, kept=(), tables="1", log_state="1\t" + cs.DB_LOG + "\tFILE",
+    def __init__(self, fail_on=None, kept=(), tables="1", log_state="1\t" + cs.DB_LOG + "\tFILE\t0",
                  import_result=(0, b"", b"")):
         self.calls, self.fail_on, self.kept = [], fail_on, kept
         self.tables, self.log_state, self.import_result = tables, log_state, import_result
@@ -65,7 +67,7 @@ class Docker:
             return 1, b"", b"boom"
         if args[0] == "ps":
             if args[3].startswith("label=codevisor.confirm.keep"):
-                return 0, "".join("c%d %s\n" % (n, run) for n, run in enumerate(self.kept)).encode(), b""
+                return 0, "".join("cvm-%s-relay %s\n" % (run[:8], run) for run in self.kept).encode(), b""
             return 0, b"c1\n", b""
         if args[:2] in (["network", "ls"], ["volume", "ls"]):
             return 0, b"x1\n", b""
@@ -203,6 +205,9 @@ class SandboxTests(unittest.TestCase):
         self.assertIn("cvm-aaaaaaaa-db", args)
         self.assertIn(str(st.IMPORT_SECONDS), args)
         self.assertIn("--database=shop$_db", args)
+        self.assertIn("--init-command=SET SESSION sql_log_off=1", args[args.index(str(st.IMPORT_SECONDS)):])
+        self.assertIn('"$@"', script)
+        self.assertEqual(sum("--init-command" in " ".join(call[0]) for call in docker.calls), 1)
         self.assertEqual(data, SQL)
         self.assertGreater(timeout, st.IMPORT_SECONDS)
 
@@ -236,11 +241,16 @@ class SandboxTests(unittest.TestCase):
         self.assertIn("another database", str(caught.exception))
         with box(Docker(tables="0"), sql=b"INSERT INTO a VALUES (1);"):
             pass
-        for state in ("0\t" + cs.DB_LOG + "\tFILE", "1\t/tmp/x.log\tFILE", "1\t" + cs.DB_LOG + "\tNONE"):
+        for state in ("0\t" + cs.DB_LOG + "\tFILE\t0", "1\t/tmp/x.log\tFILE\t0", "1\t" + cs.DB_LOG + "\tNONE\t0",
+                      "1\t" + cs.DB_LOG + "\tFILE\t1"):
             with self.assertRaises(cs.SandboxError) as caught:
                 with box(Docker(log_state=state)):
                     pass
             self.assertEqual(caught.exception.reason, "sandbox_failed", state)
+        docker = Docker()
+        with box(docker):
+            pass
+        self.assertTrue([data for _, data, _ in docker.calls if data and b"@@global.sql_log_off" in data])
 
     def test_accounts_are_quoted_and_passwords_stay_out_of_arguments(self):
         docker = Docker()
@@ -327,6 +337,137 @@ class SandboxTests(unittest.TestCase):
             self.assertEqual(docker.removed(), [True] * 3, name)
 
 
+def schema_check(*sql, repair=False):
+    return {"statements": [{"path": "Shop/public/a.php", "line": at + 1, "sql": text, "reason": None}
+                           for at, text in enumerate(sql)], "creates": [], "omitted": 0, "repair": repair}
+
+
+def dehex(data):
+    """The statements inside the harness's `EXECUTE IMMEDIATE CONVERT(X'..')` lines."""
+    return [bytes.fromhex(text).decode() for text in re.findall(r"CONVERT\(X'([0-9a-f]*)'", (data or b"").decode())]
+
+
+class CheckDocker(Docker):
+    """Also answers the schema check. `missing` maps an SQL text to the errors of EXPLAIN, one for each round."""
+
+    def __init__(self, missing=None, marker=True, **kw):
+        super().__init__(**kw)
+        self.missing, self.marker = {key: list(value) for key, value in (missing or {}).items()}, marker
+
+    def __call__(self, args, input=None, timeout=60):
+        code, out, err = super().__call__(args, input, timeout)
+        if code == 0 and args[0] == "exec" and st.CHECK_SCRIPT in args:
+            errors = []
+            for at, sql in enumerate(dehex(input)):
+                if self.missing.get(sql.removeprefix("EXPLAIN ")):
+                    number, text = self.missing[sql.removeprefix("EXPLAIN ")].pop(0)
+                    copy = next(arg for arg in args if arg.startswith("--database="))[11:]
+                    errors.append("ERROR %d (42S02) at line %d: %s" % (number, at + 1, text.replace("COPY", copy)))
+            return 0, (args[args.index(st.CHECK_SCRIPT) + 3] + "\n").encode() if self.marker else b"", \
+                "\n".join(errors).encode()
+        if code == 0 and input and b"'collation'" in input:
+            rows = [("collation", "utf8mb4_general_ci"), ("table", "items"), ("view", "seen"),
+                    ("column " + "items".encode().hex(), "id"), ("column " + "seen".encode().hex(), "label")]
+            return 0, "".join("%s\t%s\n" % (kind, text.encode().hex()) for kind, text in rows).encode(), b""
+        return code, out, err
+
+
+class SchemaTests(unittest.TestCase):
+    INSERT = "INSERT INTO cart(a) VALUES (1)"
+    MISSING = {INSERT: [(1146, "Table 'COPY.cart' doesn't exist"), (1054, "Unknown column 'a' in 'INSERT INTO'")]}
+
+    def run_box(self, docker, *sql, repair=False):
+        live = st.StandaloneSandbox(RUN_ID, app_image="app", db_image="db", runner_image="rn", app=plan(), files=b"t",
+                                    sql=SQL, runner=docker, sleep=lambda s: None, keep=True,
+                                    schema_check=schema_check(*(sql or (self.INSERT,)), repair=repair))
+        with live:
+            pass
+        return live
+
+    def changes(self, docker):
+        """The statements that change a table, with the random name of the copy as COPY."""
+        text = [sql for _, data, _ in docker.calls for sql in dehex(data) if not sql.startswith("EXPLAIN")]
+        return [re.sub(r"cvm_check_[0-9a-f]{8}", "COPY", sql) for sql in text]
+
+    ADDED = ["CREATE TABLE `%s`.`cart` (`id` INT NOT NULL AUTO_INCREMENT PRIMARY KEY)",
+             "ALTER TABLE `%s`.`cart` ADD COLUMN `a` TEXT NULL"]
+    COPIED = ["CREATE DATABASE `COPY` COLLATE utf8mb4_general_ci", "CREATE TABLE `COPY`.`items` LIKE `shop$_db`.`items`",
+              "CREATE TABLE `COPY`.`seen` (`label` TEXT NULL)"]
+
+    def test_supplied_database_is_not_changed(self):
+        docker = CheckDocker(self.MISSING)
+        live = self.run_box(docker)
+        self.assertEqual([(item["table"], item["column"]) for item in live.schema["additions"]],
+                         [("cart", None), ("cart", "a")])
+        self.assertEqual((live.schema["complete"], live.schema["repaired"]), (True, False))
+        self.assertEqual(self.changes(docker), self.COPIED + [sql % "COPY" for sql in self.ADDED])
+        cp.validate_schema_report(live.schema)
+
+    def test_repair_makes_only_the_listed_additions(self):  # B-6
+        docker = CheckDocker(self.MISSING)
+        live = self.run_box(docker, repair=True)
+        self.assertTrue(live.schema["repaired"])
+        self.assertEqual(self.changes(docker)[5:], [sql % "shop$_db" for sql in self.ADDED])
+        self.assertIn("schema repair: added table cart\nschema repair: added column cart.a", live.setup_log())
+        live = self.run_box(CheckDocker(), repair=True)
+        self.assertFalse(live.schema["repaired"])
+
+    def test_check_is_confined(self):  # B-8 and B-9
+        docker = CheckDocker(self.MISSING)
+        self.run_box(docker, "SELECT `a'; DROP TABLE items; -- `")
+        sent = [(args, data) for args, data, _ in docker.calls if st.CHECK_SCRIPT in args]
+        self.assertEqual(len(sent), 1)
+        args, data = sent[0]
+        user = next(arg for arg in args if arg.startswith("--user="))[7:]
+        self.assertTrue(user.startswith("cvm_check_"))
+        self.assertRegex(next(arg for arg in args if arg.startswith("--database=")), "^--database=cvm_check_")
+        self.assertIn("--init-command=SET SESSION max_statement_time=2", args)
+        self.assertNotIn(b"DROP", data)
+        self.assertEqual(data.count(b";"), 2)
+        text = b"\n".join(data for _, data, _ in docker.calls if data and b"GRANT" in data).decode()
+        grants = [line for line in text.splitlines() if user in line and line.startswith("GRANT")]
+        self.assertEqual(len(grants), 1)
+        self.assertRegex(grants[0], r"^GRANT SELECT, INSERT, UPDATE, DELETE ON `cvm\\_check\\_\w+`\.\* TO ")
+        everything = [data.decode("utf-8", "replace") for _, data, _ in docker.calls if data]
+        off = next(at for at, data in enumerate(everything) if "general_log=0" in data)
+        on = next(at for at, data in enumerate(everything) if "general_log=1" in data)
+        explain = next(at for at, data in enumerate(everything) if data.encode() == args_data(docker))
+        self.assertTrue(off < explain < on)
+        self.assertIn("DROP USER IF EXISTS `%s`" % user, everything[on])
+        self.assertIn("DROP DATABASE IF EXISTS `cvm_check_", everything[on])
+        self.assertIn("@@global.general_log", everything[on + 1])
+
+    def test_failed_check_does_not_stop_a_normal_start(self):
+        for docker in (CheckDocker(marker=False), CheckDocker(fail_on=lambda args, data: bool(data) and b"'collation'" in data)):
+            live = self.run_box(docker)
+            self.assertEqual((live.schema["complete"], live.schema["not_checked"]), (False, 1))
+            self.assertIn("schema check failed", live.schema["reason"])
+            self.assertTrue([1 for _, data, _ in docker.calls if data and b"general_log=1" in data])
+            cp.validate_schema_report(live.schema)
+
+    def test_failed_repair_stops_the_start(self):
+        alter = lambda args, data: any("ALTER TABLE `shop$_db`" in sql for sql in dehex(data))
+        for docker in (CheckDocker(marker=False), CheckDocker(self.MISSING, fail_on=alter)):
+            with self.assertRaises(cs.SandboxError) as caught:
+                self.run_box(docker, repair=True)
+            self.assertEqual(caught.exception.reason, "schema_repair_failed")
+            self.assertEqual(docker.removed(), [True] * 3)
+
+    def test_query_log_that_stays_off_stops_the_start(self):
+        class Off(CheckDocker):
+            def __call__(self, args, input=None, timeout=60):
+                if input and b"general_log=1" in input:
+                    self.log_state = "0\t" + cs.DB_LOG + "\tFILE\t0"
+                return super().__call__(args, input, timeout)
+        with self.assertRaises(cs.SandboxError) as caught:
+            self.run_box(Off())
+        self.assertIn("did not start again", str(caught.exception))
+
+
+def args_data(docker):
+    return next(data for args, data, _ in docker.calls if st.CHECK_SCRIPT in args)
+
+
 class SiteFilesTests(unittest.TestCase):
     def files(self, members, **over):
         with tarfile.open(fileobj=io.BytesIO(st.site_files(members, plan(**over)))) as tar:
@@ -346,7 +487,21 @@ class SiteFilesTests(unittest.TestCase):
 
     def test_url_path_and_siblings(self):
         self.assertEqual(sorted(self.files(self.MEMBERS, url_path="shop", siblings=True)),
-                         ["html/shop/in/x y.php", "html/shop/index.php", "inc/db.php", "publicity.txt"])
+                         ["html/html/no.php", "html/inc/db.php", "html/publicity.txt", "html/shop/in/x y.php",
+                          "html/shop/index.php"])
+
+    def test_siblings_of_a_url_path_are_reached_by_dot_dot(self):
+        members = {ROOT + "/index.php": b"a", "Shop/inc/db.php": b"c", "Shop/html/h.php": b"d",
+                   "Shop/shop/index.php": b"evil", "Shop/shop": b"evil", "Shop/shopping.php": b"s",
+                   "Other/o.php": b"e"}
+        self.assertEqual(self.files(members, url_path="shop", siblings=True),
+                         {"html/shop/index.php": b"a", "html/inc/db.php": b"c", "html/html/h.php": b"d",
+                          "html/shopping.php": b"s"})
+        self.assertEqual(self.files(members, url_path="shop"), {"html/shop/index.php": b"a"})
+        # Without a URL folder the siblings stay above the served folder, and `html` is dropped.
+        self.assertEqual(self.files(members, siblings=True),
+                         {"html/index.php": b"a", "inc/db.php": b"c", "shop/index.php": b"evil", "shop": b"evil",
+                          "shopping.php": b"s"})
 
     def test_archive_without_a_web_root_folder(self):
         self.assertEqual(sorted(self.files({"index.php": b"1", "__MACOSX/a": b"2"}, web_root="", siblings=True)),
@@ -402,6 +557,62 @@ class StartTests(unittest.TestCase):
         everything = json.dumps(result) + "".join(files.values())
         self.assertNotIn("pa'ss", everything)
         self.assertNotIn(json.dumps(PASSWORD)[1:-1], everything)
+
+    def index(self):
+        return json.loads(Path(self.tmp.name, "confirmations", REVISION, "index.json").read_text())
+
+    def test_starts_are_listed_in_the_run_index(self):
+        old = {"finding": "F1", "run": "confirmations/x", "run_id": "c" * 32, "result": "confirmed",
+               "reason": "oracle_observed", "time": "20260101T000000Z"}
+        path = Path(self.tmp.name, "confirmations", REVISION, "index.json")
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"schema": 1, "revision": REVISION, "runs": [old]}))
+        opened, _ = self.start()
+        self.start(docker=Docker(import_result=(1, b"", b"ERROR 1064")))
+        index = self.index()
+        self.assertEqual((index["schema"], index["revision"], index["runs"][0]), (1, REVISION, old))
+        entries = index["runs"][1:]
+        self.assertEqual([set(entry) for entry in entries], [set(old)] * 2)
+        self.assertEqual([(e["finding"], e["run_id"], e["result"], e["reason"]) for e in entries],
+                         [("site", RUN_ID, "open", None), ("site", RUN_ID, "failed", "sql_import_failed")])
+        self.assertEqual(entries[0]["run"], opened["evidence_path"])
+
+    def test_unusable_sandbox_details_are_not_listed_as_open(self):
+        docker = Docker()
+
+        class Unusable(st.StandaloneSandbox):
+            def open_for_owner(self, probe=None):
+                return dict(super().open_for_owner(probe), url="http://evil.example/")
+        data = archive()
+        helper = cc.Helper(root=self.tmp.name, fetch=lambda r: data, runner=docker, prepare_app=lambda php: ENV,
+                           standalone_factory=Unusable)
+        result = helper.start(request(data))
+        validate_start_result(result, RUN_ID)
+        self.assertEqual((result["state"], result["reason"]), ("failed", "invalid_response"))
+        self.assertEqual(docker.removed(), [True] * 3)
+        self.assertEqual([(e["result"], e["reason"]) for e in self.index()["runs"]], [("failed", "invalid_response")])
+        folder = Path(self.tmp.name, *self.index()["runs"][0]["run"].split("/"))
+        self.assertEqual(json.loads((folder / "summary.json").read_text())["state"], "failed")
+
+    def test_evidence_that_cannot_be_written_does_not_break_the_start(self):
+        for method in ("write", "update_index"):
+            def fail(*args, method=method):
+                raise OSError("full")
+            original = getattr(cc.Evidence, method)
+            setattr(cc.Evidence, method, fail)
+            try:
+                result, _ = self.start()
+            finally:
+                setattr(cc.Evidence, method, original)
+            self.assertEqual((result["state"], result["evidence_path"]), ("open", None), method)
+
+    def test_schema_report_reaches_the_answer_and_the_evidence(self):
+        result, _ = self.start(docker=CheckDocker(SchemaTests.MISSING),
+                               schema_check=schema_check(SchemaTests.INSERT, repair=True))
+        self.assertEqual((result["state"], result["schema"]["repaired"]), ("open", True))
+        self.assertEqual(json.loads(self.evidence(result)["schema.json"]), result["schema"])
+        result, _ = self.start()
+        self.assertNotIn("schema", result)
 
     def test_no_sql_file(self):
         result, _ = self.start(app=plan(sql_file=None))
@@ -497,6 +708,8 @@ class StartTests(unittest.TestCase):
 class FixtureTests(unittest.TestCase):
     def test_fixtures_connect_to_both_host_names(self):
         folder = Path(__file__).parent / "fixtures" / "standalone"
+        gaps = folder / "schema-gaps"
+        self.assertNotIn("CREATE TABLE `basket`", (gaps / "database.sql").read_text())
         for name, host in (("connect-localhost", "localhost"), ("connect-loopback", "127.0.0.1")):
             self.assertIn("define('DB_HOST', '%s')" % host, (folder / name / "config.php").read_text())
             self.assertIn("$_GET", (folder / name / "index.php").read_text())

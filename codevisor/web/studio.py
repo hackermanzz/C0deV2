@@ -5,7 +5,8 @@ import re
 from hashlib import sha256
 
 from codevisor.analysis.taint_engine import function_id
-from codevisor.sandbox.confirm_protocol import PLACEHOLDER, SANDBOX_URL, SITE_PATH
+from codevisor.sandbox.confirm_protocol import (PLACEHOLDER, SANDBOX_URL, SITE_PATH, schema_label,
+                                                validate_schema_report, validate_schema_use)
 
 RADIUS = 10
 LINE_BYTES = 720
@@ -187,8 +188,10 @@ def confirm_environment(environment):
     return rows
 
 
-def confirm_sandbox_view(record, closed):
-    """The kept sandbox of one finding's latest test: {"state": "open"|"ended"|"not_kept", ...} or None."""
+def confirm_sandbox_view(record, closed, running=True):
+    """The kept sandbox of one finding's latest test: {"state": "open"|"stopped"|"ended"|"not_kept", ...} or None.
+
+    `running` False means that its containers are stopped. None (not known) counts as open."""
     sandbox = (record or {}).get("sandbox") if isinstance(record, dict) else None
     if not isinstance(sandbox, dict):
         return None
@@ -204,10 +207,31 @@ def confirm_sandbox_view(record, closed):
         # A standalone application: its folder below the address, and no WordPress links or accounts.
         if path and not SITE_PATH.fullmatch(path):
             return None
+    if running is False:
+        # No address and no accounts: nothing answers there.
+        return {"state": "stopped"}
+    if isinstance(path, str):
         return {"state": "open", "url": url + path, "admin": None, "login": None, "logins": []}
     logins = [item for item in sandbox.get("logins") or [] if isinstance(item, dict)
               and all(isinstance(item.get(key), str) for key in ("role", "user", "password"))]
     return {"state": "open", "url": url, "admin": url + "wp-admin/", "login": url + "wp-login.php", "logins": logins}
+
+
+def _places(item):
+    return ["%s:%d" % (place["path"], place["line"]) for place in item["at"]]
+
+
+def schema_use_view(holder, result):
+    """The database that one test used, or None. `holder` is a finding record or a transcript.
+
+    "label" is None when the result has no database label."""
+    try:
+        schema = validate_schema_use(holder.get("schema") if isinstance(holder, dict) else None)
+    except (ValueError, TypeError):
+        return None
+    additions = [{"name": item["table"] if item["column"] is None else "%s.%s" % (item["table"], item["column"]),
+                  "column": item["column"] is not None, "places": _places(item)} for item in schema["additions"]]
+    return {"label": schema_label(result, schema), "additions": additions, "guessed_type": schema["guessed_type"]}
 
 
 def _pretty(value, limit=200_000):
@@ -253,6 +277,7 @@ def confirm_attempts_view(entry):
                                     "image": isinstance(shot.get("file"), str) and bool(item.get("evidence_path"))})
         shown.append({
             "attempt": item.get("attempt"), "result": item.get("result"), "reason": item.get("reason"),
+            "schema": schema_use_view(transcript, item.get("result")),
             "detail": str(item.get("detail") or "")[:500], "model": item.get("model"), "ran": bool(item.get("run_id")),
             "spec": _pretty(transcript["spec"]) if "spec" in transcript else None,
             "values_text": _pretty(transcript["values"]) if transcript.get("values") else None,
@@ -306,6 +331,8 @@ SITE_START_TEXT = {
     "unusable_archive": "The upload cannot be used. It has unsafe names or too many files.",
     "digest_mismatch": "The kept upload no longer matches the one that was analysed.",
     "sql_import_failed": "The database did not import the SQL file.",
+    "schema_repair_failed": "The sandbox could not add the missing tables and columns. You can start with the "
+                            "database as supplied.",
     "too_many_sandboxes": "Too many sandboxes are open. End one, then start again.",
     "sandbox_failed": "The sandbox could not be set up or run. Try again.",
     "timeout": "The start took too long and was stopped. Try again.",
@@ -329,7 +356,46 @@ def site_signature(site, active):
     return sha256(value.encode("utf-8")).hexdigest()[:16]
 
 
-def site_view(record, kind, plan, problems, site, active, connected, closed):
+def schema_report(site):
+    """The valid schema report of a site record, or None. Older records have none."""
+    try:
+        return validate_schema_report((site or {}).get("schema_report"))
+    except (ValueError, TypeError):
+        return None
+
+
+def _count(number, word):
+    return "%d %s%s" % (number, word, "" if number == 1 else "s")
+
+
+def site_schema_view(report):
+    """The schema report for the project panel: a summary sentence and the additions grouped by table."""
+    if report is None:
+        return None
+    tables = {}
+    for item in report["additions"]:
+        table = tables.setdefault(item["table"], {"name": item["table"], "new": False, "places": [], "columns": []})
+        if item["column"] is None:
+            table.update(new=True, places=_places(item))
+        else:
+            table["columns"].append({"name": item["column"], "places": _places(item)})
+    counts = "%s and %s" % (_count(sum(table["new"] for table in tables.values()), "table"),
+                            _count(sum(len(table["columns"]) for table in tables.values()), "column"))
+    if report["repaired"]:
+        summary = "Repaired database. The sandbox added %s that the supplied database does not have. " \
+                  "The types are guesses (nullable text)." % counts
+    elif tables:
+        summary = "Database as supplied. The code uses %s that the database does not have." % counts
+    elif not report["complete"]:
+        summary = "The check found no missing table or column, but it is not complete."
+    elif report["checked"]:
+        summary = "The database has every table and column that the checked statements use."
+    else:
+        summary = "The check found no statement to compare with the database."
+    return {**report, "summary": summary, "tables": list(tables.values())}
+
+
+def site_view(record, kind, plan, problems, site, active, connected, closed, running=True):
     """The project panel of the findings view. The database password never leaves this function."""
     detected, app = record.get("detected") or {}, record.get("app") or {}
     connection, sql = app.get("connection") or {}, app.get("sql") or {}
@@ -363,13 +429,19 @@ def site_view(record, kind, plan, problems, site, active, connected, closed):
         "A start is already queued or running." if active else \
         "Waiting for the sandbox. Check that the Docker sandbox service is running." if not connected else ""
     # A queued, running or failed start keeps the earlier sandbox until the service removes it.
-    opened = confirm_sandbox_view(site, closed)
+    opened = confirm_sandbox_view(site, closed, running)
+    report = schema_report(site)
     if opened and opened["state"] == "open":
+        opened["repaired"] = site["sandbox"].get("repaired") is True
         environment = site.get("environment") or {} if state == "open" else {}
         opened["rows"] = [(label, str(environment[key])[:300] or "empty") for key, label in (
             ("php", "PHP"), ("mariadb", "MariaDB"), ("sql_mode", "SQL mode"), ("sql_file", "SQL file"))
             if environment.get(key) is not None]
-    else:
+        # The report of a later start does not describe an earlier sandbox that is still open.
+        if state == "open" and report:
+            opened["rows"].append(("Database", "repaired: " + _count(len(report["additions"]), "addition")
+                                   if report["repaired"] else "as supplied"))
+    elif not opened or opened["state"] != "stopped":
         opened = None
     return {"type": kind, "type_label": PROJECT_TYPES.get(kind, "Not supported"),
             "choice": record.get("choice") or "automatic", "plugin": detected.get("type") == "wordpress_plugin",
@@ -380,7 +452,8 @@ def site_view(record, kind, plan, problems, site, active, connected, closed):
                 ("host", "localhost"), ("port", 3306), ("user", ""), ("name", ""))},
             "sql_file": sql_file, "sql_reason": sql.get("reason") if sql.get("state") != "found" else "",
             "sql_candidates": sql.get("candidates") or [], "disabled": reason,
-            "state": state, "opened": opened, "start_text": SITE_START_TEXT.get((site or {}).get("reason"), ""),
+            "state": state, "opened": opened, "schema": site_schema_view(report),
+            "start_text": SITE_START_TEXT.get((site or {}).get("reason"), ""),
             "detail": str((site or {}).get("detail") or "")[:500],
             "setup_log": str((site or {}).get("setup_log") or "")}
 

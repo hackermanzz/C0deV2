@@ -14,6 +14,7 @@ from codevisor.review.claude_link import (ADDRESSES as CLAUDE_ADDRESSES, parse_s
                          validate_spec_request)
 from codevisor.sandbox.confirm_link import HELPER as CONFIRM_HELPER, send_request as send_confirm_request
 from codevisor.sandbox.confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_TIMEOUT, QUERY_SEARCH_LIMIT, RUN_ID, SPEC_TIMEOUT,
+                              START_MAX_REQUEST,
                               validate_result, validate_run_request, validate_start_request,
                               validate_start_result)
 from codevisor.review.codex_link import send_request
@@ -195,12 +196,12 @@ class ReviewHandler(BaseHTTPRequestHandler):
             slot.release()
         self.reply(200, result)
 
-    def do_confirm(self, kind, validate_request, validate_reply):
+    def do_confirm(self, kind, validate_request, validate_reply, max_request=CONFIRM_MAX_REQUEST):
         """One sandbox test ("run") or application start ("start"): validated request in, validated result out."""
         try:
             self.request.settimeout(CONFIRM_TIMEOUT + 30)
             size = int(self.headers.get("Content-Length", "0"))
-            if not 1 <= size <= CONFIRM_MAX_REQUEST:
+            if not 1 <= size <= max_request:
                 raise ValueError("Invalid request size")
             body = json.loads(self.rfile.read(size))
             if validate_request(body) is not None:
@@ -291,18 +292,48 @@ class ReviewHandler(BaseHTTPRequestHandler):
             return
         self.reply(200, result)
 
+    def do_confirm_state(self):
+        """Whether a kept sandbox's containers run: 200 {"running": true|false|null}; 404 with no helper.
+        Read-only, so it does not wait for a running test."""
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 1 <= size <= 256:
+                raise ValueError("Invalid request size")
+            body = json.loads(self.rfile.read(size))
+            if not isinstance(body, dict) or body.keys() != {"run_id"} or not isinstance(body["run_id"], str) \
+                    or not RUN_ID.fullmatch(body["run_id"]):
+                raise ValueError("Invalid state request")
+        except (OSError, ValueError, RecursionError):
+            self.reply(400, {})
+            return
+        if not confirm_connected():
+            self.reply(404, {})
+            return
+        try:
+            result = send_confirm_request({"kind": "state", "run_id": body["run_id"]}, timeout=10)
+            if not (isinstance(result, dict) and result.keys() == {"running"}
+                    and (result["running"] is None or isinstance(result["running"], bool))):
+                raise ValueError("Malformed state reply")
+        except (OSError, HTTPException, ValueError, KeyError, TypeError, RecursionError):
+            self.reply(502, {})
+            return
+        self.reply(200, result)
+
     def do_POST(self):
         if self.path == "/confirm/run":
             self.do_confirm("run", validate_run_request, validate_result)
             return
         if self.path == "/confirm/start":
-            self.do_confirm("start", validate_start_request, validate_start_result)
+            self.do_confirm("start", validate_start_request, validate_start_result, START_MAX_REQUEST)
             return
         if self.path == "/confirm/close":
             self.do_confirm_close()
             return
         if self.path == "/confirm/query-log":
             self.do_confirm_query_log()
+            return
+        if self.path == "/confirm/state":
+            self.do_confirm_state()
             return
         if self.path.startswith("/spec/"):
             self.do_model("/spec/", "request", validate_spec_request, TRIAGE_MAX_REQUEST, SPEC_TIMEOUT,

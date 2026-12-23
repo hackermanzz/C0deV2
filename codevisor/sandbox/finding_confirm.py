@@ -135,6 +135,9 @@ class _Run:
     def record_transcript(self, ident, attempt, run_id, model, outcome):
         """Save what this attempt ran (plan, scripts, payloads, requests) for the owner to check."""
         transcript = outcome.get("transcript")
+        if isinstance(transcript, dict) and outcome.get("schema"):
+            # The database that the result applies to stays with what the attempt used.
+            transcript = {**transcript, "schema": outcome["schema"]}
         entry = {"attempt": attempt, "run_id": run_id, "model": model, "result": outcome["result"],
                  "reason": outcome["reason"], "detail": str(outcome.get("rejection") or outcome.get("detail") or "")[:500],
                  "evidence_path": outcome.get("evidence_path"),
@@ -184,7 +187,7 @@ class _Run:
         self.findings[ident] = {"state": state, "result": None, "reason": None, "detail": "", "attempts": 0,
                                 "rejections": [], "spec": None, "environment": None, "observations": [],
                                 "evidence_path": None, "run_id": None, "duration_ms": None,
-                                "sandbox": None,
+                                "sandbox": None, "schema": None,
                                 "model": self.job["model"], "updated": time.time(), **fields}
 
     def finish(self, ident, result, reason, detail="", **fields):
@@ -425,7 +428,7 @@ def _one(run, make, finding, upload, socket_path, provider, model):
         run.finish(ident, outcome["result"], outcome["reason"], outcome["detail"], attempts=attempt,
                    rejections=rejections, spec=spec, environment=outcome["environment"],
                    observations=outcome["observations"], evidence_path=outcome["evidence_path"],
-                   run_id=request["run_id"], model=spec_model, sandbox=sandbox,
+                   run_id=request["run_id"], model=spec_model, sandbox=sandbox, schema=outcome.get("schema"),
                    duration_ms=outcome["duration_ms"] if outcome["duration_ms"] is not None else _elapsed(started))
         return "done"
     run.finish(ident, "not_testable", "spec_rejected", rejections[-1] if rejections else "",
@@ -458,7 +461,8 @@ def _call(socket_path, method, route, body, headers, limit, timeout, busy_wait=0
 
 def _failure(result, reason, detail):
     return {"result": result, "reason": reason, "detail": detail, "environment": None, "observations": [],
-            "evidence_path": None, "duration_ms": None, "transcript": None, "sandbox": None}
+            "evidence_path": None, "duration_ms": None, "transcript": None, "sandbox": None,
+            "schema": None}
 
 
 def _run(socket_path, request):
@@ -485,6 +489,7 @@ def make_result_dict(result):
                                            "evidence_path", "duration_ms")}
     value["transcript"] = result.get("transcript")
     value["sandbox"] = result.get("sandbox")
+    value["schema"] = result.get("schema")
     return value
 
 
@@ -500,6 +505,15 @@ def close_sandbox(socket_path, run_id):
     if status in (0, 404):
         return "unavailable"
     return "failed"
+
+
+def sandbox_running(socket_path, run_id):
+    """Whether a kept sandbox's containers run: True or False, or None when that is not known."""
+    if not socket_path:
+        return None
+    status, payload = _call(socket_path, "POST", "/confirm/state", {"run_id": run_id}, {}, 1024, 10)
+    running = payload.get("running") if status == 200 and isinstance(payload, dict) else None
+    return running if isinstance(running, bool) else None
 
 
 def read_query_log(socket_path, run_id, search):

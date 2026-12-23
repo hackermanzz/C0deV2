@@ -98,6 +98,42 @@ class KeepJob(TestCase):
         self.assertEqual(attempts[1]["result"], "confirmed")
 
 
+class SchemaUse(TestCase):
+    """The database of a test result goes from the sandbox answer to the record and the transcript."""
+
+    setUp = ConfirmJobTests.setUp
+    run_job = ConfirmJobTests.run_job
+    saved = ConfirmJobTests.saved
+    script = KeepJob.script
+
+    SCHEMA = {"database": "repaired", "guessed_type": False,
+              "additions": [{"table": "orders", "column": None, "at": [{"path": "a.php", "line": 3}]}]}
+
+    def test_record_and_transcript_keep_the_database(self):
+        def repaired(run_id):
+            value = result_for(run_id)
+            return {**value, "schema": self.SCHEMA, "transcript": TRANSCRIPT}
+
+        self.script([repaired])
+        self.run_job([self.ids[0]])
+        self.assertEqual(self.saved()["findings"][self.ids[0]]["schema"], self.SCHEMA)
+        attempt = read_transcripts(self.folder)[self.ids[0]]["attempts"][0]
+        self.assertEqual(attempt["transcript"]["schema"], self.SCHEMA)
+
+    def test_result_without_a_database_stays_without(self):
+        self.script([lambda run: {**result_for(run), "transcript": TRANSCRIPT}])
+        self.run_job([self.ids[0]])
+        self.assertIsNone(self.saved()["findings"][self.ids[0]]["schema"])
+        attempt = read_transcripts(self.folder)[self.ids[0]]["attempts"][0]
+        self.assertNotIn("schema", attempt["transcript"])
+
+    def test_invalid_database_is_refused(self):
+        self.script([lambda run: {**result_for(run), "schema": {"database": "repaired"}}])
+        self.run_job([self.ids[0]])
+        record = self.saved()["findings"][self.ids[0]]
+        self.assertEqual((record["reason"], record["schema"]), ("invalid_response", None))
+
+
 class KeepStudio(TestCase):
     setUp = ConfirmStudioTests.setUp
     session = ConfirmStudioTests.session
@@ -117,6 +153,52 @@ class KeepStudio(TestCase):
         self.assertIn("cvm_administrator", panel.text_content())
         self.assertTrue(panel.xpath(".//form[contains(@action,'/end')]//button"))
         self.assertTrue(panel.xpath(".//form[contains(@action,'/query-log')]//input[@name='q']"))
+
+    def test_stopped_sandbox_has_no_links_logins_or_query_log(self):
+        self.open_record()
+        self.document["findings"][self.ids[0]]["spec"] = dict(self.document["findings"][self.ids[0]]["spec"],
+                                                             manual=self.MANUAL)
+        self.write_attempt(None, [])
+        self.state["running"] = False
+        page = self.detail()
+        self.assertEqual(self.asked, ["c" * 32])
+        self.assertFalse(page.xpath("//*[contains(@class,'confirm-sandbox-open')]"))
+        panel = page.xpath("//*[contains(@class,'confirm-sandbox-stopped')]")[0]
+        text = " ".join(panel.text_content().split())
+        self.assertIn("Sandbox stopped", text)
+        self.assertIn("The containers of this sandbox are stopped, so its site cannot be opened. "
+                      "Press End to remove it.", text)
+        self.assertFalse(panel.xpath(".//a"))
+        self.assertFalse(panel.xpath(".//form[contains(@action,'/query-log')]"))
+        self.assertNotIn("cvm_administrator", panel.text_content())
+        self.assertNotIn(LOGINS[0]["password"], page.text_content())
+        self.assertTrue(panel.xpath(".//form[contains(@action,'/end')]//button"))
+        manual = page.xpath("//*[contains(@class,'confirm-manual')]")[0].text_content()
+        self.assertNotIn("in the sandbox above", manual)
+        self.assertNotIn(URL, manual)
+        self.assertIn("<sandbox site>/wp-admin/", manual)
+        calls = []
+        with patch("codevisor.web.app.close_sandbox", lambda path, run: calls.append(run) or "closed"):
+            response = self.client.post(f"/studio/wp/confirm/{self.ids[0]}/end", data={"request_token": TOKEN})
+        self.assertEqual((response.status_code, calls), (303, ["c" * 32]))
+        self.asked.clear()
+        self.assertIn("was ended", self.detail().text_content())
+        self.assertEqual(self.asked, [])
+
+    def test_unknown_state_shows_the_sandbox_as_open(self):
+        self.open_record()
+        self.state["running"] = None
+        panel = self.detail().xpath("//*[contains(@class,'confirm-sandbox-open')]")[0]
+        self.assertIn(URL + "wp-admin/", panel.xpath(".//a/@href"))
+
+    def test_no_state_question_without_an_open_sandbox(self):
+        self.detail()
+        self.document["findings"] = {self.ids[0]: entry("confirmed", "oracle_observed")}
+        self.detail()
+        self.document["findings"] = {self.ids[0]: entry("confirmed", "oracle_observed",
+                                                        sandbox={"state": "not_kept", "reason": "x"})}
+        self.detail()
+        self.assertEqual(self.asked, [])
 
     def test_transcript_is_shown_as_text(self):
         self.open_record()
@@ -208,6 +290,27 @@ class KeepStudio(TestCase):
         self.assertIn("cvm00112233aabbccdd appears unescaped.", text)
         self.assertIn("Log in as cvm_subscriber.", text)
         self.assertEqual(len(panel.xpath(".//ol[@class='manual-steps']/li")), 2)
+
+    def test_transcript_attempt_names_the_database(self):
+        self.open_record()
+        schema = {"database": "repaired", "guessed_type": True,
+                  "additions": [{"table": "orders", "column": "note", "at": [{"path": "a.php", "line": 3}]}]}
+
+        def attempt(**extra):
+            (self.folder / cp.TRANSCRIPT_NAME).write_text(json.dumps({"schema": 1, "findings": {self.ids[0]: {
+                "attempts": [{"attempt": 1, "run_id": "c" * 32, "result": "confirmed", "reason": "oracle_observed",
+                              "transcript": dict(TRANSCRIPT, **extra)}]}}}))
+            return self.detail().xpath("//section[@class='transcript-attempt']")[0]
+
+        section = attempt(schema=schema)
+        self.assertIn("Confirmed after schema repair", section.xpath("./h5")[0].text_content())
+        self.assertEqual(section.xpath("./ul[@class='schema-additions']/li/code/text()"), ["orders.note"])
+        self.assertTrue(section.xpath("./p[@class='schema-guess']"))
+        for extra in ({}, {"schema": {"database": "repaired"}}):
+            section = attempt(**extra)
+            title = " ".join(section.xpath("./h5")[0].text_content().split())
+            self.assertIn("· Confirmed (oracle_observed)", title)
+            self.assertFalse(section.xpath(".//*[@class='schema-additions' or @class='schema-guess']"))
 
     def test_screenshots_are_served_from_the_attempts_evidence(self):
         self.open_record()

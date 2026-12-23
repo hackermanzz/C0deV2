@@ -15,7 +15,7 @@ The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The p
 
 ## Standalone applications in the sandbox
 
-2026-12-23. Milestone A of the [plan](prompts/standalone-sandbox.md): type detection, override, start, SQL import, **Open site** and **End**.
+2026-12-23. Milestones A and B of the [plan](prompts/standalone-sandbox.md). Milestone A: type detection, override, start, SQL import, **Open site** and **End**.
 
 | Check | Result |
 |---|---|
@@ -33,17 +33,62 @@ The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The p
 
 **Browser.** Checked at 1024 and 375 pixels with a standalone application, a plugin, a revision without a saved type, and an application with unknown settings. No page scrolls sideways. This used a separate test stack, not the installed services.
 
-Repeat the unit tests with `python -m unittest tests.test_project_type tests.test_site_sandbox tests.test_confirm_standalone tests.test_site_studio tests.test_standalone_protocol`.
+Repeat the unit tests with `python -m unittest tests.test_project_type tests.test_site_sandbox tests.test_confirm_standalone tests.test_site_studio tests.test_standalone_protocol tests.test_sql_statements tests.test_schema_check`.
 
-Known gaps:
+**Fixes of the known gaps, 2026-12-23.** Seven gaps of milestone A were closed.
 
-- The portal's SQL file has no `cart` table. Pages that need it stop in their header, for example the form on `signup.php`. The registration request itself works. Milestone B covers this.
-- Connection values from `new Db(...)` arguments or `$config['x'] = ...` assignments are not read. Studio asks the owner for them.
-- A theme that contains one plugin header is detected as a plugin.
-- If the application has a fixed URL folder and also reads files next to its web root, `..` in a path does not reach those files.
-- If the sandbox service restarts during a start, the unfinished sandbox keeps one of the 3 slots. Remove it with `python -m codevisor.sandbox.connect_confirm --close <run id>` in the sandbox service.
-- The statements of the SQL file are in the query log.
-- The run index of a revision does not list application starts.
+| Check | Result |
+|---|---|
+| Full suite | 1,229 tests OK, 0 skips. 1,182 before. One expected result changed: the place of files next to a web root that has a URL folder |
+| Findings on 41 sample plugins and the portal | 1,361 before and after, identical |
+| Type, evidence and start plan of the 41 plugins and the portal | Identical. All 41 are `wordpress_plugin` |
+| Connection values and themes, 46 more cases by hand | Clear values are read from `new Db(...)` and `$config['x'] = ...`. Values that differ or are unclear give a question to the owner |
+| Deliberate faults | Every new check has a fault that makes a test fail |
+| WordPress fixtures `cvm-sqli` and `cvm-xss`, live | Same results as before, for the vulnerable and the safe variant |
+| `connect-localhost`, `connect-loopback`, `sibling-files` and the portal, live | All open. Files unchanged. The import is not in the query log, and each page request is |
+| `sibling-files`, live | The page in `/public/` reads `../config.php`, and `../assets/note.txt` opens in the browser |
+| Unfinished and kept sandboxes, live, WordPress and standalone | A simulated sweep removes only the unfinished run. A finished run stays, also when its containers are stopped |
+| Browser, 1024 and 375 pixels, separate test stack | A stopped sandbox shows **Sandbox stopped** and **End**, with no link, address or account. **End** removes it. The state of the finding panel used a saved record that was written by hand |
+
+**Milestone B, schema check and repair, 2026-12-23.**
+
+| Check | Result |
+|---|---|
+| Full suite | 1,300 tests OK, 0 skips. 1,229 before |
+| Findings on 41 sample plugins and the portal | 1,361 before and after, identical |
+| Deliberate faults | Each of 48 faults in the reader, the check, the repair, the protocol and the record makes a test fail. The Studio part had 33 more |
+| B-1 to B-3, B-5, B-7, B-8, B-11 | Pass as unit tests |
+| B-4, B-6, B-8, B-9 on MariaDB 11.4, fixture `schema-gaps` | It finds the missing table and its four columns, and the missing column of `notes`. Existing columns and rows are identical after the check and after the repair. 20 hostile or changing statements change nothing, and no second statement runs |
+| B-10, fixture `schema-gaps` | `search.php`: Confirmed as shipped. `basket.php`: Confirmed after schema repair. Both safe copies: Not reproduced. A test script sent the requests, because the automatic tests are milestone C |
+| B-12, portal | 128 different statements checked, 6 places not checked. 5 missing tables and 34 missing columns, all confirmed by hand in the source. The form on `signup.php` is missing on the supplied database and present after the repair. A test user can register and log in. All 3,523 files are unchanged |
+| WordPress fixtures `cvm-sqli` and `cvm-xss`, live | Same results as before, for the vulnerable and the safe variant |
+| Query log and cleanup, live | No statement of the check is in the query log. No check database, account, container, network or volume stays |
+| Statement reader on the 41 plugins | No error. The slowest takes 17 seconds. Before the step limit, one plugin did not finish in 9 minutes |
+| Browser, 1024 and 375 pixels, separate test stack | Supplied start, repaired start and **End** with a standalone application. A plugin and a revision without a saved type show no change. The labels in the finding panel used a record that was written by hand |
+
+The portal's missing tables are `addresses`, `cart`, `ordersdetails`, `tbladmin` and `students`. The last one is not in the plan: `my-account.php` line 32 updates it, which is a defect of the portal. The 6 places that are not checked:
+
+- Two texts are built in a loop (`includes/main-header.php` line 72, `my-cart.php` line 204).
+- Three statements in `admin/include/sidebar.php` use `Orders`, and the database has `orders`.
+- One statement in `admin/edit-product.php` writes the table name `subcategory` in two ways.
+
+Known gaps of the schema check:
+
+- The labels on real findings, and the rule that `bcity` in `checkout.php` never shows **Confirmed as shipped**, can be checked only with milestone C.
+- A word without quotes, for example `status = Active`, looks like a missing column.
+- A column that the code reads only from the result of `SELECT *` is not found.
+- A name that differs only in upper and lower case is reported and not repaired. Windows servers accept it.
+- An added column can stop an `INSERT` without a column list. Studio lists these statements.
+- Types are guesses. An added column is always nullable text.
+- After a start that fails, Studio offers the repair again only when that start gave a report with additions.
+
+Known gaps of milestone A:
+
+- Studio asks the owner for connection values that come from `$config = require 'config.php'`, from an array that is passed on as a whole, or from computed keys.
+- A connection value can be wrong if a method changes it through a reference parameter, or if a trait declares the constructor. The owner can correct the settings in Studio.
+- Files next to a web root that has a URL folder can be opened in the browser of the sandbox, as on a usual local server.
+- If the sandbox service does not answer, Studio shows a stopped sandbox as open.
+- If someone starts the stopped containers again, Studio shows the sandbox as open, but its data is gone, because it was in memory.
 
 ## Studio workspace and notebook
 

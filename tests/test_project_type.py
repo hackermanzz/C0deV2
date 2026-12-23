@@ -66,6 +66,31 @@ class TypeTests(unittest.TestCase):
         self.assert_type(files, "unsupported", words="theme", app=False)
         self.assert_type({"style.css": b"body{}", "index.php": PAGE}, "standalone")
 
+    def test_theme_that_contains_a_plugin(self):
+        header = b"/*\nTheme Name: T\n*/"
+        for files in ({"t/style.css": header, "t/p.php": PLUGIN}, {"style.css": header, "a/a.php": PLUGIN},
+                      {"style.css": header, "a.php": PLUGIN}):
+            result = self.assert_type(files, "unsupported", words="theme", app=False)
+            self.assertEqual({"name": "Demo", "version": "1.2"}, result["plugin"], sorted(files))
+        two = self.assert_type({"style.css": header, "a/a.php": PLUGIN, "b/b.php": PLUGIN}, "unsupported",
+                               words="theme")
+        self.assertIsNone(two["plugin"])
+
+    def test_outermost_theme_folder_decides(self):
+        header = b"/*\nTheme Name: T\n*/"
+        result = self.assert_type({"a/style.css": header, "style.css": header, "b.php": PLUGIN}, "unsupported",
+                                  words="theme")
+        self.assertEqual("style.css", result["evidence"][0]["path"])
+        nested = detect({"style.css": header, "a/style.css": header, "a/a.php": PLUGIN})
+        self.assertEqual("style.css", nested["evidence"][0]["path"])
+
+    def test_plugin_with_a_theme_inside_or_next_to_it(self):
+        header = b"/*\nTheme Name: T\n*/"
+        for files in ({"plug.php": PLUGIN, "theme/style.css": header},
+                      {"plug/plug.php": PLUGIN, "plug/theme/style.css": header},
+                      {"plug/plug.php": PLUGIN, "theme/style.css": header}):
+            self.assert_type(files, "wordpress_plugin")
+
     def test_framework(self):
         for name in ("artisan", "symfony.lock", "bin/console"):
             self.assert_type({"p/" + name: b"", "p/index.php": PAGE}, "unsupported", words="framework", app=False)
@@ -291,6 +316,236 @@ class ConnectionTests(unittest.TestCase):
     def test_use_without_a_connection_call(self):
         connection = self.connection({"db.php": b"<?php mysqli_query($c, 'x');"})
         self.assertEqual("ask", connection["state"])
+
+
+DB = (b"<?php class Db { public function __construct($h, $u, $p, $n) {"
+      b" $this->con = mysqli_connect($h, $u, $p, $n); } }")
+STORED = (b"<?php class Db { private $host; private $name; function __construct($h, $n = 'shop') {"
+          b" $this->host = $h; $this->name = $n; }\n"
+          b" function open() { return mysqli_connect($this->host, 'u', '', $this->name); } }")
+USE_CONFIG = b"<?php include 'c.php'; mysqli_connect($config['host'], 'u', '', 'shop');"
+
+
+class ArgumentTests(unittest.TestCase):
+    connection = ConnectionTests.connection
+    assert_no_secret = ConnectionTests.assert_no_secret
+    assert_resolved = ConnectionTests.assert_resolved
+
+    def assert_ask(self, files):
+        connection = self.connection(files)
+        self.assertEqual("ask", connection["state"], (files, connection["values"]))
+
+    def test_constructor_arguments(self):
+        new = b"<?php $d = new Db('localhost', 'root', '%s', 'shop');" % SECRET.encode()
+        self.assert_resolved(self.connection({"Db.php": DB, "a.php": new, "b.php": new}), host="localhost",
+                             user="root", password=SECRET, name="shop")
+        self.assert_resolved(self.connection({"Db.php": DB, "a.php": b"<?php new \\Db('db', 'u', '', 'x');"}),
+                             host="db")
+
+    def test_constructor_arguments_that_differ(self):
+        one = b"<?php new Db('localhost', 'u', '', 'shop');"
+        self.assert_ask({"Db.php": DB, "a.php": one, "b.php": one.replace(b"'shop'", b"'other'")})
+        self.assert_ask({"Db.php": DB, "a.php": b"<?php if ($x) { new Db('localhost','u','','a'); }"
+                                              b" else { new Db('localhost','u','','b'); }"})
+        self.assert_ask({"Db.php": DB, "a.php": one, "b.php": b"<?php new Db('localhost','u','', $argv[1]);"})
+
+    def test_constructor_stores_arguments(self):
+        self.assert_resolved(self.connection({"Db.php": STORED, "a.php": b"<?php new Db('localhost');"}),
+                             host="localhost", name="shop")
+        inside = (b"<?php class Db { function __construct($h) { $this->host = $h;"
+                  b" mysqli_connect($this->host, 'u', '', 'shop'); } } new Db('db');")
+        self.assert_resolved(self.connection({"Db.php": inside}), host="db")
+        self.assert_ask({"Db.php": STORED, "a.php": b"<?php new Db('a'); new Db('b');"})
+        self.assert_ask({"Db.php": STORED, "a.php": b"<?php new Db(find_host());"})
+
+    def test_reassigned_constructor_parameter_keeps_the_argument(self):
+        code = (b"<?php class Db { function __construct($h) { if (!$h) { $h = 'localhost'; } $this->host = $h; }\n"
+                b" function open() { mysqli_connect($this->host, 'u', '', 'shop'); } }")
+        self.assert_resolved(self.connection({"Db.php": code, "a.php": b"<?php new Db('db');"}), host="db")
+        self.assert_ask({"Db.php": code, "a.php": b"<?php new Db('');"})  # the branch can run: two values
+        unclear = code.replace(b"!$h", b"$prod")
+        self.assert_ask({"Db.php": unclear, "a.php": b"<?php new Db('db');"})
+
+    def test_promoted_parameters(self):
+        code = (b"<?php class Db { function __construct(private string $host, private $name = 'shop') {}\n"
+                b" function open() { mysqli_connect($this->host, 'u', '', $this->name); } }")
+        self.assert_resolved(self.connection({"Db.php": code, "a.php": b"<?php new Db('db');"}), host="db",
+                             name="shop")
+        self.assert_ask({"Db.php": code, "a.php": b"<?php new Db('a'); new Db('b');"})
+        changed = code[:-1] + b" function set($h) { $this->host = $h; } }"
+        self.assert_ask({"Db.php": changed, "a.php": b"<?php new Db('db');"})
+
+    def test_inherited_constructor(self):
+        files = {"base.php": DB, "app.php": b"<?php class App extends Db {}",
+                 "a.php": b"<?php new App('localhost', 'u', '', 'shop');"}
+        self.assert_resolved(self.connection(files), name="shop")
+        self.assert_ask({**files, "b.php": b"<?php new Db('localhost', 'u', '', 'other');"})
+        parent = {"base.php": DB, "app.php": b"<?php class App extends Db { function __construct($n) {"
+                                             b" parent::__construct('localhost', 'u', '', $n); } }",
+                  "a.php": b"<?php new App('shop');"}
+        self.assert_resolved(self.connection(parent), name="shop")
+        child = {"base.php": b"<?php class Base { function __construct($h) { $this->host = $h; } }",
+                 "db.php": b"<?php class Db extends Base { function open() {"
+                           b" mysqli_connect($this->host, 'u', '', 'shop'); } }",
+                 "a.php": b"<?php new Db('db');"}
+        self.assert_resolved(self.connection(child), host="db")
+
+    def test_named_and_omitted_arguments(self):
+        code = (b"<?php class Db { function __construct($host = 'localhost', $name = 'shop', $port = 3306) {"
+                b" mysqli_connect($host, 'u', '', $name, $port); } }")
+        self.assert_resolved(self.connection({"Db.php": code, "a.php": b"<?php new Db(port: 3307, host: 'db');"}),
+                             host="db", name="shop", port=3307)
+        self.assert_resolved(self.connection({"Db.php": code, "a.php": b"<?php new Db();"}), host="localhost")
+
+    def test_constants_and_variables_from_another_file(self):
+        config = b"<?php define('H', 'localhost'); $user = 'app';"
+        files = {"config.php": config, "Db.php": DB, "a.php": b"<?php new Db(H, $user, '', 'shop');"}
+        self.assert_resolved(self.connection(files), host="localhost", user="app")
+
+    def test_variable_replaced_in_a_branch(self):
+        config = b"<?php $host = 'localhost'; if ($prod) { $host = 'db.example'; }"
+        self.assert_ask({"config.php": config, "Db.php": DB, "a.php": b"<?php new Db($host, 'u', '', 'shop');"})
+        use = b"<?php mysqli_connect($host, 'u', '', 'shop');"
+        request = b"<?php if ($prod) { $host = $_GET['h']; }"
+        self.assert_ask({"config.php": b"<?php $host = 'localhost'; " + request[6:], "a.php": use})
+        # Another file: an unreadable branch value is ignored, a readable one counts.
+        config = b"<?php $host = 'localhost';"
+        self.assert_resolved(self.connection({"config.php": config, "page.php": request, "a.php": use}))
+        self.assert_ask({"config.php": config, "local.php": b"<?php if ($prod) { $host = 'live'; }", "a.php": use})
+
+    def test_property_written_from_outside(self):
+        use = b"<?php $d = new Db('db'); $d->h = 'live';"
+        for code in (b"class Db { public $h; function __construct($h) { $this->h = $h; }",
+                     b"class Db { function __construct($h) { $this->h = $h; }",
+                     b"class Db { function __construct(public $h) {}"):
+            db = b"<?php " + code + b" function open() { mysqli_connect($this->h, 'u', '', 'shop'); } }"
+            self.assert_ask({"Db.php": db, "a.php": b"<?php new Db('db');", "b.php": b"<?php $d->h = 'live';"})
+            self.assert_ask({"Db.php": db, "a.php": use})
+        for visibility in (b"private", b"protected"):
+            db = (b"<?php class Db { " + visibility + b" $h; function __construct($h) { $this->h = $h; }"
+                  b" function open() { mysqli_connect($this->h, 'u', '', 'shop'); } }")
+            self.assert_resolved(self.connection({"Db.php": db, "a.php": use}), host="db")
+
+    def test_spread_arguments(self):
+        code = (b"<?php class Db { function __construct($n = 'shop') {"
+                b" mysqli_connect('localhost', 'u', '', $n); } }")
+        self.assert_ask({"Db.php": code, "a.php": b"<?php new Db(...$args);"})
+        function = b"<?php function open($n = 'shop') { mysqli_connect('localhost', 'u', '', $n); } open(...$args);"
+        self.assert_ask({"db.php": function})
+
+    def test_dynamic_class_name_with_arguments(self):
+        code = DB + b" new Db('localhost', 'u', '', 'shop');"
+        self.assert_ask({"Db.php": code, "a.php": b"<?php $c = 'Db'; new $c('a', 'b', 'c', 'd');"})
+
+    def test_two_classes_with_one_name(self):
+        code = (b"<?php namespace A; class Db { function __construct($n = 'shop') {"
+                b" mysqli_connect('localhost', 'u', '', $n); } }")
+        self.assert_ask({"a.php": code, "b.php": code.replace(b"namespace A", b"namespace B"),
+                         "c.php": b"<?php new Db('other');"})
+
+    def test_more_call_sites_than_the_limit(self):
+        calls = b"<?php " + b"new Db('localhost','u','','shop');" * 24
+        self.assert_resolved(self.connection({"Db.php": DB, "a.php": calls}))
+        self.assert_ask({"Db.php": DB, "a.php": calls + b"new Db('localhost','u','','other');"})
+
+    def test_call_chain_deeper_than_the_limit(self):
+        code = (b"<?php function d($n) { mysqli_connect('localhost', 'u', '', $n); }\n"
+                b"function c($n) { d($n); } function b($n) { c($n); } function a($n = 'shop') { b($n); }\n"
+                b"function z($n) { a($n); } z('other');")
+        self.assert_ask({"db.php": code})
+
+    def test_factory_function_in_another_file(self):
+        files = {"Db.php": DB, "f.php": b"<?php function make($n = 'shop') { return new Db('localhost','u','',$n); }",
+                 "a.php": b"<?php make('other');"}
+        self.assert_resolved(self.connection(files), name="other")
+
+    def test_pdo_data_source_from_arguments(self):
+        code = (b"<?php class Db { function __construct($h, $n) { $this->host = $h;\n"
+                b" new PDO(\"mysql:host={$this->host};dbname=$n\", 'u', ''); } }")
+        self.assert_resolved(self.connection({"Db.php": code, "a.php": b"<?php new Db('db', 'shop');"}),
+                             host="db", name="shop")
+
+
+class ElementTests(unittest.TestCase):
+    connection = ConnectionTests.connection
+    assert_no_secret = ConnectionTests.assert_no_secret
+    assert_resolved = ConnectionTests.assert_resolved
+    assert_ask = ArgumentTests.assert_ask
+
+    def test_same_file_and_included_file(self):
+        same = (b"<?php $config['host'] = 'db'; $config['pass'] = '%s';"
+                b" mysqli_connect($config['host'], 'u', $config['pass'], 'shop');" % SECRET.encode())
+        self.assert_resolved(self.connection({"db.php": same}), host="db", password=SECRET)
+        config = {"c.php": b"<?php $config['host'] = 'db';"}
+        self.assert_resolved(self.connection({**config, "db.php": USE_CONFIG}), host="db")
+        inside = b"<?php function open() { global $config; mysqli_connect($config['host'], 'u', '', 'shop'); }"
+        self.assert_resolved(self.connection({**config, "db.php": inside}), host="db")
+        args = {**config, "Db.php": DB, "a.php": b"<?php new Db($config['host'], 'u', '', 'shop');"}
+        self.assert_resolved(self.connection(args), host="db")
+
+    def test_nested(self):
+        code = (b"<?php $db['default']['hostname'] = 'db'; $db['other'] = array('hostname' => 'x');\n"
+                b"mysqli_connect($db['default']['hostname'], 'u', '', 'shop');")
+        self.assert_resolved(self.connection({"db.php": code}), host="db")
+        parent = (b"<?php $db['default'] = array('hostname' => 'db');"
+                  b" mysqli_connect($db['default']['hostname'], 'u', '', 'shop');")
+        self.assert_resolved(self.connection({"db.php": parent}), host="db")
+
+    def test_literal_and_element(self):
+        for first, state in ((b"array('host' => 'db')", "resolved"), (b"array()", "resolved"),
+                             (b"array('host' => 'other')", "ask"), (b"load()", "ask")):
+            config = b"<?php $config = " + first + b"; $config['host'] = 'db';"
+            connection = self.connection({"c.php": config, "db.php": USE_CONFIG})
+            self.assertEqual(state, connection["state"], first)
+
+    def test_values_that_differ_or_are_unclear(self):
+        for config in (
+                b"$config['host'] = 'a'; $config['host'] = 'b';",
+                b"if ($dev) { $config['host'] = 'a'; } else { $config['host'] = 'b'; }",
+                b"$config['host'] = 'a'; $config[$k] = 'b';",
+                b"$config['host'] = 'a'; $config['host'] .= 'b';",
+                b"$config['host'] = 'a'; $config['host'] = &$x;",
+                b"$config['host'] = find();",
+                b"$config['host'] = 'a'; function f() { global $config; $config['host'] = 'b'; }",
+                b"$config['host'] = 'a'; $GLOBALS['config']['host'] = 'b';",
+        ):
+            self.assert_ask({"c.php": b"<?php " + config, "db.php": USE_CONFIG})
+        self.assert_ask({"c.php": b"<?php $config['host'] = 'a';", "d.php": b"<?php $config['host'] = 'b';",
+                         "db.php": USE_CONFIG})
+
+    def test_local_array_of_another_function_has_no_effect(self):
+        other = b"<?php function f() { $config['host'] = 'b'; }"
+        files = {"c.php": b"<?php $config['host'] = 'db';", "o.php": other, "db.php": USE_CONFIG}
+        self.assert_resolved(self.connection(files), host="db")
+        self.assert_ask({"o.php": other, "db.php": USE_CONFIG})
+
+    def test_array_changed_in_place(self):
+        config = b"<?php $config['host'] = 'db';"
+        change = {"w.php": b"<?php function load(&$c) { $c['host'] = 'live'; }"}
+        for code in (b"foreach ($config as &$v) { $v = getenv('X'); }",
+                     b"foreach ($config as $k => &$v) {}",
+                     b"[$config['host']] = other();",
+                     b"list($config['host']) = other();",
+                     b"unset($config['host']);",
+                     b"load($config);"):
+            self.assert_ask({**change, "c.php": config + code, "db.php": USE_CONFIG})
+        for code in (b"foreach ($config as $v) {}", b"unset($config['other']);", b"keep($config);"):
+            self.assert_resolved(self.connection({"c.php": config + code, "db.php": USE_CONFIG}), host="db")
+
+    def test_whole_array_with_element_assignments(self):
+        code = (b"<?php class Db { function __construct($c) { mysqli_connect($c['host'], 'u', '', 'shop'); } }\n"
+                b"$config = []; $config['host'] = 'db'; new Db($config);")
+        self.assert_ask({"db.php": code})
+
+    def test_elements_of_a_property(self):
+        code = (b"<?php class Db { private $c = []; function __construct($h) { $this->c['host'] = $h; }\n"
+                b" function open() { mysqli_connect($this->c['host'], 'u', '', 'shop'); } } new Db('db');")
+        self.assert_ask({"db.php": code})
+
+    def test_hostile_assignment_search_stays_fast(self):
+        started = time.monotonic()
+        self.connection({"db.php": CONNECT + b" $a = 1;", "x.php": b"<?php //" + b"$a[" * 150000})
+        self.assertLess(time.monotonic() - started, 10)
 
 
 class SqlTests(unittest.TestCase):

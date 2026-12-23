@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 from codevisor.sandbox import confirm_link
 from codevisor.sandbox import confirm_protocol as cp
 from codevisor.sandbox.confirm_link import ConfirmLink, send_request
+from codevisor.sandbox.finding_confirm import sandbox_running
 from codevisor.review.review_broker import ReviewBroker
 
 FID = "F" + "ab" * 8
@@ -68,6 +69,7 @@ class Environment:
         self.helper.start.return_value = STARTED
         self.helper.close.return_value = 3
         self.helper.query_log.return_value = QUERY_LOG
+        self.helper.running.return_value = True
         self.link = ConfirmLink(self.helper, self.address)
         self.broker = ReviewBroker(self.path)
 
@@ -176,6 +178,26 @@ class LinkTests(unittest.TestCase):
         finally:
             self.env.link.running.release()
 
+    def test_state_is_true_false_or_null_and_does_not_wait_for_a_test(self):
+        ask = {"kind": "state", "run_id": RUN_ID}
+        running = self.env.helper.running
+        self.assertTrue(self.env.link.running.acquire(blocking=False))
+        try:
+            self.assertEqual(self.ask(ask), {"running": True})
+        finally:
+            self.env.link.running.release()
+        running.assert_called_once_with(RUN_ID)
+        running.return_value = False
+        self.assertEqual(self.ask(ask), {"running": False})
+        for error in (OSError("no Docker"), subprocess.TimeoutExpired("docker", 1),
+                      subprocess.CalledProcessError(1, "docker")):
+            running.side_effect = error
+            self.assertEqual(self.ask(ask), {"running": None})
+        calls = running.call_count
+        for bad in ({**ask, "run_id": "x"}, {**ask, "run_id": 1}, {**ask, "extra": 1}):
+            self.assertIsNone(self.ask(bad))
+        self.assertEqual(running.call_count, calls)
+
     def test_one_sandbox_operation_at_a_time(self):
         message = {"kind": "run", "request": REQUEST}
         entered, release = [], []
@@ -268,6 +290,23 @@ class BrokerRouteTests(unittest.TestCase):
         env.link.server_close()
         self.assertEqual(env.request("POST", "/confirm/start", START)[0], 404)
 
+    def test_start_route_accepts_the_statements_of_a_large_application(self):
+        env = Environment(self)
+        statement = {"path": "a.php", "line": 1, "sql": "s" * 8000, "reason": None}
+        check = {"statements": [statement] * 100, "creates": [], "omitted": 0, "repair": False}
+        large = {**START, "schema_check": check}
+        self.assertGreater(len(json.dumps(large)), cp.CONFIRM_MAX_REQUEST)
+        self.assertEqual(env.request("POST", "/confirm/start", large), (200, STARTED))
+        env.helper.start.assert_called_once_with(large)
+        # A larger request is refused from its header, before the broker reads the body.
+        for path, size in (("/confirm/start", cp.START_MAX_REQUEST), ("/confirm/run", cp.CONFIRM_MAX_REQUEST)):
+            connection = UnixHTTP(env.path)
+            self.addCleanup(connection.close)
+            connection.putrequest("POST", path)
+            connection.putheader("Content-Length", str(size + 1))
+            connection.endheaders()
+            self.assertEqual(connection.getresponse().status, 400, path)
+
     def test_query_log_route(self):
         env = Environment(self)
         body = {"run_id": RUN_ID, "search": "cvm"}
@@ -284,6 +323,49 @@ class BrokerRouteTests(unittest.TestCase):
         env.link.shutdown()
         env.link.server_close()
         self.assertEqual(env.request("POST", "/confirm/query-log", body)[0], 404)
+
+    def test_state_route(self):
+        env = Environment(self)
+        body = {"run_id": RUN_ID}
+        for running in (True, False):
+            env.helper.running.return_value = running
+            self.assertEqual(env.request("POST", "/confirm/state", body), (200, {"running": running}))
+        for bad in ({}, {"run_id": "x"}, {"run_id": 1}, {**body, "extra": 1}, [body]):
+            self.assertEqual(env.request("POST", "/confirm/state", bad)[0], 400, bad)
+        self.assertEqual(env.request("POST", "/confirm/state", raw=b"not json")[0], 400)
+        self.assertEqual(env.helper.running.call_count, 2)
+        self.assertTrue(env.broker.confirm.acquire(blocking=False))
+        try:
+            self.assertEqual(env.request("POST", "/confirm/state", body)[0], 200)
+        finally:
+            env.broker.confirm.release()
+        env.helper.running.side_effect = OSError("no Docker")
+        self.assertEqual(env.request("POST", "/confirm/state", body), (200, {"running": None}))
+        for reply in (None, {"running": 1}, {"running": "yes"}, {"running": True, "extra": 1}, {}):
+            with patch("codevisor.review.review_broker.send_confirm_request", lambda payload, **kw: (
+                    confirm_link.HELPER if payload == "status" else reply)):
+                self.assertEqual(env.request("POST", "/confirm/state", body)[0], 502, reply)
+        env.link.shutdown()
+        env.link.server_close()
+        self.assertEqual(env.request("POST", "/confirm/state", body)[0], 404)
+
+    def test_state_client_answers_true_false_or_unknown(self):
+        env = Environment(self)
+        for running in (True, False):
+            env.helper.running.return_value = running
+            self.assertIs(sandbox_running(env.path, RUN_ID), running)
+        env.helper.running.side_effect = OSError("no Docker")
+        self.assertIsNone(sandbox_running(env.path, RUN_ID))
+        self.assertIsNone(sandbox_running(env.path, "x"))
+        self.assertIsNone(sandbox_running(None, RUN_ID))
+        self.assertIsNone(sandbox_running(env.path + ".gone", RUN_ID))
+        for reply in ((200, [True]), (200, {"running": "no"}), (200, {}), (502, {"running": False})):
+            with patch("codevisor.sandbox.finding_confirm._broker_call", return_value=reply):
+                self.assertIsNone(sandbox_running(env.path, RUN_ID), reply)
+        with patch("codevisor.sandbox.finding_confirm._broker_call", return_value=(503, None)) as call:
+            self.assertIsNone(sandbox_running(env.path, RUN_ID))
+            self.assertEqual(call.call_count, 1)
+        self.assertEqual(call.call_args.args[-1], 10)
 
     def test_sandbox_service_down(self):
         env = Environment(self)

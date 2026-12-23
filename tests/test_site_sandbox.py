@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
+from codevisor.analysis import sql_statements  # imported before Case replaces project_type
 from codevisor.pipeline.revision_store import RevisionStore
 from codevisor.sandbox import confirm_protocol as cp
 from codevisor.sandbox import finding_confirm, site_sandbox
@@ -418,6 +419,45 @@ class JobTests(Case):
         self.assertNotIn(SECRET, (self.folder / SITE_NAME).read_text(encoding="utf-8"))
         self.assertTrue(site["finished"] >= site["started"])
 
+    def test_statements_repair_and_report(self):
+        self.assertEqual(self.open(), "open")
+        check = self.server.starts[0]["schema_check"]
+        self.assertEqual(set(check), {"statements", "creates", "omitted", "repair"})
+        self.assertIs(check["repair"], False)
+        self.assertIsNone(read_site(self.folder)["schema_report"])
+        report = {"complete": True, "reason": "", "repaired": True, "checked": 1, "not_checked": 0, "problems": [],
+                  "additions": [{"table": "cart", "column": None, "at": [{"path": "a.php", "line": 1}]}], "broken": []}
+        self.server.start_script = lambda body: (200, {**open_result(body["run_id"]), "schema": report})
+        self.assertEqual(open_site(self.folder, OWNER, socket_path=self.sock, repair=True), "open")
+        self.assertIs(self.server.starts[1]["schema_check"]["repair"], True)
+        self.assertEqual(read_site(self.folder)["schema_report"], report)
+        self.assertIs(read_site(self.folder)["sandbox"]["repaired"], True)
+        # A new start that fails before the service answers keeps the mark of the repaired sandbox.
+        self.server.connected = False
+        self.assertEqual(self.open(), "failed")
+        site = read_site(self.folder)
+        self.assertEqual((site["schema_report"], site["sandbox"]["repaired"]), (None, True))
+
+    def test_statements_that_cannot_be_read(self):
+        with patch.object(sql_statements, "collect_statements", side_effect=RuntimeError("secret")), \
+                self.assertLogs(site_sandbox.log, logging.WARNING) as logs:
+            self.assertEqual(self.open(), "open")
+            self.assertNotIn("schema_check", self.server.starts[0])
+            self.assertEqual(open_site(self.folder, OWNER, socket_path=self.sock, repair=True), "failed")
+        self.assertNotIn("secret", "".join(logs.output))
+        self.assertEqual(read_site(self.folder)["reason"], "schema_repair_failed")
+        self.assertEqual(len(self.server.starts), 1)
+
+    def test_statements_fit_in_the_request(self):
+        many = {"statements": [{"path": "a.php", "line": 1, "sql": "\u00e9" * 8000, "reason": None}] * 50,
+                "creates": [], "omitted": 2}
+        with patch.object(sql_statements, "collect_statements", return_value=many):
+            self.assertEqual(self.open(), "open")
+        body = self.server.starts[0]
+        self.assertIsNone(cp.validate_start_request(body))
+        self.assertEqual(len(body["schema_check"]["statements"]) + body["schema_check"]["omitted"], 52)
+        self.assertGreater(body["schema_check"]["omitted"], 2)
+
     def test_each_failure_of_the_transport_and_the_service(self):
         for status, reason in ((503, "busy"), (404, "helper_unavailable"), (400, "invalid_response"),
                                (502, "sandbox_failed")):
@@ -536,6 +576,9 @@ class SiteRecordTests(Case):
         self.assertEqual((kwargs["args"], kwargs["kwargs"], kwargs["job_id"]),
                          ((str(self.folder), OWNER), {"php": "8.1"}, site_sandbox.site_job_id(self.folder.name)))
         self.assertTrue(kwargs["job_id"].startswith("site-"))
+        with patch.object(site_sandbox, "site_active", return_value=False):
+            enqueue_site(self.folder, OWNER, repair=True, queue=queue)
+        self.assertEqual(queue.enqueue_call.call_args.kwargs["kwargs"], {"repair": True})
 
     def test_enqueue_refused(self):
         queue = Mock()

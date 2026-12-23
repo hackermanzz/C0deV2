@@ -11,6 +11,7 @@ from lxml import html
 
 from codevisor.pipeline import backend
 from codevisor.sandbox import confirm_protocol
+from codevisor.sandbox import site_sandbox
 from codevisor.sandbox.site_sandbox import PROJECT_NAME, SITE_NAME, read_record
 from codevisor.web.app import app
 from tests.test_finding_triage import PLUGIN
@@ -29,6 +30,22 @@ URL = "http://cvm-01234567.localhost:40123/"
 OPEN = {"state": "open", "url": URL, "logins": [], "path": "shop/", "run_id": RUN}
 
 
+def at(path="shop/index.php", line=4):
+    return {"path": path, "line": line}
+
+
+def report(**fields):
+    value = {"complete": True, "reason": "", "repaired": False, "checked": 7, "not_checked": 2, "additions": [],
+             "problems": [], "broken": [], **fields}
+    return confirm_protocol.validate_schema_report(value)
+
+
+ADDITIONS = [{"table": "orders", "column": None, "at": [at(line=10)]},
+             {"table": "orders", "column": "total", "at": [at(line=11)]},
+             {"table": "items", "column": "bcity", "at": [at("shop/checkout.php", 12), at(line=13)]},
+             {"table": "orders", "column": "note", "at": [at(line=14)]}]
+
+
 class SiteStudioTests(TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -39,11 +56,14 @@ class SiteStudioTests(TestCase):
         self.addCleanup(config.stop)
         self.owner = "site-owner"
         self.client = self.session(self.owner)
-        self.state = {"active": False, "helper": True}
+        self.state = {"active": False, "helper": True, "running": True}
+        self.asked = []
         for target, new in (("codevisor.web.app.site_active", lambda connection, name: self.state["active"]),
                             ("codevisor.web.app.confirmation_active", lambda connection, name: False),
                             ("codevisor.web.app.helper_connected", lambda socket_path=None: self.state["helper"]),
-                            ("codevisor.web.app.claude_connected", lambda: [])):
+                            ("codevisor.web.app.claude_connected", lambda: []),
+                            ("codevisor.web.app.sandbox_running",
+                             lambda path, run_id: self.asked.append(run_id) or self.state["running"])):
             patcher = patch(target, new)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -327,6 +347,48 @@ class SiteStudioTests(TestCase):
             self.assertEqual(self.post(url).status_code, 303)
             close.assert_not_called()
 
+    def test_stopped_sandbox_has_no_links_and_keeps_end(self):
+        folder = self.shop()
+        self.write_site(folder, sandbox=OPEN, environment={"php": "8.2"})
+        self.state["running"] = False
+        panel = self.panel("shop")
+        self.assertEqual(self.asked, [RUN])
+        text = self.text(panel)
+        for expected in ("Sandbox stopped", "The containers of this sandbox are stopped, so its site cannot be opened. "
+                         "Press End to remove it.", "A new start ends the stopped sandbox first."):
+            self.assertIn(expected, text)
+        for absent in ("Sandbox open", "Query log", URL):
+            self.assertNotIn(absent, text)
+        self.assertFalse(panel.xpath(".//a[text()='Open site']"))
+        self.assertFalse(panel.xpath(".//form[contains(@action,'/site/query-log')]"))
+        self.assertFalse(panel.xpath(".//div[contains(@class,'confirm-sandbox')]//dl"))
+        self.assertTrue(panel.xpath(".//form[contains(@action,'/site/end')]//button"))
+        with patch("codevisor.web.app.close_sandbox", return_value="closed") as close:
+            self.assertEqual(self.post("/studio/shop/site/end").status_code, 303)
+            self.assertEqual(close.call_args.args[1], RUN)
+        self.asked.clear()
+        text = self.text(self.panel("shop"))
+        self.assertIn("The sandbox was ended and removed.", text)
+        self.assertNotIn("Sandbox stopped", text)
+        self.assertEqual(self.asked, [])
+
+    def test_unknown_state_shows_the_sandbox_as_open(self):
+        folder = self.shop()
+        self.write_site(folder, sandbox=OPEN)
+        for running in (True, None):
+            self.state["running"] = running
+            panel = self.panel("shop")
+            self.assertIn("Sandbox open on this computer", self.text(panel))
+            self.assertNotIn("Sandbox stopped", self.text(panel))
+            self.assertTrue(panel.xpath(".//a[text()='Open site']"))
+
+    def test_no_state_question_without_an_open_sandbox(self):
+        folder = self.shop()
+        self.panel("shop")
+        self.write_site(folder, state="failed", reason="timeout")
+        self.panel("shop")
+        self.assertEqual(self.asked, [])
+
     def test_query_log_of_the_site(self):
         folder = self.shop()
         url = "/studio/shop/site/query-log"
@@ -364,6 +426,12 @@ class SiteStudioTests(TestCase):
         view = confirm_sandbox_view({"sandbox": OPEN}, set())
         self.assertEqual(view, {"state": "open", "url": URL + "shop/", "admin": None, "login": None, "logins": []})
         self.assertIsNone(confirm_sandbox_view({"sandbox": {**OPEN, "path": "../"}}, set()))
+        self.assertIsNone(confirm_sandbox_view({"sandbox": {**OPEN, "path": "../"}}, set(), False))
+        self.assertEqual(confirm_sandbox_view({"sandbox": OPEN}, set(), False), {"state": "stopped"})
+        self.assertEqual(confirm_sandbox_view({"sandbox": OPEN}, set(), None), view)
+        self.assertEqual(confirm_sandbox_view({"sandbox": OPEN}, {RUN}, False), {"state": "ended"})
+        not_kept = {"sandbox": {"state": "not_kept", "reason": "no room"}}
+        self.assertEqual(confirm_sandbox_view(not_kept, set(), False), {"state": "not_kept", "reason": "no room"})
         folder = self.plugin()
         report = json.loads((folder / ".findings.json").read_bytes())
         ident = report["findings"][0]["id"]
@@ -375,3 +443,184 @@ class SiteStudioTests(TestCase):
         self.assertEqual(box.xpath(".//p[@class='sandbox-links']/a/text()"), ["Open site"])
         self.assertNotIn("WordPress site", self.text(box))
         self.assertNotIn("Test accounts", self.text(box))
+
+    def with_report(self, value):
+        """read_site with a schema report, as the sandbox job saves it."""
+        def read(folder):
+            site = site_sandbox.read_site(folder)
+            if site is None:
+                return None
+            if site["state"] == "open" and value["repaired"]:
+                site["sandbox"]["repaired"] = True
+            return {**site, "schema_report": value}
+
+        patcher = patch("codevisor.web.app.read_site", read)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def schema_panel(self, value, **site):
+        folder = self.shop()
+        self.write_site(folder, **{"sandbox": OPEN, "environment": {"php": "8.2"}, **site})
+        self.with_report(value)
+        return self.panel("shop")
+
+    def rows(self, panel):
+        box = panel.xpath(".//div[contains(@class,'confirm-sandbox-open')]")[0]
+        return dict(zip(box.xpath(".//dt/text()"), box.xpath(".//dd/text()")))
+
+    def schema_box(self, panel):
+        found = panel.xpath(".//details[@class='site-schema']")
+        return found[0] if found else None
+
+    def repair_options(self, panel):
+        return panel.xpath(".//form[@class='site-start']//select[@name='repair']/option/@value")
+
+    def test_complete_schema_without_differences(self):
+        panel = self.schema_panel(report())
+        box = self.schema_box(panel)
+        self.assertIsNone(box.get("open"))
+        text = self.text(box)
+        self.assertIn("The database has every table and column that the checked statements use.", text)
+        self.assertIn("Statements checked: 7. Statements not checked: 2.", text)
+        for absent in ("Missing", "Repaired", "not complete", "do not work", "could not settle"):
+            self.assertNotIn(absent, text)
+        self.assertEqual(self.rows(panel)["Database"], "as supplied")
+        self.assertEqual(self.repair_options(panel), [])
+        self.assertFalse(panel.xpath(".//*[contains(@class,'site-repaired')]"))
+
+    def test_additions_are_grouped_by_table(self):
+        panel = self.schema_panel(report(additions=ADDITIONS))
+        box = self.schema_box(panel)
+        self.assertEqual(box.get("open"), "")
+        self.assertIn("Database as supplied. The code uses 1 table and 3 columns that the database does not have.",
+                      self.text(box))
+        orders, items = box.xpath("./ul/li")
+        self.assertIn("Missing table orders, with an id key shop/index.php:10", self.text(orders))
+        self.assertEqual([self.text(li) for li in orders.xpath("./ul/li")],
+                         ["Column total shop/index.php:11", "Column note shop/index.php:14"])
+        self.assertIn("Missing columns in table items", self.text(items))
+        self.assertNotIn("Missing table", self.text(items))
+        self.assertEqual([self.text(li) for li in items.xpath("./ul/li")],
+                         ["Column bcity shop/checkout.php:12 shop/index.php:13"])
+        self.assertEqual(self.repair_options(panel), ["", "1"])
+        self.assertEqual(self.rows(panel)["Database"], "as supplied")
+        self.assertNotIn("repaired, not as supplied", self.text(panel))
+
+    def test_repaired_database_is_never_hidden(self):
+        panel = self.schema_panel(report(additions=ADDITIONS, repaired=True))
+        self.assertIn("Repaired database. The sandbox added 1 table and 3 columns that the supplied database does "
+                      "not have. The types are guesses (nullable text).", self.text(self.schema_box(panel)))
+        self.assertNotIn("Database as supplied", self.text(panel))
+        self.assertEqual(self.rows(panel)["Database"], "repaired: 4 additions")
+        line = panel.xpath(".//div[contains(@class,'confirm-sandbox-open')]/p[contains(@class,'site-repaired')]")[0]
+        self.assertEqual(self.text(line), "Database: repaired, not as supplied")
+
+    def test_incomplete_check_shows_the_reason_and_claims_nothing(self):
+        panel = self.schema_panel(report(complete=False, reason="The check stopped at its limit."))
+        text = self.text(self.schema_box(panel))
+        self.assertIn("The check is not complete: The check stopped at its limit.", text)
+        self.assertIn("The check found no missing table or column, but it is not complete.", text)
+        self.assertNotIn("has every table", text)
+
+    def test_no_checked_statement_claims_nothing(self):
+        text = self.text(self.schema_box(self.schema_panel(report(checked=0))))
+        self.assertIn("The check found no statement to compare with the database.", text)
+        self.assertNotIn("has every table", text)
+
+    def test_broken_statements_and_problems(self):
+        panel = self.schema_panel(report(additions=ADDITIONS[:1], repaired=True, broken=[at(line=21)],
+                                         problems=[{**at(line=22), "reason": "syntax error"}]))
+        box = self.schema_box(panel)
+        self.assertIn("These statements worked on the supplied database and do not work after the repair:",
+                      self.text(box))
+        self.assertEqual(box.xpath(".//ul[contains(@class,'site-broken')]/li/code/text()"), ["shop/index.php:21"])
+        problems = box.xpath("./details[@class='site-schema-problems']")[0]
+        self.assertIsNone(problems.get("open"))
+        self.assertIn("shop/index.php:22 syntax error", self.text(problems))
+
+    def test_old_record_has_no_schema_parts(self):
+        folder = self.shop()
+        self.write_site(folder, sandbox=OPEN, environment={"php": "8.2"})
+        panel = self.panel("shop")
+        self.assertIsNone(self.schema_box(panel))
+        self.assertEqual(self.rows(panel), {"PHP": "8.2"})
+        self.assertEqual(self.repair_options(panel), [])
+
+    def test_invalid_report_is_not_shown(self):
+        panel = self.schema_panel({**report(additions=ADDITIONS), "checked": -1})
+        self.assertIsNone(self.schema_box(panel))
+        self.assertNotIn("Database", self.rows(panel))
+        self.assertEqual(self.repair_options(panel), [])
+
+    def test_text_of_the_archive_is_escaped(self):
+        path = "shop/<img src=x>.php"
+        panel = self.schema_panel(report(complete=False, reason="<img src=r>",
+                                         additions=[{"table": "t", "column": "c", "at": [at(path)]}],
+                                         problems=[{**at(path), "reason": "<img src=p>"}], broken=[at(path)]))
+        box = self.schema_box(panel)
+        self.assertFalse(box.xpath(".//img"))
+        for expected in (path + ":4", "<img src=r>", "<img src=p>"):
+            self.assertIn(expected, self.text(box))
+
+    def test_report_is_shown_after_a_failed_start_and_after_end(self):
+        folder = self.shop()
+        self.with_report(report(additions=ADDITIONS))
+        for site in ({"state": "failed", "reason": "schema_repair_failed"},
+                     {"state": "ended", "sandbox": None}):
+            self.write_site(folder, **site)
+            self.assertIsNotNone(self.schema_box(self.panel("shop")), site)
+        self.state["running"] = False
+        self.write_site(folder, sandbox=OPEN)
+        self.assertIsNotNone(self.schema_box(self.panel("shop")))
+        self.state["active"] = True
+        self.write_site(folder, state="running", updated=10**12)
+        self.assertIsNone(self.schema_box(self.panel("shop")))
+
+    def test_failed_new_start_does_not_describe_the_earlier_sandbox(self):
+        panel = self.schema_panel(report(additions=ADDITIONS, repaired=True), state="failed", reason="timeout")
+        self.assertNotIn("Database", self.rows(panel))
+        self.assertNotIn("repaired, not as supplied", self.text(panel))
+
+    def test_saved_record_shows_the_report_and_the_repaired_sandbox(self):
+        folder = self.shop()
+        sandbox = {"state": "open", "url": URL, "logins": [], "path": "", "run_id": RUN, "repaired": True}
+        site = site_sandbox._site("open", run_id=RUN, sandbox=sandbox,
+                                  schema_report=report(additions=ADDITIONS, repaired=True))
+        self.assertTrue(site_sandbox._save_site(site_sandbox.RevisionStore(folder.parent), folder,
+                                                 (folder / ".owner").read_text(encoding="utf-8").strip(), site))
+        panel = self.panel("shop")
+        self.assertIn("Repaired database.", self.text(self.schema_box(panel)))
+        self.assertIn("repaired, not as supplied", self.text(panel))
+        # The report of a later start that failed is gone, and the earlier sandbox is still repaired.
+        self.write_site(folder, state="failed", reason="timeout", sandbox=sandbox)
+        panel = self.panel("shop")
+        self.assertIsNone(self.schema_box(panel))
+        self.assertIn("repaired, not as supplied", self.text(panel))
+
+    def test_repair_is_queued_only_when_chosen_and_possible(self):
+        folder = self.shop()
+        url = "/studio/shop/site/start"
+        saved = {"value": None}
+
+        def read(path):
+            return {"state": "ended", "schema_report": saved["value"]}
+
+        with patch("codevisor.web.app.read_site", read), \
+                patch("codevisor.web.app.enqueue_site", return_value=True) as queue:
+            for value in (None, report(), {**report(additions=ADDITIONS), "checked": -1}):
+                saved["value"] = value
+                response = self.post(url, repair="1")
+                self.assertEqual(response.status_code, 409, value)
+                self.assertIn(b"Start the application with the supplied database first.", response.data)
+            saved["value"] = report(additions=ADDITIONS)
+            for bad in ("0", "yes"):
+                self.assertEqual(self.post(url, repair=bad).status_code, 400, bad)
+            self.assertEqual(self.client.post(url, data={"repair": "1"}).status_code, 403)
+            self.assertEqual(self.session("someone-else").post(
+                url, data={"repair": "1", "request_token": TOKEN}).status_code, 403)
+            queue.assert_not_called()
+            self.assertEqual(self.post(url, repair="1").status_code, 303)
+            self.assertIs(queue.call_args.kwargs["repair"], True)
+            for data in ({}, {"repair": ""}):
+                self.assertEqual(self.post(url, **data).status_code, 303)
+                self.assertNotIn("repair", queue.call_args.kwargs)

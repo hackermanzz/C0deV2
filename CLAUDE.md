@@ -18,6 +18,7 @@ The table below contains the categories, file paths and purpose to all files wit
 | Static analysis | `codevisor/analysis/explorer_index.py` | Read-only navigation index for a revision |
 | Static analysis | `codevisor/analysis/entry_points.py` | Web entry points, request guards, authorization findings and reachability (proven paths, and assumed paths through ambiguous method calls) |
 | Static analysis | `codevisor/analysis/project_type.py` | Project type of an upload (plugin, standalone application, unsupported) with evidence; for an application also the database API, connection settings, SQL file, web root and URL folder |
+| Static analysis | `codevisor/analysis/sql_statements.py` | Collects the SQL statements of an application's database calls, with file and line, for the schema check |
 | Static analysis | `codevisor/analysis/hook_values.py` | Constant evaluation of WordPress registration arguments |
 | Static analysis | `codevisor/analysis/content_exposure.py` | Protected post content returned by unauthenticated WordPress handlers |
 | Static analysis | `codevisor/analysis/taint_engine.py` | Source-level taint engine over the tree-sitter AST |
@@ -38,7 +39,7 @@ The table below contains the categories, file paths and purpose to all files wit
 | Connector | `codevisor/review/account_service.py` | Compose `accounts` service: CLI sign-in and model sockets for Codex/Claude |
 | Connector | `codevisor/review/connect_codex.py`, `codevisor/review/connect_claude.py` | Codex and Claude Code CLI calls run by the `accounts` service |
 | Connector | `codevisor/review/codex_link.py`, `codevisor/review/claude_link.py` | Socket clients from the broker to the account model sockets |
-| Connector | `codevisor/review/review_broker.py` | Broker HTTP: `/confirm/status`, `/confirm/run`, `/confirm/start`, `/confirm/close`, `/confirm/query-log`, `/spec`, plus review, triage, summary and validator requests |
+| Connector | `codevisor/review/review_broker.py` | Broker HTTP: `/confirm/status`, `/confirm/run`, `/confirm/start`, `/confirm/close`, `/confirm/query-log`, `/confirm/state`, `/spec`, plus review, triage, summary and validator requests |
 | Connector | `codevisor/review/review_protocol.py` | Provider names and the tool-free model review protocol |
 | Connector | `codevisor/review/automatic_review.py` | Bounded model review of flow leads and input markers |
 | Connector | `codevisor/review/triage_protocol.py` | Per-finding triage contract: bundle, verdict schema, `TRIAGE_SYSTEM`; `WRITING_STYLE` (ASD-STE100 rule added to every model prompt that writes text for people) |
@@ -51,8 +52,9 @@ The table below contains the categories, file paths and purpose to all files wit
 | Connector | `codevisor/review/finding_summary.py` | Worker job: writes the findings summary |
 | Connector | `codevisor/review/connector_protocol.py` | Account names, operations and Claude return-code check shared by web and accounts |
 | Dynamic sandbox | `codevisor/sandbox/connect_confirm.py` | Compose `sandbox` service: serves the broker's socket, reads uploads from the revisions volume, runs a test, starts a standalone application, keeps/closes sandboxes (`--close`, `--list-open`, `--close-all`) |
-| Dynamic sandbox | `codevisor/sandbox/confirm_sandbox.py` | Docker lifecycle: `BaseSandbox` (internal network, runner, relay, cleanup) and the WordPress `Sandbox`; MariaDB, WordPress, runner, loopback relay for kept sandboxes (checked from inside the relay container); `read_query_log` reads a kept sandbox's MariaDB query log, optionally filtered |
+| Dynamic sandbox | `codevisor/sandbox/confirm_sandbox.py` | Docker lifecycle: `BaseSandbox` (internal network, runner, relay, cleanup) and the WordPress `Sandbox`; MariaDB, WordPress, runner, loopback relay for kept sandboxes (checked from inside the relay container); `read_query_log` reads a kept sandbox's MariaDB query log, optionally filtered; `sandbox_running` tells if a kept sandbox's containers run |
 | Dynamic sandbox | `codevisor/sandbox/confirm_standalone.py` | `StandaloneSandbox`: web and database containers of a standalone PHP application, SQL import and the application's database account |
+| Dynamic sandbox | `codevisor/sandbox/schema_check.py` | Compares the collected statements with the supplied database through `EXPLAIN` errors on an empty copy; lists the missing tables and columns |
 | Dynamic sandbox | `codevisor/sandbox/site_sandbox.py` | Project record (`.project.json`), owner's type choice and settings, start plan, and the worker job that starts an application (`.site-sandbox.json`) |
 | Dynamic sandbox | `codevisor/sandbox/confirm_environment.py` | Picks WordPress/PHP/MariaDB images from plugin headers, or for a pinned PHP version (newest WordPress with an official image for it; a cached one first); builds the image for standalone applications |
 | Dynamic sandbox | `codevisor/sandbox/confirm_plugin.py` | Inspects and repackages the uploaded plugin archive |
@@ -60,7 +62,7 @@ The table below contains the categories, file paths and purpose to all files wit
 | Dynamic sandbox | `codevisor/sandbox/confirm_oracles.py` | Pure oracle functions that decide the result |
 | Dynamic sandbox | `codevisor/sandbox/confirm_runner.py` | Runs inside the runner container: request, listener, egress check, relay, headless-Chromium screenshot |
 | Dynamic sandbox | `codevisor/sandbox/confirm_protocol.py` | Shared contract: specs (incl. the operator's `manual` steps, `screenshots` and optional `php`), start plans of standalone applications, run requests (optional operator `php`), `PHP_CHOICES`, results, validation |
-| Dynamic sandbox | `codevisor/sandbox/confirm_link.py` | Unix socket between the broker (client) and the sandbox service (server): run, start, close and query-log requests; validates requests and results |
+| Dynamic sandbox | `codevisor/sandbox/confirm_link.py` | Unix socket between the broker (client) and the sandbox service (server): run, start, close, query-log and state requests; validates requests and results |
 | Dynamic sandbox | `codevisor/sandbox/finding_confirm.py` | Worker job: asks Claude for specs, runs them, stores results, transcripts and closed sandboxes |
 | Dynamic sandbox | `docker/confirm/mu-plugins/codevisor-probe.php` | Probe mu-plugin copied into each sandbox |
 | Dynamic sandbox | `docker/confirm/Dockerfile.wp`, `docker/confirm/Dockerfile.app`, `docker/confirm/Dockerfile.runner` | Sandbox images: WordPress, standalone PHP applications, and the runner (it carries Chromium for screenshots) |
@@ -82,7 +84,7 @@ The table below contains the categories, file paths and purpose to all files wit
 | Docs | `docs/taint-traces-lost-findings.md` | Reason for each finding that taint engine version 4 removed on the sample plugins |
 | Docs | `docs/taint-checks-lost-findings.md` | Reason for each finding that taint engine version 5 removed on the sample plugins |
 | Docs | `docs/prompts/taint-gaps.md` | Plan for the known gaps of the taint engine: milestones A (done), B (built, live review open) and C (built) |
-| Docs | `docs/prompts/standalone-sandbox.md` | Plan for dynamic tests of standalone PHP applications: milestones A (built) and B to E (not built) with test requirements |
+| Docs | `docs/prompts/standalone-sandbox.md` | Plan for dynamic tests of standalone PHP applications: milestones A and B (built) and C to E (not built) with test requirements |
 | Docs | `docs/CLASSIC_INTERFACE.md`, `docs/images/` | Illustrated guide to the classic interface |
 | Samples | `samples/php/` | Historical PHP samples (`examples/`, `test-files/`) |
 | Samples | `samples/wordpress-plugins/` | Public plugin archives with `PROVENANCE.md` |

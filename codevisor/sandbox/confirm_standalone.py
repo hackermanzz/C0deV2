@@ -15,6 +15,7 @@ import tarfile
 import time
 
 from codevisor.sandbox.confirm_sandbox import DB_CAPS, DB_LOG, BaseSandbox, SandboxError, run_docker
+from codevisor.sandbox.schema_check import SchemaCheck
 
 APP_ROOT = "/var/www"
 SOCKET_DIR = "/run/mysqld"
@@ -28,6 +29,16 @@ IMPORT_SECONDS = 120
 IMPORT_SCRIPT = ('limit=$1; shift; timeout -k 5 "$limit" mariadb --batch --binary-mode --sandbox --local-infile=0 '
                  '--max-allowed-packet=64M "$@" >/dev/null 2>/tmp/cvm-import.err; status=$?; '
                  'head -c 2000 /tmp/cvm-import.err >&2; exit $status')
+# $1 is the time limit, $2 the text of the last row, the rest are client arguments. The rows of EXPLAIN are dropped.
+# Standard output is empty unless the last statement ran.
+CHECK_SCRIPT = ('limit=$1; last=$2; shift 2; timeout -k 5 "$limit" mariadb --batch --skip-column-names --binary-mode '
+                '--force --default-character-set=utf8mb4 --max-allowed-packet=64M "$@" '
+                '>/tmp/cvm-check.out 2>/tmp/cvm-check.err; tail -n 1 /tmp/cvm-check.out | grep -Fx "$last"; '
+                'grep -a "^ERROR " /tmp/cvm-check.err | head -c 2000000 >&2; '
+                'rm -f /tmp/cvm-check.out /tmp/cvm-check.err')
+CHECK_SECONDS = 60  # for the whole schema check
+CHECK_STATEMENT_SECONDS = 2
+MAX_TABLES = 1000
 CREATES_TABLE = re.compile(rb"\bCREATE\s+(?:OR\s+REPLACE\s+)?TABLE\b", re.I)
 
 
@@ -42,9 +53,16 @@ def site_target(name, app):
     if app["siblings"] and root:
         parent = root.rpartition("/")[0]
         parent = parent + "/" if parent else ""
-        # Files next to the web root stay outside the folder that Apache serves.
-        if name.startswith(parent) and name[len(parent):].split("/")[0] != "html":
-            return name[len(parent):]
+        if not name.startswith(parent):
+            return None
+        relative = name[len(parent):]
+        first = relative.split("/")[0]
+        # Files next to the web root go where `..` from the web root leads. With a URL folder that is the served
+        # folder, and nothing may land in or replace the application's own folder. Without one it is above the
+        # served folder, and a folder called `html` would become the served folder.
+        if app["url_path"]:
+            return None if first == app["url_path"] else "html/" + relative
+        return None if first == "html" else relative
     return None
 
 
@@ -76,20 +94,23 @@ def _identifier(value):
 
 
 class StandaloneSandbox(BaseSandbox):
-    """`app` is a start plan that passed confirm_protocol.validate_app, `files` the tar from site_files and `sql`
-    the bytes of the plan's SQL file."""
+    """`app` is a start plan that passed confirm_protocol.validate_app, `files` the tar from site_files, `sql`
+    the bytes of the plan's SQL file and `schema_check` the request's part that passed validate_schema_check.
+
+    `schema` is the report of the schema check, or None when there was none."""
 
     web_key = "web"
     address_key = "db"  # The web container uses the database container's network.
 
-    def __init__(self, run_id, *, app_image, db_image, runner_image, app, files, sql=None, runner=run_docker,
-                 max_seconds=600, sleep=time.sleep, keep=False):
+    def __init__(self, run_id, *, app_image, db_image, runner_image, app, files, sql=None, schema_check=None,
+                 runner=run_docker, max_seconds=600, sleep=time.sleep, keep=False):
         super().__init__(run_id, db_image=db_image, runner_image=runner_image, runner=runner,
                          max_seconds=max_seconds, sleep=sleep, keep=keep)
         if sql is not None and len(sql) > MAX_SQL:
             raise SandboxError("The SQL file is larger than %d MiB" % (MAX_SQL // 1024 // 1024),
                                reason="sql_import_failed")
         self.app_image, self.app, self.files, self.sql = app_image, app, files, sql
+        self.schema_check, self.schema = schema_check, None
         self.socket_volume = "cvm-%s-sock" % self._tag
         # The harness's own database account: the application's account can have any password, or none.
         self._admin = "cvm_harness_" + secrets.token_hex(4)
@@ -188,10 +209,13 @@ class StandaloneSandbox(BaseSandbox):
                               % (account, account, _string(database["password"]), scope, account, option))
         self._query(self._admin, password, "".join(statements), "The application's account could not be created")
         self.log("database %s ready for user %s" % (name, database["user"]))
+        if self.schema_check is not None:
+            self._check_schema(password, name)
 
     def _import(self, password, database):
+        # The query log is off for this session only, so it shows the application's queries and not the SQL file's.
         argv = ["sh", "-c", IMPORT_SCRIPT, "sh", str(IMPORT_SECONDS), "--user=" + self._admin,
-                "--database=" + database["name"]]
+                "--database=" + database["name"], "--init-command=SET SESSION sql_log_off=1"]
         code, _, err = self._exec("db", argv, user="mysql", env=("MYSQL_PWD=" + password,), input=self.sql,
                                   timeout=IMPORT_SECONDS + 30)
         if code != 0:
@@ -208,11 +232,137 @@ class StandaloneSandbox(BaseSandbox):
             if count == "0":
                 raise SandboxError("The SQL file made no table in the database %s. It uses another database."
                                    % database["name"], reason="sql_import_failed")
-        state = self._query(self._admin, password, "SELECT @@global.general_log, @@global.general_log_file, "
-                            "@@global.log_output;\n", "The query log could not be checked")
-        if state.split("\t") != ["1", DB_LOG, "FILE"]:
-            raise SandboxError("The SQL file changed the query log settings")
+        self._require_query_log(password, "The SQL file changed the query log settings")
         self.log("SQL file imported (%d bytes)" % len(self.sql))
+
+    def _require_query_log(self, password, failure):
+        state = self._query(self._admin, password, "SELECT @@global.general_log, @@global.general_log_file, "
+                            "@@global.log_output, @@global.sql_log_off;\n", "The query log could not be checked")
+        if state.split("\t") != ["1", DB_LOG, "FILE", "0"]:
+            raise SandboxError(failure)
+
+    # The schema check -------------------------------------------------------------------------------------
+
+    def _check_schema(self, password, name):
+        """Compare the application's statements with its database, on an empty copy of the tables. Add what is
+        missing to the application's database only when the owner asked for that."""
+        copy, checker, secret = "cvm_check_" + secrets.token_hex(4), "cvm_check_" + secrets.token_hex(4), \
+            secrets.token_hex(16)
+        started = time.monotonic()
+        # The application's files are not there yet, so no query of the application can be lost. The account of the
+        # check has no right to switch the log.
+        self._query(self._admin, password, "SET GLOBAL general_log=0;\n", "The query log could not be stopped")
+        account = "%s@'localhost'" % _identifier(checker)
+        try:
+            tables, views = self._copy_tables(password, name, copy)
+            self._query(self._admin, password, "CREATE USER %s IDENTIFIED BY %s;\nGRANT SELECT, INSERT, UPDATE, DELETE "
+                        "ON %s.* TO %s;\n" % (account, _string(secret), _identifier(copy.replace("_", "\\_")), account),
+                        "The account of the schema check could not be created")
+            check = SchemaCheck(
+                self.schema_check, database=name, copy=copy, tables=tables, views=views,
+                explain=lambda statements: self._explain(checker, secret, copy, statements),
+                add=lambda table, column: self._add(password, copy, table, column),
+                remove=lambda table, column: self._execute(password, [
+                    "ALTER TABLE %s.%s DROP COLUMN %s" % (_identifier(copy), _identifier(table), _identifier(column))],
+                    "The schema check could not change its copy"),
+                expired=lambda: time.monotonic() - started > CHECK_SECONDS)
+            self.schema = check.run()
+        except SandboxError as error:
+            if error.reason == "timeout":
+                raise
+            # The application can start without the check, and the owner sees that the check failed.
+            self.schema = {"complete": False, "reason": ("The schema check failed: %s" % error)[:500],
+                           "repaired": False, "checked": 0, "not_checked": len(self.schema_check["statements"]),
+                           "additions": [], "problems": [], "broken": []}
+        self._query(self._admin, password, "DROP USER IF EXISTS %s;\nDROP DATABASE IF EXISTS %s;\n"
+                    "SET GLOBAL general_log=1;\n" % (account, _identifier(copy)), "The query log could not be started again")
+        self._require_query_log(password, "The query log did not start again after the schema check")
+        additions = self.schema["additions"]
+        self.log("schema check: %d statements checked, %d not checked, %d additions needed%s" % (
+            self.schema["checked"], self.schema["not_checked"], len(additions),
+            "" if self.schema["complete"] else ". " + self.schema["reason"]))
+        if self.schema_check["repair"]:
+            self._repair(password, name, additions)
+
+    def _repair(self, password, name, additions):
+        if not additions:
+            if not self.schema["complete"]:
+                raise SandboxError("The missing tables and columns are not known. " + self.schema["reason"],
+                                   reason="schema_repair_failed")
+            return
+        try:
+            for item in additions:
+                self._add(password, name, item["table"], item["column"])
+        except SandboxError as error:
+            if error.reason == "timeout":
+                raise
+            raise SandboxError("The database could not be repaired: %s" % error, reason="schema_repair_failed")
+        self.schema = dict(self.schema, repaired=True)
+        for item in additions:
+            self.log("schema repair: added %s %s" % (
+                ("table", item["table"]) if item["column"] is None
+                else ("column", "%s.%s" % (item["table"], item["column"]))))
+
+    def _execute(self, password, statements, failure):
+        """Run the harness's own statements. A hexadecimal literal keeps each one a single statement."""
+        self._query(self._admin, password, "SET SESSION sql_log_off=1; SET SESSION sql_mode='';\n" + "".join(
+            "EXECUTE IMMEDIATE CONVERT(X'%s' USING utf8mb4);\n" % text.encode("utf-8").hex()
+            for text in statements), failure)
+
+    def _add(self, password, database, table, column):
+        """Add a table with an `id` key, or a column of nullable text. Existing columns and rows do not change."""
+        target = "%s.%s" % (_identifier(database), _identifier(table))
+        self._execute(password, [
+            "CREATE TABLE %s (`id` INT NOT NULL AUTO_INCREMENT PRIMARY KEY)" % target if column is None
+            else "ALTER TABLE %s ADD COLUMN %s TEXT NULL" % (target, _identifier(column))],
+            "The table %s could not be changed" % table)
+
+    def _copy_tables(self, password, name, copy):
+        """Make a database `copy` with the same tables and no rows. Returns {table or view: columns} and the views."""
+        found = self._query(self._admin, password, (
+            "SELECT 'collation', HEX(default_collation_name) FROM information_schema.schemata WHERE schema_name=%s;\n"
+            "SELECT IF(table_type='BASE TABLE', 'table', 'view'), HEX(table_name) FROM information_schema.tables "
+            "WHERE table_schema=%s;\n"
+            "SELECT CONCAT('column ', HEX(table_name)), HEX(column_name) FROM information_schema.columns "
+            "WHERE table_schema=%s ORDER BY table_name, ordinal_position;\n") % ((_string(name),) * 3),
+            "The tables could not be listed")
+        rows = [(kind, bytes.fromhex(text).decode("utf-8")) for kind, _, text in
+                (line.partition("\t") for line in found.splitlines())]
+        tables = [text for kind, text in rows if kind == "table"]
+        views = [text for kind, text in rows if kind == "view"]
+        if len(tables) + len(views) > MAX_TABLES:
+            raise SandboxError("The database has more than %d tables" % MAX_TABLES)
+        columns = {table: [] for table in tables + views}
+        for kind, text in rows:
+            if kind.startswith("column "):
+                columns[bytes.fromhex(kind[7:]).decode("utf-8")].append(text)
+        target = _identifier(copy)
+        statements = ["CREATE DATABASE %s COLLATE %s" % (target, next(text for kind, text in rows if kind == "collation"))]
+        statements += ["CREATE TABLE %s.%s LIKE %s.%s" % (target, _identifier(table), _identifier(name),
+                                                         _identifier(table)) for table in tables]
+        for view in views:  # a table with the same column names: a view can run code of the SQL file
+            statements.append("CREATE TABLE %s.%s (%s)" % (target, _identifier(view), ", ".join(
+                "%s TEXT NULL" % _identifier(column) for column in columns[view]) or "`id` INT"))
+        self._execute(password, statements, "The tables could not be copied")
+        return columns, views
+
+    def _explain(self, user, password, database, statements):
+        """{position: (error code, message)} for the statements that EXPLAIN refuses."""
+        last = "cvm-" + secrets.token_hex(8)
+        lines = ["EXECUTE IMMEDIATE CONVERT(X'%s' USING utf8mb4);" % ("EXPLAIN " + text).encode("utf-8").hex()
+                 for text in statements]
+        argv = ["sh", "-c", CHECK_SCRIPT, "sh", str(CHECK_SECONDS), last, "--user=" + user, "--database=" + database,
+                "--init-command=SET SESSION max_statement_time=%d" % CHECK_STATEMENT_SECONDS]
+        _, out, err = self._exec("db", argv, user="mysql", env=("MYSQL_PWD=" + password,), timeout=CHECK_SECONDS + 30,
+                                 input="\n".join([*lines, "SELECT '%s';\n" % last]).encode())
+        if out.decode("utf-8", "replace").strip() != last:
+            raise SandboxError("The database did not check all statements")
+        found = {}
+        for match in re.finditer(r"^ERROR (\d+) \(\w+\) at line (\d+): (.*)$", err.decode("utf-8", "replace"), re.M):
+            position = int(match[2]) - 1
+            if 0 <= position < len(statements):
+                found.setdefault(position, (int(match[1]), match[3]))
+        return found
 
     def _unpack(self):
         code, _, err = self._exec("web", ["tar", "-x", "-C", APP_ROOT], user="www-data", input=self.files,

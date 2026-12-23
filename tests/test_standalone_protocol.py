@@ -85,6 +85,66 @@ class StartMessages(unittest.TestCase):
             with self.assertRaises((ValueError, KeyError)):
                 cp.make_start_result(RUN_ID, state, reason, sandbox=sandbox)
 
+    STATEMENT = {"path": "shop/a.php", "line": 3, "sql": "SELECT 1", "reason": None}
+    CHECK = {"statements": [STATEMENT], "creates": ["t"], "omitted": 0, "repair": False}
+    ADDITION = {"table": "cart", "column": None, "at": [{"path": "shop/a.php", "line": 3}]}
+    REPORT = {"complete": True, "reason": "", "repaired": False, "checked": 1, "not_checked": 0,
+              "additions": [ADDITION], "problems": [], "broken": []}
+
+    def test_schema_check_in_a_request(self):
+        def refused(check):
+            return cp.validate_start_request({**self.REQUEST, "schema_check": check})
+        self.assertIsNone(refused(self.CHECK))
+        self.assertIsNone(refused({**self.CHECK, "statements": [{**self.STATEMENT, "sql": None, "reason": "why"}]}))
+        for change in ({"repair": 1}, {"omitted": -1}, {"creates": [""]}, {"statements": None}, {"extra": 1},
+                       {"statements": [self.STATEMENT] * (cp.MAX_STATEMENTS + 1)}):
+            self.assertIsNotNone(refused({**self.CHECK, **change}), list(change))
+        for change in ({"path": "../a.php"}, {"line": 0}, {"line": True}, {"sql": ""}, {"sql": "a\x00b"},
+                       {"sql": "a" * (cp.STATEMENT_LIMIT + 1)}, {"reason": "both"}, {"sql": None}, {"extra": 1}):
+            self.assertIsNotNone(refused({**self.CHECK, "statements": [{**self.STATEMENT, **change}]}), list(change))
+        self.assertIsNotNone(cp.validate_start_request({**self.REQUEST, "schema_check": self.CHECK,
+                                                        "app": {**APP, "database": None, "sql_file": None}}))
+        large = [{**self.STATEMENT, "sql": "a" * cp.STATEMENT_LIMIT}] * 140
+        self.assertEqual(refused({**self.CHECK, "statements": large}), "size")
+
+    def test_schema_report_in_a_result(self):  # B-11
+        def result(**change):
+            return cp.make_start_result(RUN_ID, "open", sandbox=SANDBOX, schema={**self.REPORT, **change})
+        self.assertEqual(result()["schema"], self.REPORT)
+        self.assertNotIn("schema", cp.make_start_result(RUN_ID, "open", sandbox=SANDBOX))
+        result(complete=False, reason="Time.", repaired=True, problems=[{"path": "a.php", "line": 1, "reason": "x"}],
+               broken=[{"path": "a.php", "line": 1}])
+        for change in ({"complete": False}, {"reason": "x"}, {"repaired": True, "additions": []}, {"checked": -1},
+                       {"extra": 1}, {"problems": [{"path": "a.php", "line": 1}]}, {"broken": [{"path": "/a", "line": 1}]},
+                       {"additions": [{**self.ADDITION, "table": "a`b"}]}, {"additions": [{**self.ADDITION, "at": []}]},
+                       {"additions": [{**self.ADDITION, "column": "a;b"}]}, {"additions": [self.ADDITION] * 201}):
+            with self.assertRaises(ValueError, msg=change):
+                result(**change)
+
+    def test_names_that_a_repair_may_create(self):  # B-8
+        for name in ("cart", "order details", "tbl-1", "caf\u00e9", "a$1", "1a", "n" * 64):
+            self.assertTrue(cp.SCHEMA_NAME.fullmatch(name), name)
+        for name in ("", " a", "a ", "a`b", "a'b", 'a"b', "a;b", "a.b", "a\nb", "a\\b", "a/b", "n" * 65, "a\u202eb"):
+            self.assertFalse(cp.SCHEMA_NAME.fullmatch(name), name)
+
+    def test_schema_of_a_finding_and_its_label(self):  # B-10 and B-11
+        supplied = {"database": "supplied", "additions": [], "guessed_type": False}
+        repaired = {"database": "repaired", "additions": [self.ADDITION], "guessed_type": True}
+        for schema in (supplied, repaired):
+            value = cp.make_result(RUN_ID, "confirmed", "oracle_observed", schema=schema)
+            self.assertEqual(cp.validate_result(value, RUN_ID)["schema"], schema)
+        self.assertNotIn("schema", cp.make_result(RUN_ID, "confirmed", "oracle_observed"))
+        for change in ({"additions": []}, {"database": "supplied"}, {"database": "other"}, {"guessed_type": 1}):
+            with self.assertRaises(ValueError, msg=change):
+                cp.validate_schema_use({**repaired, **change})
+        with self.assertRaises(ValueError):
+            cp.validate_schema_use({**supplied, "guessed_type": True})
+        self.assertEqual([cp.schema_label("confirmed", supplied), cp.schema_label("confirmed", repaired),
+                          cp.schema_label("not_reproduced", supplied), cp.schema_label("not_reproduced", repaired),
+                          cp.schema_label("confirmed", None), cp.schema_label("inconclusive", supplied)],
+                         ["Confirmed as shipped", "Confirmed after schema repair", "Not reproduced", "Not reproduced",
+                          None, None])
+
     def test_wordpress_sandboxes_still_need_logins(self):
         plain = {key: value for key, value in SANDBOX.items() if key != "path"}
         with self.assertRaises(ValueError):

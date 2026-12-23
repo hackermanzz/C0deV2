@@ -7,6 +7,9 @@
 {% set position = listed.index(finding.id) if finding.id in listed else -1 %}
 {% set triage_busy = triage_state and triage_state.state in ['queued','running'] %}
 {% set ran = cview and cview.key in ['confirmed','not_reproduced','not_testable','harness_error'] %}
+{% macro schema_needs(use) %}{% if use.additions %}<p>This finding needs these additions to the supplied database:</p>
+<ul class="schema-additions">{% for item in use.additions %}<li>{{ 'Column' if item.column else 'Table' }} <code>{{ item.name }}</code> <small>needed at {% for place in item.places %}<code>{{ place }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</small></li>{% endfor %}</ul>{% endif %}
+{% if use.guessed_type %}<p class="schema-guess">The test stored the value in a guessed column. The real column can have a different type, and that can block the flaw.</p>{% endif %}{% endmacro %}
 {% macro shot_list(attempt) %}<ul class="confirm-shots">{% for shot in attempt.screenshots %}<li>
     <p><strong>{{ shot.label }}</strong> <small>as <code>{{ shot.role }}</code>, {{ shot.when }} the test · <code>{{ shot.path }}</code>{% if shot.status %} → {{ shot.status }}{% endif %}</small></p>
     {% if shot.image %}<a href="{{ url_for('studio_confirm_screenshot', filename=filename, finding=finding.id, attempt=attempt.attempt, number=shot.number) }}" target="_blank" rel="noopener"><img src="{{ url_for('studio_confirm_screenshot', filename=filename, finding=finding.id, attempt=attempt.attempt, number=shot.number) }}" alt="Screenshot: {{ shot.label }}" loading="lazy" width="640"></a>
@@ -101,12 +104,14 @@
     {% if confirmation is not none %}
     <section class="confirm-section" aria-label="Dynamic confirmation">
         <h4>{{ icon('flask') }} Dynamic test {% if cview.key %}{{ confirm_badge(crec) }}{% endif %}</h4>
+        {% if cview.schema %}{{ schema_needs(cview.schema) }}{% endif %}
         {% if cview.key %}
         {% if crec.reason in confirm_reasons %}<p>{{ confirm_reasons[crec.reason] }}</p>{% endif %}
         {% if crec.detail %}<p><small>Detail: {{ crec.detail }}</small></p>{% endif %}
         {% if crec.observations %}<h5>Observations</h5><ul class="confirm-observations">{% for item in crec.observations %}<li><strong>{{ item.label }}</strong> {{ item.text }}</li>{% endfor %}</ul>{% endif %}
         {% if confirm_sandbox %}
         <div class="confirm-sandbox confirm-sandbox-{{ confirm_sandbox.state }}">
+            {% if confirm_sandbox.state in ['open', 'stopped'] %}
             {% if confirm_sandbox.state == 'open' %}
             <h5>{{ icon('flask') }} Sandbox open on this computer</h5>
             {% if confirm_sandbox.admin %}<p>The WordPress site this test ran on, with the plugin installed, stays up until you press <strong>End</strong>. It is reachable only from this computer, and it still has no internet access.</p>
@@ -126,6 +131,10 @@
                 <input type="search" name="q" class="tool-select" maxlength="200" aria-label="Filter the query log" placeholder="Filter: marker, table name…">
                 <button class="tool" title="Opens the newest queries the sandbox's database ran, in a new tab">{{ icon('search') }}<span>Query log</span></button>
             </form>
+            {% else %}
+            <h5>{{ icon('flask') }} Sandbox stopped</h5>
+            <p>The containers of this sandbox are stopped, so its site cannot be opened. Press <strong>End</strong> to remove it.</p>
+            {% endif %}
             <form method="post" action="{{ url_for('studio_confirm_end', filename=filename, finding=finding.id, **finding_filters) }}">
                 <input type="hidden" name="request_token" value="{{ request_token() }}">
                 <button class="tool danger" title="Remove the sandbox's containers, network and data">{{ icon('cross') }}<span>End</span></button>
@@ -155,8 +164,9 @@
             <p class="ai-note"><small>The test plan Claude wrote, and everything the sandbox ran for it: the fixed harness scripts with their inputs, and every HTTP request and response. Shown as text, as data from the test.</small></p>
             {% for item in confirm_attempts %}
             <section class="transcript-attempt">
-                <h5>Attempt {{ item.attempt }}{% if item.model %} <small>plan by <code>{{ item.model }}</code></small>{% endif %} · {{ confirm_labels.get(item.result, item.result) }}{% if item.reason %} <small>({{ item.reason }})</small>{% endif %}</h5>
+                <h5>Attempt {{ item.attempt }}{% if item.model %} <small>plan by <code>{{ item.model }}</code></small>{% endif %} · {{ (item.schema and item.schema.label) or confirm_labels.get(item.result, item.result) }}{% if item.reason %} <small>({{ item.reason }})</small>{% endif %}</h5>
                 {% if item.detail %}<p><small>{{ item.detail }}</small></p>{% endif %}
+                {% if item.schema %}{{ schema_needs(item.schema) }}{% endif %}
                 {% if not item.ran %}<p><small>Nothing ran for this attempt: the plan was refused before the sandbox started.</small></p>{% endif %}
                 {% if item.spec %}<details><summary>Test plan (from Claude)</summary><pre class="transcript-code">{{ item.spec }}</pre></details>{% endif %}
                 {% if item.values_text %}<details><summary>Placeholder values</summary><pre class="transcript-code">{{ item.values_text }}</pre></details>{% endif %}

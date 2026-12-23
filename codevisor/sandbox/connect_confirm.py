@@ -300,7 +300,7 @@ class Helper:
         state["box"] = box = self.standalone_factory(
             run_id, app_image=env["images"]["app"]["tag"], db_image=env["images"]["mariadb"]["tag"],
             runner_image=env["images"]["runner"]["tag"], app=app, files=files, sql=sql, runner=self.runner,
-            max_seconds=SANDBOX_SECONDS, keep=True)
+            schema_check=request.get("schema_check"), max_seconds=SANDBOX_SECONDS, keep=True)
         with box as live:
             return live.open_for_owner()
 
@@ -308,7 +308,17 @@ class Helper:
         evidence, box, run_id = state["evidence"], state["box"], request["run_id"]
         status = "open" if sandbox is not None else "failed"
         setup_log = box.setup_log() if box is not None else ""
-        path = None
+        schema = getattr(box, "schema", None)
+        fields = {"environment": state["environment"], "setup_log": setup_log, "schema": schema,
+                  "evidence_path": evidence.relative if evidence is not None else None, "duration_ms": duration}
+        # Validate before the evidence is written, so that the run index never says "open" for a closed sandbox.
+        try:
+            answer = make_start_result(run_id, status, reason, detail, sandbox=sandbox, **fields)
+        except ValueError:
+            # Never leave a sandbox open that nobody can reach or end.
+            self.close(run_id)
+            status, reason, detail = "failed", "invalid_response", "The sandbox details were unusable."
+            answer = make_start_result(run_id, status, reason, detail)
         if evidence is not None:
             summary = {"schema": 1, "run_id": run_id, "revision": request["revision"], "finding": "site",
                        "state": status, "reason": reason, "detail": detail, "duration_ms": duration,
@@ -317,22 +327,24 @@ class Helper:
             record = dict(state["record"], egress=(getattr(box, "setup_info", None) or {}).get("egress"))
             try:
                 evidence.write({"environment.json": _json(record), "summary.json": _json(summary),
-                                "logs/setup.log": setup_log})
-                path = evidence.relative
+                                "logs/setup.log": setup_log,
+                                **({"schema.json": _json(schema)} if schema is not None else {})})
+                evidence.update_index({"result": status, "reason": reason})
             except OSError:
+                answer["evidence_path"] = None
                 self.log("evidence could not be written")
-        fields = {"environment": state["environment"], "setup_log": setup_log, "evidence_path": path,
-                  "duration_ms": duration}
-        try:
-            return make_start_result(run_id, status, reason, detail, sandbox=sandbox, **fields)
-        except ValueError:
-            # Never leave a sandbox open that nobody can reach or end.
-            self.close(run_id)
-            return make_start_result(run_id, "failed", "invalid_response", "The sandbox details were unusable.")
+        return answer
 
     def close(self, run_id):
         """Remove a kept sandbox (or whatever is left of the run). Idempotent."""
         return sandbox_module.close_kept(run_id, self.runner)
+
+    def running(self, run_id):
+        """True when the run's sandbox containers run. Raises OSError when Docker does not answer."""
+        try:
+            return sandbox_module.sandbox_running(run_id, self.runner)
+        except sandbox_module.SandboxError as error:
+            raise OSError(str(error)) from error
 
     def query_log(self, run_id, search):
         """A kept sandbox's newest query-log entries ({"log", "matched", "shown"}), or None if it is not kept."""

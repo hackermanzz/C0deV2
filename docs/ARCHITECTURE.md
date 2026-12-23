@@ -57,6 +57,8 @@ The owner verifies a dynamic test by seeing what ran and by using the same site.
   - The sandbox's `wp-config` accepts the browser's `Host` header only when it matches `cvm-<run>.localhost:<port>`. The harness keeps `http://wp`.
   - Each sandbox gets its own `*.localhost` name, so login cookies of different sandboxes and Studio stay apart.
 - **Lifetime.** Kept resources survive `sweep()`.
+  - A run counts as kept only if its relay container exists, running or stopped. The `sweep()` at service start removes a run that stopped before that. If Docker cannot list the kept runs, `sweep()` removes nothing.
+  - Studio asks for the state of an open sandbox (`POST /confirm/state`, then `{"kind": "state", "run_id"}` on the link). If the relay, database or web container does not run, Studio shows **Sandbox stopped**, hides the links and keeps **End**. If the state is not known, Studio shows the sandbox as open. Nothing is removed automatically.
   - **End** goes from Studio to `POST /confirm/close` on the broker, then to the link's `{"kind": "close", "run_id"}`, then to the helper's `close_kept`, which removes by run label. Removing by label lets End work after a helper restart.
   - The link answers busy while a test holds the stream, so End never waits behind a run.
   - Ended run ids go to `.findings-sandboxes.json` through `RevisionStore.update_private_artifact`. The web service never rewrites the worker's `.findings-confirm.json`.
@@ -379,11 +381,11 @@ Evidence. Evidence is written to `confirmations/<revision>/<finding>/<UTC>-<run8
 - `oracle.json`
 - `logs/`
 
-The same folder level also holds `confirmations/<revision>/index.json`, which lists each run. Studio shows the compact result, the versions, observations, the spec summary, rejections and the evidence path. SARIF adds `properties["codevisor/confirmation"]`. No result hides a finding.
+The same folder level also holds `confirmations/<revision>/index.json`, which lists each run. Each start of a standalone application is also in this list, with `finding` set to `site` and `result` set to `open` or `failed`. Studio shows the compact result, the versions, observations, the spec summary, rejections and the evidence path. SARIF adds `properties["codevisor/confirmation"]`. No result hides a finding.
 
 ### Standalone PHP applications
 
-This is milestone A of the [plan](prompts/standalone-sandbox.md). The owner can start an uploaded PHP application. No automatic test runs on it.
+These are milestones A and B of the [plan](prompts/standalone-sandbox.md). The owner can start an uploaded PHP application. No automatic test runs on it.
 
 Flow:
 
@@ -398,7 +400,7 @@ Containers. `BaseSandbox` has the network, runner, relay, egress check and clean
 - `web` (`docker/confirm/Dockerfile.app`: Apache, PHP, `mysqli`, `pdo_mysql`, `gd`, `mbstring`) shares the network of `db` and its socket folder. Thus `localhost`, `127.0.0.1` and a custom host name work, and the application's files do not change.
 - The socket folder is a labelled volume in memory. `web` mounts it read-only. No host folder is mounted.
 - All containers have a read-only root, no capabilities except `SETUID` and `SETGID`, and limits for memory and processes. Only the relay publishes a port, on `127.0.0.1`.
-- A file next to the web root is copied only if the code reads it. It stays outside the folder that Apache serves.
+- A file next to the web root is copied only if the code reads it. Without a URL folder it stays outside the folder that Apache serves. With a URL folder it goes next to that folder, below `html/`, so that `..` from the web root reaches it. A browser can then open it, as on a usual local server.
 
 SQL file. It is untrusted.
 
@@ -406,6 +408,20 @@ SQL file. It is untrusted.
 - The limits are 32 MiB and 120 seconds. An error stops the start.
 - The service then creates the account that the application expects. The harness uses a separate account with a random password.
 - The SQL mode follows the server version in the header of the SQL file.
+- The import session does not write to the query log. The start fails if the SQL file changed the global settings of the log.
+
+Schema check. It runs at each start with a database, after the SQL import and before the application's files are unpacked.
+
+1. The worker reads the SQL text of each database call (`analysis/sql_statements.py`). A variable in the place of a value becomes `1`. A variable in any other place makes the statement **not checked**. The evaluation has a step limit for each call and for the upload.
+2. The start request carries the statements (`schema_check`). A start request can have 1 MiB. Other requests keep the smaller limit.
+3. The sandbox service makes an empty copy of the tables in a separate database. A view becomes a table with the same column names.
+4. `sandbox/schema_check.py` sends each statement as `EXPLAIN`. The account can only read and write rows of the copy. Each statement is one hexadecimal literal, so it cannot start a second statement. The limits are 2 seconds for a statement, and 60 seconds, 80 rounds and 200 additions for the check.
+5. Error 1146 gives a missing table, and error 1054 gives a missing column. The check adds it to the copy and repeats. It adds a column only if its table is clear. It reports all other errors.
+6. The copy and its account are removed. The query log is off during the check. The start fails if the log does not start again.
+
+Repair. The first start always uses the supplied database. If the saved report has additions, Studio offers **Add the missing tables and columns**. The sandbox then adds tables with an `id` key and columns of nullable text. It does not change an existing table, column or row, or the application's files. A failed check does not stop a normal start. It stops a repaired start.
+
+The report is in `.site-sandbox.json` (`schema_report`), in `schema.json` of the evidence and in Studio. Test results and transcripts of a finding have an optional `schema` field. `confirm_protocol.schema_label` makes the label from it. Milestone C will write this field.
 
 Passwords. `.project.json` holds the database password of the application, because the start needs it. Studio shows only where the password comes from. The password is not in the logs, the query log or the evidence.
 

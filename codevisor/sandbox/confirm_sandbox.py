@@ -7,7 +7,8 @@ writable path is tmpfs and every resource carries the label `codevisor.confirm=<
 
 Kept sandboxes (a test the owner started from Studio) also carry `codevisor.confirm.keep=1`. After the test, a
 relay container joins the internal network and publishes one port on 127.0.0.1 that forwards to WordPress only.
-WordPress itself stays on the internal network. Kept sandboxes survive the sweep until `close_kept`.
+WordPress itself stays on the internal network. Kept sandboxes survive the sweep until `close_kept`. A run counts as
+kept only once its relay container exists, so the sweep removes a run that stopped before that.
 """
 
 import ipaddress
@@ -82,19 +83,32 @@ def _labelled(runner, list_args, label):
     return pairs
 
 
+def _kept_runs(runner):
+    """Run ids that have the keep label and a relay container (running or stopped), or None when Docker cannot
+    list them. A run that stopped before its relay started is not kept: nobody can reach it."""
+    try:
+        code, out, _ = runner(["ps", "-a", "--filter", "label=" + KEEP_LABEL, "--format",
+                               "{{.Names}} " + _RUN_FORMAT], None, 60)
+        if code != 0:
+            return None
+        lines = [line.split() for line in out.decode().splitlines()]
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+    return sorted({line[1] for line in lines if len(line) == 2 and re.fullmatch(r"[0-9a-f]{32}", line[1])
+                   and line[0] == "cvm-%s-relay" % line[1][:8]})
+
+
 def list_kept(runner=run_docker):
     """Run ids of sandboxes kept open for their owner."""
-    try:
-        return sorted({run for _, run in _labelled(runner, ["ps", "-a", "--filter"], KEEP_LABEL)
-                       if re.fullmatch(r"[0-9a-f]{32}", run)})
-    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
-        return []
+    return _kept_runs(runner) or []
 
 
 def sweep(runner=run_docker):
     """Remove every resource of earlier runs (crash leftovers), except sandboxes kept open for their owner.
-    Returns the number removed."""
-    kept = set(list_kept(runner))
+    Removes nothing when the kept ones cannot be listed. Returns the number removed."""
+    kept = _kept_runs(runner)
+    if kept is None:
+        return 0
     removed = 0
     for kind, list_args, remove in _RESOURCES:
         try:
@@ -121,6 +135,20 @@ def close_kept(run_id, runner=run_docker):
         except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
             continue
     return removed
+
+
+def sandbox_running(run_id, runner=run_docker):
+    """True when the run's relay, database and web containers all run. Changes nothing."""
+    if not re.fullmatch(r"[0-9a-f]{32}", run_id or ""):
+        raise ValueError("Invalid run id")
+    code, out, err = runner(["ps", "-a", "--filter", "label=%s=%s" % (LABEL, run_id), "--format",
+                             "{{.Names}} {{.State}}"], None, 60)
+    if code != 0:
+        raise SandboxError("docker ps failed: %s" % _text(err))
+    lines = (line.split() for line in out.decode("utf-8", "replace").splitlines())
+    running = {line[0] for line in lines if len(line) == 2 and line[1] == "running"}
+    prefix = "cvm-%s-" % run_id[:8]
+    return {prefix + "relay", prefix + "db"} <= running and bool({prefix + "wp", prefix + "web"} & running)
 
 
 QUERY_LOG_READ = 8 * 1024 * 1024

@@ -62,11 +62,14 @@ class ConfirmStudioTests(TestCase):
                          "job": {"state": "done", "provider": "claude_code", "model": "claude-test", "job": "j",
                                  "started": 0, "finished": 1, "requested": 1, "done": 1, "failed": 0,
                                  "trigger": "auto"}}
-        self.state = {"active": False, "helper": True}
+        self.state = {"active": False, "helper": True, "running": True}
+        self.asked = []
         for target, new in (("codevisor.web.app.read_confirmation", lambda folder, ids=None: self.document),
                             ("codevisor.web.app.confirmation_active", lambda connection, name: self.state["active"]),
                             ("codevisor.web.app.helper_connected", lambda socket_path=None: self.state["helper"]),
-                            ("codevisor.web.app.claude_connected", lambda: [])):
+                            ("codevisor.web.app.claude_connected", lambda: []),
+                            ("codevisor.web.app.sandbox_running",
+                             lambda path, run_id: self.asked.append(run_id) or self.state["running"])):
             patcher = patch(target, new)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -122,6 +125,61 @@ class ConfirmStudioTests(TestCase):
         self.assertEqual(len(found), len(self.ids), "no result hides a finding")
         row = page.xpath(f"//*[@id='finding-list']/article[@data-finding='{self.ids[0]}']")[0]
         self.assertIn("Not yet reviewed by AI", row.text_content())
+
+    def schema_entry(self, result, database="supplied", guessed=False, **extra):
+        additions = [] if database == "supplied" else [
+            {"table": "orders", "column": None, "at": [{"path": "a.php", "line": 3}]},
+            {"table": "items", "column": "<b>", "at": [{"path": "<i>.php", "line": 9}]}]
+        if additions:
+            additions[1]["column"] = "bcity"
+        schema = {"database": database, "additions": additions, "guessed_type": guessed}
+        reason = {"confirmed": "oracle_observed", "not_reproduced": "oracle_silent",
+                  "not_testable": "no_oracle"}[result]
+        return entry(result, reason, schema=schema, **extra)
+
+    def badge_texts(self, ident):
+        """The result badge of one finding in the list and in the detail panel."""
+        page = self.detail(ident)
+        listed = page.xpath(f"//*[@id='finding-list']/article[@data-finding='{ident}']//*[@data-confirm]")
+        panel = page.xpath("//*[@id='finding-detail']//*[contains(@class,'confirm-section')]/h4//*[@data-confirm]")
+        return [(item.get("data-confirm"), text(item)) for item in (*listed, *panel)]
+
+    def test_badges_name_the_database_of_the_result(self):
+        cases = ((self.schema_entry("confirmed"), "confirmed", "Confirmed as shipped"),
+                 (self.schema_entry("confirmed", "repaired"), "confirmed", "Confirmed after schema repair"),
+                 (self.schema_entry("not_reproduced", "repaired"), "not_reproduced", "Not reproduced"),
+                 (self.schema_entry("not_testable"), "not_testable", "Not testable"),
+                 (entry("confirmed", "oracle_observed"), "confirmed", "Confirmed"),
+                 (entry("confirmed", "oracle_observed", schema=None), "confirmed", "Confirmed"),
+                 (entry("confirmed", "oracle_observed", schema={"database": "repaired"}), "confirmed", "Confirmed"))
+        for record, key, label in cases:
+            self.document["findings"] = {self.ids[0]: record}
+            self.assertEqual(self.badge_texts(self.ids[0]), [(key, label)] * 2, record.get("schema"))
+
+    def test_filter_and_count_use_the_plain_result(self):
+        self.document["findings"] = {self.ids[0]: self.schema_entry("confirmed"),
+                                     self.ids[1]: self.schema_entry("confirmed", "repaired")}
+        rows = self.badges(self.page("/studio/wp?view=findings&confirm=confirmed"))
+        self.assertEqual(sorted(rows), sorted(self.ids[:2]))
+
+    def test_detail_lists_the_additions_and_the_guessed_type(self):
+        guess = "The test stored the value in a guessed column."
+
+        def section(record):
+            self.document["findings"] = {self.ids[0]: record}
+            return self.detail().xpath("//*[contains(@class,'confirm-section')]")[0]
+
+        found = section(self.schema_entry("confirmed", "repaired", guessed=True))
+        self.assertEqual([text(item) for item in found.xpath("./ul[@class='schema-additions']/li")],
+                         ["Table orders needed at a.php:3", "Column items.bcity needed at <i>.php:9"])
+        self.assertFalse(found.xpath(".//ul[@class='schema-additions']//i"))
+        self.assertIn(guess + " The real column can have a different type, and that can block the flaw.",
+                      text(found))
+        self.assertNotIn(guess, text(section(self.schema_entry("confirmed", "repaired"))))
+        for record in (self.schema_entry("confirmed"), entry("confirmed", "oracle_observed")):
+            found = section(record)
+            self.assertFalse(found.xpath(".//ul[@class='schema-additions']"))
+            self.assertNotIn(guess, text(found))
 
     def test_confirmation_filter_and_count(self):
         self.document["findings"] = {self.ids[0]: entry("confirmed", "oracle_observed"),
