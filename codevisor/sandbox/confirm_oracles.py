@@ -9,6 +9,8 @@ compare, query_log, hits, probe_log, before, after, write_exists.
 import json
 import re
 
+from codevisor.sandbox.schema_check import TOKEN
+
 CONFIRMED = ("confirmed", "oracle_observed")
 SILENT = ("not_reproduced", "oracle_silent")
 CONTROL = ("not_reproduced", "control_matched")
@@ -270,7 +272,136 @@ def query_log(obs):
                      % (seen, " (escaped quote)" if escaped else ""),)
 
 
+# --- SQL statement of a page: left its string, and accepted by the database -------------------
+
+# One entry of the MariaDB general log: optional time, connection id, command, tab, text.
+_SENT = re.compile(r"^(?:\d{6}[ \t]+\d{1,2}:\d\d:\d\d)?[ \t]+(\d+) ([A-Z][A-Za-z ]*)\t", re.M)
+# One entry of the MariaDB error log for SQL (plugin sql_errlog). The server cuts a long statement, and then the next
+# entry starts on the same line.
+_REFUSED = re.compile(r"\d{4}-\d\d-\d\d +\d{1,2}:\d\d:\d\d (\d+) [^\n]*? ERROR (\d+): ")
+STATEMENT_SHOWN = 2000
+
+
+def _flat(text):
+    return " ".join(text.split())
+
+
+def _bodies(pattern, text):
+    """(match, text up to the next entry) for each entry of a log."""
+    marks = list(pattern.finditer(text))
+    return [(mark, text[mark.end():(marks[at + 1].start() if at + 1 < len(marks) else len(text))])
+            for at, mark in enumerate(marks)]
+
+
+def read_statements(log, errors):
+    """The statements of one request: [{"sql", "connection", "error": None or {"code", "message"}}].
+
+    The general log has each statement that the application ran, also one that failed. The error log has each
+    statement that the database refused. A refused `prepare` is only in the error log."""
+    found = [{"sql": body.strip(), "connection": int(mark[1]), "error": None}
+             for mark, body in _bodies(_SENT, log) if mark[2] in ("Query", "Execute")]
+    for mark, body in _bodies(_REFUSED, errors):
+        connection, text = int(mark[1]), _flat(body).rstrip("\ufffd")
+        # `message : statement`. A message can contain the separator, so try each place.
+        cuts = [match.start() for match in re.finditer(" : ", text)]
+        for cut in cuts:
+            matching = [item for item in found if item["connection"] == connection and text[cut + 3:] in _flat(item["sql"])]
+            if matching:
+                break
+        else:
+            if not cuts:
+                continue
+            cut = cuts[0]
+            matching = [{"sql": text[cut + 3:], "connection": connection, "error": None}]
+            found += matching
+        for item in matching:
+            item["error"] = {"code": int(mark[2]), "message": text[:cut][:300]}
+    return found
+
+
+def is_statement(texts, sql):
+    """True when `sql` is one of the finding's statements. Each text is a list of constant parts in order."""
+    sql = _flat(sql)
+    for parts in texts:
+        parts = [_flat(part) for part in parts]
+        if len(parts) == 1:
+            if sql == parts[0]:
+                return True
+            continue
+        at, end = len(parts[0]), len(sql) - len(parts[-1])
+        if not sql.startswith(parts[0]) or not sql.endswith(parts[-1]) or end < at:
+            continue
+        for part in parts[1:-1]:
+            at = sql.find(part, at, end)
+            if at < 0:
+                break
+            at += len(part)
+        else:
+            return True
+    return False
+
+
+def value_place(sql, value):
+    """Where the value stands in the statement: "'" or '"' (in that string), "" (outside a string), "`" (in a name),
+    "comment", or None when it is not there."""
+    for match in TOKEN.finditer(sql):
+        if value in match.group():
+            return {"string": match.group()[0], "name": "`", "comment": "comment"}.get(match.lastgroup, "")
+    return None
+
+
+def page_statements(obs, name):
+    """The finding's statements in one of the two requests, those with the value of that request first."""
+    request = obs[name]
+    found = [dict(item, present=request["value"] in item["sql"]) for item in request["statements"]
+             if is_statement(obs["statement"]["texts"], item["sql"])]
+    return sorted(found, key=lambda item: (not item["present"], item["error"] is not None))
+
+
+def _refusal(item):
+    return "error %d: %s" % (item["error"]["code"], item["error"]["message"][:160])
+
+
+def query_accepted(obs):
+    """Confirmed only when the value leaves its string in the finding's own statement and the database accepts that
+    statement, and when it accepts the same statement with a neutral value too."""
+    token, place = obs["marker"], "%s line %d" % (obs["statement"]["path"][-120:], obs["statement"]["line"])
+    neutral, marked = page_statements(obs, "neutral"), page_statements(obs, "attack")
+    if not marked and not neutral:
+        return "not_testable", "condition_unmet", "The page did not send the statement at %s." % place
+    outside = [item for item in marked if "comment_outside" in lex_events(item["sql"], token)]
+    refused = next((item for item in [*outside, *marked, *neutral] if item["error"]), None)
+    if any(not item["error"] for item in outside):
+        accepted = next((item for item in neutral if item["present"] and not item["error"]), None)
+        if accepted and value_place(accepted["sql"], obs["neutral"]["value"]) in ("'", '"', ""):
+            return CONFIRMED + ("The value left its place in the statement at %s, and the database accepted the "
+                                "statement. The database also accepted it with a neutral value." % place,)
+        if accepted:
+            return SILENT + ("The value is in a comment or a name of the statement at %s, so the marker is not "
+                             "evidence." % place,)
+        return ("not_testable", "statement_refused", "The database did not accept the statement at %s with a neutral "
+                "value%s." % (place, ", " + _refusal(refused) if refused else ""))
+    if refused:
+        return "not_testable", "statement_refused", "%s at %s (%s)." % (
+            "The value left its place, but the database refused the statement" if outside
+            else "The database refused the statement", place, _refusal(refused))
+    if any(token in item["sql"] for item in marked):
+        return SILENT + ("The marker stayed inside a string of the statement at %s." % place,)
+    return SILENT + ("The statement at %s did not contain the marker." % place,)
+
+
+def _page_record(obs):
+    """The database evidence of both requests for oracle.json and Studio."""
+    shown = {}
+    for name, key in (("neutral", "neutral"), ("marker", "attack")):
+        item = next(iter(page_statements(obs, key)), None)
+        shown[name] = item and {"sql": item["sql"][:STATEMENT_SHOWN], "connection": item["connection"],
+                                "accepted": item["error"] is None, "error": item["error"]}
+    return shown
+
+
 ORACLES = {
+    "query_accepted": query_accepted,
     "differential_content": differential_content, "state_change": state_change, "query_log": query_log,
     "html_marker": html_marker, "listener": listener, "file_read": file_read, "file_write": file_write,
     "unserialize": unserialize, "redirect": redirect,
@@ -295,7 +426,8 @@ def summarize(kind, obs, decision):
             return None
         return {"status": response.get("status"), "error": response.get("error"),
                 "body_length": len(response.get("body") or ""), "body_truncated": response.get("body_truncated")}
-    return {"kind": kind, "decision": {"result": decision[0], "reason": decision[1], "detail": decision[2]},
+    return {**({"database": _page_record(obs)} if kind == "query_accepted" else {}),
+            "kind": kind, "decision": {"result": decision[0], "reason": decision[1], "detail": decision[2]},
             "marker": obs.get("marker"), "control_token": obs.get("control_token"),
             "values": obs.get("values"), "control": short(obs.get("control")),
             "marker_response": short(obs.get("marker_response")), "compare": short(obs.get("compare")),

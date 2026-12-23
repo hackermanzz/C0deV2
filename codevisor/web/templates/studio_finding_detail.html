@@ -7,9 +7,11 @@
 {% set position = listed.index(finding.id) if finding.id in listed else -1 %}
 {% set triage_busy = triage_state and triage_state.state in ['queued','running'] %}
 {% set ran = cview and cview.key in ['confirmed','not_reproduced','not_testable','harness_error'] %}
-{% macro schema_needs(use) %}{% if use.additions %}<p>This finding needs these additions to the supplied database:</p>
+{% macro schema_needs(use) %}{% if use.additions %}<p>{{ 'This finding needs these additions to the supplied database:' if use.label else 'The test added these to its copy of the supplied database:' }}</p>
 <ul class="schema-additions">{% for item in use.additions %}<li>{{ 'Column' if item.column else 'Table' }} <code>{{ item.name }}</code> <small>needed at {% for place in item.places %}<code>{{ place }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</small></li>{% endfor %}</ul>{% endif %}
 {% if use.guessed_type %}<p class="schema-guess">The test stored the value in a guessed column. The real column can have a different type, and that can block the flaw.</p>{% endif %}{% endmacro %}
+{% macro database_evidence(rows) %}<ul class="confirm-database">{% for row in rows %}
+<li><strong>{{ row.label }}</strong>: {{ row.answer }} {% if row.sql is not none %}<pre class="transcript-code">{{ row.sql }}</pre>{% endif %}</li>{% endfor %}</ul>{% endmacro %}
 {% macro shot_list(attempt) %}<ul class="confirm-shots">{% for shot in attempt.screenshots %}<li>
     <p><strong>{{ shot.label }}</strong> <small>as <code>{{ shot.role }}</code>, {{ shot.when }} the test · <code>{{ shot.path }}</code>{% if shot.status %} → {{ shot.status }}{% endif %}</small></p>
     {% if shot.image %}<a href="{{ url_for('studio_confirm_screenshot', filename=filename, finding=finding.id, attempt=attempt.attempt, number=shot.number) }}" target="_blank" rel="noopener"><img src="{{ url_for('studio_confirm_screenshot', filename=filename, finding=finding.id, attempt=attempt.attempt, number=shot.number) }}" alt="Screenshot: {{ shot.label }}" loading="lazy" width="640"></a>
@@ -52,8 +54,8 @@
         <form method="post" action="{{ url_for('studio_confirm',filename=filename) }}" class="confirm-actions">
             <input type="hidden" name="request_token" value="{{ request_token() }}">
             <input type="hidden" name="finding" value="{{ finding.id }}">
-            <button class="tool primary" title="Claude writes a test plan; it runs in a disposable offline WordPress sandbox on this computer."{% if not confirm_action.enabled or validators_reviewing %} disabled{% endif %}>{{ icon('flask') }}<span>{{ 'Run again' if ran else 'Run dynamic test' }}</span></button>
-            <select name="php" class="tool-select" aria-label="PHP version for the sandbox" title="Auto: Claude picks a version when the finding depends on one, otherwise PHP 8.3 or what the plugin needs. Older PHP runs an older WordPress (7.4: up to 6.1, 8.0: up to 6.4). The first test on a version downloads its image, about a minute.">
+            <button class="tool primary" title="{{ 'Builds the request from the code and runs it in a disposable offline sandbox on this computer.' if confirm_action.standalone else 'Claude writes a test plan; it runs in a disposable offline WordPress sandbox on this computer.' }}"{% if not confirm_action.enabled or validators_reviewing %} disabled{% endif %}>{{ icon('flask') }}<span>{{ 'Run again' if ran else 'Run dynamic test' }}</span></button>
+            <select name="php" class="tool-select" aria-label="PHP version for the sandbox" title="{% if confirm_action.standalone %}Auto: the PHP version of the SQL file, or the default.{% else %}Auto: Claude picks a version when the finding depends on one, otherwise PHP 8.3 or what the plugin needs. Older PHP runs an older WordPress (7.4: up to 6.1, 8.0: up to 6.4). The first test on a version downloads its image, about a minute.{% endif %}">
                 <option value="">PHP: Auto</option>
                 {% for version in confirm_action.php_choices %}<option value="{{ version }}"{% if version == confirm_action.php %} selected{% endif %}>PHP {{ version }}</option>{% endfor %}
             </select>
@@ -106,9 +108,15 @@
         <h4>{{ icon('flask') }} Dynamic test {% if cview.key %}{{ confirm_badge(crec) }}{% endif %}</h4>
         {% if cview.schema %}{{ schema_needs(cview.schema) }}{% endif %}
         {% if cview.key %}
-        {% if crec.reason in confirm_reasons %}<p>{{ confirm_reasons[crec.reason] }}</p>{% endif %}
+        {# A record of a page test. A record without a spec, on a standalone revision, is one too. #}
+        {% set page_test = (cview.spec and cview.spec.page) or (standalone and not cview.spec) %}
+        {% set latest = confirm_attempts|selectattr('ran')|list|last if confirm_attempts|selectattr('ran')|list else none %}
+        {% if crec.reason in confirm_reasons %}<p>{{ (page_test and page_reasons.get(crec.reason)) or confirm_reasons[crec.reason] }}</p>{% endif %}
         {% if crec.detail %}<p><small>Detail: {{ crec.detail }}</small></p>{% endif %}
         {% if crec.observations %}<h5>Observations</h5><ul class="confirm-observations">{% for item in crec.observations %}<li><strong>{{ item.label }}</strong> {{ item.text }}</li>{% endfor %}</ul>{% endif %}
+        {% if cview.conditions %}<h5>The test could not control these conditions</h5>
+        <ul class="confirm-conditions">{% for place, text in cview.conditions %}<li><code>{{ place }}</code> {{ text }}</li>{% endfor %}</ul>{% endif %}
+        {% if latest and latest.database %}<h5>Database evidence <small>attempt {{ latest.attempt }}</small></h5>{{ database_evidence(latest.database) }}{% endif %}
         {% if confirm_sandbox %}
         <div class="confirm-sandbox confirm-sandbox-{{ confirm_sandbox.state }}">
             {% if confirm_sandbox.state in ['open', 'stopped'] %}
@@ -145,14 +153,13 @@
         {% endif %}
         {% if confirm_manual %}
         <details class="confirm-manual" open><summary>How to verify by hand</summary>
-            <p class="ai-note"><small>Written by Claude with the test plan, for you to repeat the test yourself{% if confirm_sandbox and confirm_sandbox.state == 'open' %} in the sandbox above{% if confirm_sandbox.logins %}, logged in with its test accounts{% endif %}{% endif %}. Placeholders show this run's values{% if not confirm_manual.filled %} where the test ran{% endif %}. Check each step against the code before you rely on it.</small></p>
+            <p class="ai-note"><small>{{ 'Written by the program from the request of this test' if page_test else 'Written by Claude with the test plan' }}, for you to repeat the test yourself{% if confirm_sandbox and confirm_sandbox.state == 'open' %} in the sandbox above{% if confirm_sandbox.logins %}, logged in with its test accounts{% endif %}{% endif %}. Placeholders show this run's values{% if not confirm_manual.filled %} where the test ran{% endif %}. Check each step against the code before you rely on it.</small></p>
             {% if confirm_manual.setup %}<h5>Before you start</h5><ul class="manual-setup">{% for text in confirm_manual.setup %}<li>{{ text }}</li>{% endfor %}</ul>{% endif %}
             <h5>Steps</h5><ol class="manual-steps">{% for text in confirm_manual.steps %}<li>{{ text }}</li>{% endfor %}</ol>
             <dl class="manual-verdict"><dt>Vulnerable if</dt><dd>{{ confirm_manual.vulnerable_if }}</dd>
                 <dt>Not vulnerable if</dt><dd>{{ confirm_manual.safe_if }}</dd></dl>
         </details>
         {% endif %}
-        {% set latest = confirm_attempts|selectattr('ran')|list|last if confirm_attempts|selectattr('ran')|list else none %}
         {% if latest and latest.screenshots %}
         <details class="confirm-screenshots" open><summary>Screenshots from the test ({{ latest.screenshots|length }})</summary>
             <p class="ai-note"><small>Pages the sandbox rendered in a headless browser during attempt {{ latest.attempt }}. The marker is highlighted in yellow; only the picture is marked, not the site. Pictures never decide the result.</small></p>
@@ -161,14 +168,15 @@
         {% endif %}
         {% if confirm_attempts %}
         <details class="confirm-transcript"><summary>What the test used ({{ confirm_attempts|length }} {{ 'attempt' if confirm_attempts|length == 1 else 'attempts' }})</summary>
-            <p class="ai-note"><small>The test plan Claude wrote, and everything the sandbox ran for it: the fixed harness scripts with their inputs, and every HTTP request and response. Shown as text, as data from the test.</small></p>
+            <p class="ai-note"><small>{% if page_test %}The request that the program built from the code, and everything the sandbox ran for it: every HTTP request and response, and the database's answer.{% else %}The test plan Claude wrote, and everything the sandbox ran for it: the fixed harness scripts with their inputs, and every HTTP request and response.{% endif %} Shown as text, as data from the test.</small></p>
             {% for item in confirm_attempts %}
             <section class="transcript-attempt">
                 <h5>Attempt {{ item.attempt }}{% if item.model %} <small>plan by <code>{{ item.model }}</code></small>{% endif %} · {{ (item.schema and item.schema.label) or confirm_labels.get(item.result, item.result) }}{% if item.reason %} <small>({{ item.reason }})</small>{% endif %}</h5>
                 {% if item.detail %}<p><small>{{ item.detail }}</small></p>{% endif %}
                 {% if item.schema %}{{ schema_needs(item.schema) }}{% endif %}
-                {% if not item.ran %}<p><small>Nothing ran for this attempt: the plan was refused before the sandbox started.</small></p>{% endif %}
-                {% if item.spec %}<details><summary>Test plan (from Claude)</summary><pre class="transcript-code">{{ item.spec }}</pre></details>{% endif %}
+                {% if not item.ran %}<p><small>Nothing ran for this attempt: the {{ 'request' if page_test else 'plan' }} was refused before the sandbox started.</small></p>{% endif %}
+                {% if item.spec %}<details><summary>{{ 'Test plan (built from the code)' if page_test else 'Test plan (from Claude)' }}</summary><pre class="transcript-code">{{ item.spec }}</pre></details>{% endif %}
+                {% if item.database %}<h6>Database evidence</h6>{{ database_evidence(item.database) }}{% endif %}
                 {% if item.values_text %}<details><summary>Placeholder values</summary><pre class="transcript-code">{{ item.values_text }}</pre></details>{% endif %}
                 {% if item.screenshots and item is not sameas latest %}<details><summary>Screenshots ({{ item.screenshots|length }})</summary>{{ shot_list(item) }}</details>{% endif %}
                 {% if item.fixtures %}<details><summary>Fixtures created</summary><pre class="transcript-code">{{ item.fixtures }}</pre></details>{% endif %}
@@ -194,22 +202,21 @@
             {% endfor %}
         </details>
         {% endif %}
-        <details class="confirm-more"{% if cview.key=='confirmed' %} open{% endif %}><summary>Sandbox details</summary>
+        {% if cview.environment or cview.spec or crec.evidence_path or crec.rejections %}<details class="confirm-more"{% if cview.key=='confirmed' %} open{% endif %}><summary>Sandbox details</summary>
         {% if cview.environment %}<dl class="confirm-env">{% for label, value in cview.environment %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}
         {% if cview.spec %}<h5>Test plan</h5>
-        <p class="confirm-spec"><small>Template <code>{{ cview.spec.template }}</code> · role <code>{{ cview.spec.role }}</code> · check <code>{{ cview.spec.oracle }}</code> · {{ cview.spec.fixtures }} {{ 'fixture' if cview.spec.fixtures==1 else 'fixtures' }}{% if cview.spec.watches %} · watches <code>{{ cview.spec.watches }}</code>{% endif %}{% if cview.spec.baseline %} · checked against ordinary use{% endif %}</small>
+        <p class="confirm-spec"><small>{% if cview.spec.page %}Request <code>{{ cview.spec.method }}</code> · check <code>{{ cview.spec.oracle }}</code>{% else %}Template <code>{{ cview.spec.template }}</code> · role <code>{{ cview.spec.role }}</code> · check <code>{{ cview.spec.oracle }}</code> · {{ cview.spec.fixtures }} {{ 'fixture' if cview.spec.fixtures==1 else 'fixtures' }}{% if cview.spec.watches %} · watches <code>{{ cview.spec.watches }}</code>{% endif %}{% if cview.spec.baseline %} · checked against ordinary use{% endif %}{% endif %}</small>
             {% if cview.spec.rationale %}<br>{{ cview.spec.rationale }}{% endif %}</p>{% endif %}
-        {% if crec.attempts and crec.attempts > 1 or crec.rejections %}<p><small>Claude wrote {{ crec.attempts or 1 }} {{ 'test plan' if (crec.attempts or 1)==1 else 'test plans' }}; each earlier one was corrected with the feedback below.</small></p>
+        {% if not page_test and (crec.attempts and crec.attempts > 1 or crec.rejections) %}<p><small>Claude wrote {{ crec.attempts or 1 }} {{ 'test plan' if (crec.attempts or 1)==1 else 'test plans' }}; each earlier one was corrected with the feedback below.</small></p>
         {% if crec.rejections %}<ul class="confirm-rejections">{% for text in crec.rejections %}<li><small>Rejected: {{ text }}</small></li>{% endfor %}</ul>{% endif %}{% endif %}
         {% if crec.evidence_path %}<p class="confirm-evidence"><small>Evidence on this computer, in the project folder:</small><br>
             <code id="confirm-path">{{ crec.evidence_path }}</code>
             <button type="button" class="copy-path" data-copy="{{ crec.evidence_path }}">Copy path</button></p>{% endif %}
-        </details>
+        </details>{% endif %}
         {% elif crec and crec.state=='interrupted' %}<p>The test was interrupted before it finished.</p>
         {% elif confirm_action and confirm_action.show %}<p>Not run for this finding. Press <strong>Run dynamic test</strong> above.</p>
         {% elif confirm_action and confirm_action.reason=='untestable' %}<p><small>This finding has no entry point or check that dynamic confirmation supports.</small></p>
         {% else %}<p>Not run for this finding.</p>{% endif %}
-        {% if confirm_action and confirm_action.reason == 'standalone' %}<p><small>This revision is set to Standalone app. Automatic tests for standalone pages are not available yet.</small></p>{% endif %}
         {% if confirm_action and not confirm_action.show and confirm_action.reason == 'provider' %}<p><small>Dynamic confirmation runs only for revisions reviewed with Claude.</small></p>{% endif %}
         <p class="ai-note"><small>Confirmed means the effect was observed in a disposable sandbox with no network. Not reproduced is not a safety verdict: the test may have missed the right settings or data.</small></p>
     </section>

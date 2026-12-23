@@ -23,7 +23,7 @@ SPEC_ATTEMPTS = 4
 AUTO_LIMIT = 5
 CONFIRM_MAX_REQUEST = 64 * 1024
 CONFIRM_MAX_RESPONSE = 512 * 1024
-START_MAX_REQUEST = 1024 * 1024  # a start request carries the application's SQL statements
+START_MAX_REQUEST = 1024 * 1024  # a start request and a page test carry the application's SQL statements
 QUERY_SEARCH_LIMIT = 200  # characters of an operator's query-log filter
 # What the test used, shown in Studio: the plan, every harness script and payload, every request and response.
 TRANSCRIPT_NAME = ".findings-transcripts.json"
@@ -61,7 +61,11 @@ ENTRY_TEMPLATES = {
     "wp_ajax": "wp_ajax", "wp_ajax_nopriv": "wp_ajax",
     "admin_post": "admin_post", "admin_post_nopriv": "admin_post",
     "rest_route": "rest_route", "shortcode": "shortcode_render",
+    "script": "script_page",
 }
+# The template for a page of a standalone application. Its request is built from the parsed code
+# (analysis/page_request.py), so it is not in TEMPLATES, which the model may choose from.
+PAGE_TEMPLATE = "script_page"
 HOOK_PREFIXES = {"wp_ajax": "wp_ajax_", "wp_ajax_nopriv": "wp_ajax_nopriv_",
                  "admin_post": "admin_post_", "admin_post_nopriv": "admin_post_nopriv_"}
 METHODS = ("GET", "POST", "PUT", "PATCH")
@@ -90,6 +94,15 @@ KNOWN_PLACEHOLDERS = {**PLACEHOLDERS, **FIXTURE_PLACEHOLDERS}
 MANUAL_PLACEHOLDERS = {**KNOWN_PLACEHOLDERS,
                        "SITE_URL": "Address of the sandbox site, ending in /, e.g. http://cvm-1a2b3c4d.localhost:52011/"}
 PLACEHOLDER = re.compile(r"\{\{([A-Z_]+)\}\}")
+# The marker of a page test, by class of finding.
+PAGE_MARKERS = {"sqli": "MARKER_VALUE", "xss": "MARKER_TAG"}
+PAGE_PLACEHOLDERS = {
+    "MARKER": PLACEHOLDERS["MARKER"], "MARKER_TAG": PLACEHOLDERS["MARKER_TAG"],
+    "MARKER_VALUE": "A number. In the marker request it also ends the string around it, and an SQL comment with the "
+                    "token follows. The statement stays valid and keeps its meaning",
+    "NEW_VALUE": "A small number that is different in each request, for the other values of an INSERT. A page can refuse "
+                 "a value that the request before it stored",
+}
 
 ORACLES = ("differential_content", "state_change", "query_log", "html_marker", "listener",
            "file_read", "file_write", "unserialize", "redirect")
@@ -105,6 +118,7 @@ CLASS_ORACLES = {
     "deserialization": ("unserialize",),
     "open_redirect": ("redirect",),
 }
+PAGE_ORACLES = {"sqli": ("query_accepted",), "xss": ("html_marker",)}
 OBSERVE_TYPES = ("option", "option_key", "post_count", "post", "file")
 # The direction of change the finding claims. state_change confirms only that direction.
 EXPECTATIONS = ("changed", "increased", "decreased", "removed")
@@ -138,7 +152,8 @@ REASONS = {
     "not_reproduced": ("oracle_silent", "control_matched", "compare_silent"),
     "not_testable": ("no_template", "no_oracle", "incomplete_plugin", "missing_dependency", "no_plugin_header",
                      "multiple_plugins", "unsupported_environment", "spec_rejected", "digest_mismatch",
-                     "provider_unavailable", "plugin_crashed"),
+                     "provider_unavailable", "plugin_crashed", "site_not_ready", "no_request", "condition_unmet",
+                     "statement_refused", "page_crashed"),
     "harness_error": ("helper_unavailable", "sandbox_failed", "timeout", "busy", "invalid_response"),
 }
 JOB_STATES = ("queued", "running", "done", "failed", "skipped")
@@ -205,24 +220,30 @@ def action_for(entry):
     return None
 
 
-def testable_entries(finding):
-    """Reachability entries of a finding that a proven path connects and that have a template, in report order."""
+def testable_entries(finding, standalone=False):
+    """Reachability entries of a finding that a proven path connects and that have a template, in report order.
+
+    A plain PHP page has a template only in a standalone application. The other templates need WordPress."""
     entries = (finding.get("reachability") or {}).get("entries") or []
-    return [entry for entry in entries if isinstance(entry, dict) and not entry.get("assumed") and template_for(entry)]
+    return [entry for entry in entries if isinstance(entry, dict) and not entry.get("assumed") and template_for(entry)
+            and (template_for(entry) == PAGE_TEMPLATE) == standalone]
 
 
-def oracles_for(finding):
-    return CLASS_ORACLES.get(finding.get("class"), ())
+def oracles_for(finding, standalone=False):
+    return (PAGE_ORACLES if standalone else CLASS_ORACLES).get(finding.get("class"), ())
 
 
-def is_testable(finding):
-    return bool(testable_entries(finding)) and bool(oracles_for(finding))
+def is_testable(finding, standalone=False):
+    return bool(testable_entries(finding, standalone)) and bool(oracles_for(finding, standalone))
 
 
-def finding_digest(finding):
-    """Bounded subset of a finding that the worker sends to the helper."""
+def finding_digest(finding, page=None):
+    """Bounded subset of a finding that the worker sends to the helper. `page` is {"id", "path"}: the entry of a
+    standalone application that the test requests, with its file in the archive."""
     entries = [{key: entry.get(key) for key in ("id", "kind", "hook", "route", "methods", "unauthenticated")}
-               for entry in testable_entries(finding)][:8]
+               for entry in testable_entries(finding, page is not None)][:8]
+    if page is not None:
+        entries = [dict(entry, path=page["path"]) for entry in entries if entry["id"] == page["id"]]
     return {"id": finding["id"], "class": finding.get("class"), "rule": finding.get("rule"),
             "title": str(finding.get("title", ""))[:200], "entries": entries,
             "sink": {"path": (finding.get("sink") or {}).get("path"),
@@ -316,6 +337,8 @@ def validate_spec(spec, finding):
     `finding` is the full finding record or finding_digest(); both carry the testable entries.
     """
     try:
+        if isinstance(spec, dict) and spec.get("template") == PAGE_TEMPLATE:
+            return _validate_page_spec(spec, finding)
         if not isinstance(spec, dict) or not set(SPEC_KEYS) - set(OPTIONAL_SPEC_KEYS) <= set(spec) <= set(SPEC_KEYS):
             return "The spec must contain exactly the schema's keys."
         if spec.get("php") is not None and spec["php"] not in PHP_CHOICES:
@@ -425,6 +448,87 @@ def validate_spec(spec, finding):
         return "Malformed spec."
 
 
+# A page test uses the keys of the other specs. What a page does not have is null or empty, and `conditions` are the
+# conditions before the code under test that depend on data that the test does not control.
+PAGE_SPEC_KEYS = (*SPEC_KEYS, "conditions")
+PAGE_FIXED = {"role": "anonymous", "action": None, "route": None, "shortcode": None, "nonce": None, "fixtures": [],
+              "screenshots": [], "php": None}
+PAGE_METHODS = ("GET", "POST")
+MAX_PAGE_PARAMS = 60
+MAX_CONDITIONS = 12
+MAX_STATEMENT_TEXTS = 8
+FIELD_NAME = re.compile(r"[^\s\[\].&=+%;]{1,64}(?:\[[^\[\]&=+%;]{0,64}\]){0,4}")
+
+
+def page_entry_path(entry):
+    """The archive path of a page entry when it is a safe path to a PHP file, else None."""
+    path = (entry or {}).get("path")
+    return path if isinstance(path, str) and _archive_path(path) and path.lower().endswith(".php") else None
+
+
+def _validate_page_spec(spec, finding):
+    """The spec of a page test. The page comes from the finding's entry, so the spec holds no path."""
+    if set(spec) != set(PAGE_SPEC_KEYS):
+        return "The spec must contain exactly the keys of a page test."
+    entry = next((item for item in finding.get("entries") or () if item.get("id") == spec["entry_id"]), None)
+    if entry is None or template_for(entry) != PAGE_TEMPLATE:
+        return "entry_id must name the finding's page."
+    if page_entry_path(entry) is None:
+        return "The path of the page is not usable."
+    if any(spec[key] != value for key, value in PAGE_FIXED.items()) or spec["method"] not in PAGE_METHODS:
+        return "The page test has a value that a page does not support."
+    marker = PAGE_MARKERS.get(finding.get("class"))
+    params = spec["params"]
+    if not isinstance(params, list) or not 1 <= len(params) <= MAX_PAGE_PARAMS:
+        return "The page test needs 1 to %d fields." % MAX_PAGE_PARAMS
+    seen = set()
+    for param in params:
+        if not isinstance(param, dict) or set(param) != {"name", "value", "location"} \
+                or not isinstance(param["name"], str) or not FIELD_NAME.fullmatch(param["name"]) \
+                or not _clean(param["name"], 128) \
+                or param["location"] not in (("query", "body") if spec["method"] == "POST" else ("query",)) \
+                or not isinstance(param["value"], str) or len(param["value"]) > LIMITS["param_value"] \
+                or param["value"] and not _clean(param["value"], LIMITS["param_value"]) \
+                or (param["name"], param["location"]) in seen:
+            return "A field of the page test is not usable."
+        seen.add((param["name"], param["location"]))
+    marked = [param["value"] for param in params if PLACEHOLDER.search(param["value"])
+              and param["value"] != "{{NEW_VALUE}}"]
+    if marker is None or marked != ["{{%s}}" % marker]:
+        return "Exactly one field must hold the marker."
+    problem = _validate_page_oracle(spec["oracle"], finding)
+    if problem:
+        return problem
+    conditions = spec["conditions"]
+    if not isinstance(conditions, list) or len(conditions) > MAX_CONDITIONS \
+            or not all(_place(item, ("text",)) for item in conditions):
+        return "The conditions of the page test are not usable."
+    if not _clean(spec["rationale"], LIMITS["rationale"]):
+        return "rationale must be a short plain sentence."
+    return _validate_manual(spec["manual"], {**PAGE_PLACEHOLDERS, "SITE_URL": ""})
+
+
+def _validate_page_oracle(oracle, finding):
+    """`statement` is the SQL statement of the finding: its place, and for each text that it can have the constant
+    parts in order. Only this statement is evidence, because a page sends others too."""
+    if not isinstance(oracle, dict) or set(oracle) != {"kind", "compare_role", "observe", "baseline", "statement"} \
+            or any(oracle[key] is not None for key in ("compare_role", "observe", "baseline")) \
+            or oracle["kind"] not in oracles_for(finding, True):
+        return "The check of the page test is not usable."
+    statement = oracle["statement"]
+    if oracle["kind"] != "query_accepted":
+        return None if statement is None else "Only the check of an SQL statement has a statement."
+    if not isinstance(statement, dict) or set(statement) != {"path", "line", "texts"} \
+            or not _place({"path": statement["path"], "line": statement["line"]}):
+        return "The statement of the page test is not usable."
+    texts = statement["texts"]
+    if not isinstance(texts, list) or not 1 <= len(texts) <= MAX_STATEMENT_TEXTS or not all(
+            isinstance(parts, list) and parts and all(isinstance(part, str) for part in parts) and parts[0].strip()
+            and sum(map(len, parts)) <= STATEMENT_LIMIT for parts in texts):
+        return "The statement of the page test is not usable."
+    return None
+
+
 def sink_name(finding):
     return str((finding.get("sink") or {}).get("name") or "").lower()
 
@@ -483,7 +587,7 @@ def _validate_observe(observe, fixtures, posts, finding):
     return None
 
 
-def _validate_manual(manual):
+def _validate_manual(manual, placeholders=MANUAL_PLACEHOLDERS):
     if not isinstance(manual, dict) or set(manual) != set(MANUAL_KEYS):
         return "manual needs exactly setup, steps, vulnerable_if and safe_if."
     limit = MANUAL_LIMITS["text"]
@@ -494,7 +598,7 @@ def _validate_manual(manual):
     texts = [*setup, *steps, manual["vulnerable_if"], manual["safe_if"]]
     if not all(_clean(text, limit) for text in texts):
         return "Each manual item must be plain text of at most %d characters." % limit
-    unknown = set(PLACEHOLDER.findall(" ".join(texts))) - set(MANUAL_PLACEHOLDERS)
+    unknown = set(PLACEHOLDER.findall(" ".join(texts))) - set(placeholders)
     if unknown:
         return "Unknown placeholder %s in manual." % sorted(unknown)[0]
     return None
@@ -641,9 +745,28 @@ def spec_prompt(request):
 
 
 def validate_run_request(request):
-    """Shape of the worker's /confirm/run body. Returns None or a reason."""
+    """Shape of the worker's /confirm/run body. Returns None or a reason.
+
+    A page test also has `app`, the start plan of the standalone application. `schema_check` are the statements that
+    the finding needs, for the case that the supplied database has no table or column for them."""
     try:
         required = {"run_id", "revision", "archive", "archive_sha256", "finding", "spec"}
+        if len(json.dumps(request, separators=(",", ":"))) > START_MAX_REQUEST:
+            return "size"
+        page = isinstance(request, dict) and isinstance(request.get("spec"), dict) \
+            and request["spec"].get("template") == PAGE_TEMPLATE
+        if page:
+            if "app" not in request or "php" in request:
+                return "keys"
+            problem = validate_app(request["app"])
+            if problem is None and request["app"]["database"] is None \
+                    and ("schema_check" in request or request["finding"].get("class") == "sqli"):
+                problem = "The test needs a database, and the application has no database settings."
+            if problem is None and "schema_check" in request:
+                problem = validate_schema_check(request["schema_check"])
+            if problem:
+                return problem
+            request = {key: value for key, value in request.items() if key not in ("app", "schema_check")}
         if not isinstance(request, dict) or not required <= set(request) <= required | {"keep", "php"}:
             return "keys"
         if "keep" in request and not isinstance(request["keep"], bool):

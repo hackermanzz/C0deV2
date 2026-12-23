@@ -64,11 +64,10 @@ from codevisor.pipeline import finding_evidence as evidence
 from codevisor.pipeline.rendering import GRAPH_LIBRARY, V_LIBRARY, aggregate_limit_marker
 from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME, LEADS_NAME, REVIEW_VERSION, prepare_explorer
 from codevisor.analysis.explorer_index import PAGE_SIZE, open_explorer_index
-from codevisor.web.studio import (CONFIRM_GROUPS, CONFIRM_LABELS, CONFIRM_REASON_TEXT, annotate_variables, block_previews,
-                    confirm_attempts_view, confirm_environment, confirm_group, confirm_key, confirm_manual_view,
-                    confirm_sandbox_view,
-                    confirm_spec_summary, project_functions, schema_report, schema_use_view,
-                    site_signature, site_state, site_view, source_window,
+from codevisor.web.studio import (CONFIRM_GROUPS, CONFIRM_LABELS, CONFIRM_REASON_TEXT, PAGE_REASON_TEXT, annotate_variables,
+                    block_previews, confirm_attempts_view, confirm_conditions, confirm_environment, confirm_group,
+                    confirm_key, confirm_manual_view, confirm_sandbox_view, confirm_spec_summary, project_functions,
+                    schema_report, schema_use_view, site_signature, site_state, site_view, source_window,
                     validator_cards)
 from codevisor.sandbox import confirm_protocol
 from codevisor.sandbox.site_sandbox import (CHOICES, effective_type, enqueue_site, project_for, read_record, read_site,
@@ -688,13 +687,12 @@ def studio_confirm(filename):
     if report is None or report.get("state") != "ready":
         abort(409, description="This revision has no usable findings. Run review for this revision first.")
     refuse_during_validator_review(filename)
-    if set_to_standalone(folder):
-        abort(409, description=STANDALONE_NO_TESTS)
+    standalone = set_to_standalone(folder)
     confirmation, triage = confirmation_for(filename, folder, report), triage_for(folder, report)
     chosen = confirm_provider(confirmation, triage)
     if request.form.get("scope") == "top":
         # The same selection the automatic run uses: likely real or needs judgement, testable, not yet run.
-        ids = select_candidates(report, triage, confirmation)
+        ids = select_candidates(report, triage, confirmation, standalone=standalone)
         if not ids:
             abort(409, description="No finding rated likely real or needs your judgement is waiting for a "
                                    "dynamic test. Open a finding and choose Run dynamic test to test it.")
@@ -712,17 +710,18 @@ def studio_confirm(filename):
     findings = [item for item in report["findings"] if item["id"] in set(ids)]
     if not findings:
         abort(404)
-    if not all(confirm_protocol.is_testable(item) for item in findings):
+    if not all(confirm_protocol.is_testable(item, standalone) for item in findings):
         abort(409, description="This finding has no entry point or check that dynamic confirmation supports.")
     for finding in findings:
         check_finding_sources(folder, report, finding)
-    if chosen is None:
+    # A page test of a standalone application builds its request from the code, so it needs no model.
+    if chosen is None and not standalone:
         abort(409, description="Dynamic confirmation runs only for revisions reviewed with Claude.")
     if not helper_connected():
         abort(409, description="The sandbox service is not running. Check that the Docker sandbox service is up, "
                                "then try again.")
     try:
-        queued = enqueue_confirmation(folder, session["owner"], *chosen, queue=low, finding_ids=ids,
+        queued = enqueue_confirmation(folder, session["owner"], *(chosen or ("", "")), queue=low, finding_ids=ids,
                                       trigger="manual", php=php or None)
     except RedisError:
         abort(503, description="Could not confirm that the confirmation was queued.")
@@ -807,8 +806,6 @@ def query_log_response(run_id, subject):
     return response
 
 
-STANDALONE_NO_TESTS = ("This revision is set to Standalone app. "
-                       "Automatic tests for standalone pages are not available yet.")
 UNKNOWN_PROJECT = "The project type is not known: the retained upload is missing or changed."
 
 
@@ -1363,11 +1360,9 @@ def confirm_action(confirmation, triage, finding, standalone=False):
     """What the detail panel offers: no button, a disabled one (sandbox service down or busy) or a usable one."""
     if "suppressed_by" in finding:
         return {"show": False, "reason": "suppressed"}
-    if standalone:
-        return {"show": False, "reason": "standalone"}
-    if not confirm_protocol.is_testable(finding):
+    if not confirm_protocol.is_testable(finding, standalone):
         return {"show": False, "reason": "untestable"}
-    if confirm_provider(confirmation, triage) is None:
+    if not standalone and confirm_provider(confirmation, triage) is None:
         return {"show": False, "reason": "provider"}
     busy = confirmation["active"]
     try:
@@ -1375,10 +1370,12 @@ def confirm_action(confirmation, triage, finding, standalone=False):
     except Exception:
         connected = False
     # Run again keeps a PHP version the operator chose last time; anything else starts at Auto.
-    environment = (confirmation["findings"].get(finding["id"]) or {}).get("environment") or {}
+    environment = (confirmation["findings"].get(finding["id"]) or {}).get("environment")
+    environment = environment if isinstance(environment, dict) else {}
     chosen = ".".join(str(environment.get("php") or "").split(".")[:2]) \
         if environment.get("php_source") == "operator" else ""
     return {"show": True, "enabled": connected and not busy, "connected": connected, "busy": busy,
+            "standalone": standalone,
             "php_choices": confirm_protocol.PHP_CHOICES,
             "php": chosen if chosen in confirm_protocol.PHP_CHOICES else ""}
 
@@ -1388,7 +1385,8 @@ def confirm_view(record, active):
     key = confirm_key(record, active)
     return {"key": key, "schema": schema_use_view(record, key),
             "environment": confirm_environment((record or {}).get("environment")),
-            "spec": confirm_spec_summary((record or {}).get("spec"))}
+            "spec": confirm_spec_summary((record or {}).get("spec")),
+            "conditions": confirm_conditions((record or {}).get("spec"))}
 
 
 def claude_connected():
@@ -1852,9 +1850,10 @@ def studio_revision(filename):
                                                                     confirmed["active"]) == name
                                                       for item in everything) for name in CONFIRM_GROUPS},
                          # Findings the "Test likely-real findings" button would send to the sandbox.
-                         "test_ready": len(select_candidates(findings_report, triage, confirmation))
+                         "test_ready": len(select_candidates(findings_report, triage, confirmation,
+                                                             standalone=standalone))
                          if confirmation is not None else 0,
-                         "test_provider": not standalone and confirm_provider(confirmation, triage) is not None}
+                         "test_provider": standalone or confirm_provider(confirmation, triage) is not None}
     reviewing, other = job_activity(filename) if mode == "findings" and validators else (False, False)
     return render_template(
         "studio_revision.html", filename=filename, mode=mode, scopes=scopes, scope=scope, query=query,
@@ -1864,6 +1863,7 @@ def studio_revision(filename):
         triage=triage, triage_state=triage_status(filename, folder) if mode == "findings" else None,
         confirmation=confirmation, confirm_state=confirmation_status(confirmation) if confirmation else None,
         confirm_labels=CONFIRM_LABELS, confirm_reasons=CONFIRM_REASON_TEXT,
+        page_reasons=PAGE_REASON_TEXT, standalone=standalone,
         confirm_action=confirm_action(confirmation, triage, finding, standalone)
         if confirmation and finding else None,
         project=project, php_choices=confirm_protocol.PHP_CHOICES,

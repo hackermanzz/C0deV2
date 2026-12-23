@@ -26,3 +26,15 @@ RUN set -eu; \
     printf 'mysqli.default_socket=/run/mysqld/mysqld.sock\npdo_mysql.default_socket=/run/mysqld/mysqld.sock\nmemory_limit=512M\noutput_buffering=4096\n' \
         > /usr/local/etc/php/conf.d/zz-cvm.ini; \
     php -r 'foreach (["gd", "mbstring", "mysqli", "pdo_mysql"] as $name) { extension_loaded($name) || exit(1); }'
+# Records each PHP fatal error for the test, also when the page hides errors. Only the first line of the message is
+# kept, because the stack trace can show passwords.
+COPY <<'EOF' /usr/local/share/cvm/fatal.php
+<?php
+register_shutdown_function(static function () {
+    $error = error_get_last();
+    if ($error !== null && $error['type'] & (E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_RECOVERABLE_ERROR)) {
+        error_log(strtok($error['message'], "\n") . " in {$error['file']}:{$error['line']}\n", 3, '/tmp/cvm-php-errors.log');
+    }
+});
+EOF
+RUN printf 'auto_prepend_file=/usr/local/share/cvm/fatal.php\n' >> /usr/local/etc/php/conf.d/zz-cvm.ini

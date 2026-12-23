@@ -62,7 +62,7 @@
     {% if report.state=='failed' %}<p class="notice" role="status">The scan failed for this revision. Choose &ldquo;Run review for this revision&rdquo; in <a href="{{ url_for('explore_revision',filename=filename,_anchor='explorer-review') }}">Explore</a> to retry.</p>{% endif %}
     <p class="findings-note"><small>Leads, not proof: static analysis, no PHP was run.{% if report.truncated %} The report reached its finding limit.{% endif %}
         <span class="ai-note">AI assessment, not proof; source comments can mislead it.</span>
-        {% if claude_models %}Claude&rsquo;s checks and tests send the code they read to Anthropic under your Claude plan.{% else %}Claude is not connected. Connect it in Settings, then choose Claude for this revision.{% endif %}</small></p>
+        {% if claude_models %}Claude&rsquo;s {{ 'checks send' if standalone else 'checks and tests send' }} the code they read to Anthropic under your Claude plan.{% else %}Claude is not connected. {{ 'Dynamic tests of this application work without it.' if standalone else 'Connect it in Settings, then choose Claude for this revision.' }}{% endif %}</small></p>
     {% if validator_state %}
     <p><a href="{{ url_for('studio_validators', filename=filename) }}">Reviewed functions</a></p>
     {{ progress(validator_state, url_for(link, view='findings', finding=finding.id if finding else none, **dict(navigation, **finding_filters))) }}

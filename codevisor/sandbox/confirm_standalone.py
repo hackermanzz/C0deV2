@@ -21,6 +21,10 @@ APP_ROOT = "/var/www"
 SOCKET_DIR = "/run/mysqld"
 # The only folder where the server may read or write files for SQL (LOAD DATA, LOAD_FILE, INTO OUTFILE). Empty.
 DB_FILES_DIR = "/var/lib/mysql-files"
+# Each statement that the database refuses, with its connection id. The general log also has these statements, but it
+# does not say that they failed.
+DB_ERROR_LOG = "/var/log/cvm/sql-errors.log"
+ERROR_LOG_READ = 8 * 1024 * 1024
 # Apache starts as root and changes to www-data. Found on php:8.2-apache: it does not answer without either.
 WEB_CAPS = ("SETUID", "SETGID")
 MAX_SQL = 32 * 1024 * 1024
@@ -114,6 +118,8 @@ class StandaloneSandbox(BaseSandbox):
         self.socket_volume = "cvm-%s-sock" % self._tag
         # The harness's own database account: the application's account can have any password, or none.
         self._admin = "cvm_harness_" + secrets.token_hex(4)
+        self._admin_password = None
+        self._error_mark = None
 
     def _open_extra(self):
         return {"path": self.app["url_path"] + "/" if self.app["url_path"] else ""}
@@ -137,7 +143,10 @@ class StandaloneSandbox(BaseSandbox):
     def _start_database(self, database):
         command = ["mariadbd", "--general-log=1", "--general-log-file=" + DB_LOG, "--log-output=FILE",
                    "--skip-name-resolve", "--innodb-buffer-pool-size=64M", "--max-connections=50",
-                   "--local-infile=0", "--secure-file-priv=" + DB_FILES_DIR, "--max-allowed-packet=64M"]
+                   "--local-infile=0", "--secure-file-priv=" + DB_FILES_DIR, "--max-allowed-packet=64M",
+                   "--plugin-load-add=sql_errlog", "--sql-error-log=FORCE_PLUS_PERMANENT",
+                   "--sql-error-log-filename=" + DB_ERROR_LOG, "--sql-error-log-size-limit=50000000",
+                   "--sql-error-log-warnings=OFF", "--sql-error-log-with-db-and-thread-info=ON"]
         if self.app["sql_mode"] is not None:
             command.append("--sql-mode=" + self.app["sql_mode"])
         # "wp" is the name that the runner and the relay send their requests to.
@@ -183,7 +192,7 @@ class StandaloneSandbox(BaseSandbox):
 
     def _provision(self, database):
         """The application's database, its SQL file and then the account that its settings expect."""
-        password = secrets.token_hex(16)
+        password = self._admin_password = secrets.token_hex(16)
         # sql_log_off keeps passwords out of the query log that the owner can read.
         quiet = "SET SESSION sql_log_off=1; SET SESSION sql_mode='';\n"
         admin = "%s@'localhost'" % _identifier(self._admin)
@@ -244,13 +253,23 @@ class StandaloneSandbox(BaseSandbox):
     # The schema check -------------------------------------------------------------------------------------
 
     def _check_schema(self, password, name):
-        """Compare the application's statements with its database, on an empty copy of the tables. Add what is
-        missing to the application's database only when the owner asked for that."""
+        """Compare the application's statements with its database. Add what is missing to the application's database
+        only when the owner asked for that."""
+        # The application's files are not there yet, so no query of the application can be lost.
+        self.schema = self._find_missing(password, name, self.schema_check)
+        additions = self.schema["additions"]
+        self.log("schema check: %d statements checked, %d not checked, %d additions needed%s" % (
+            self.schema["checked"], self.schema["not_checked"], len(additions),
+            "" if self.schema["complete"] else ". " + self.schema["reason"]))
+        if self.schema_check["repair"]:
+            self._repair(password, name, additions)
+
+    def _find_missing(self, password, name, schema_check):
+        """The report of the schema check, on an empty copy of the tables."""
         copy, checker, secret = "cvm_check_" + secrets.token_hex(4), "cvm_check_" + secrets.token_hex(4), \
             secrets.token_hex(16)
         started = time.monotonic()
-        # The application's files are not there yet, so no query of the application can be lost. The account of the
-        # check has no right to switch the log.
+        # The account of the check has no right to switch the log.
         self._query(self._admin, password, "SET GLOBAL general_log=0;\n", "The query log could not be stopped")
         account = "%s@'localhost'" % _identifier(checker)
         try:
@@ -259,30 +278,25 @@ class StandaloneSandbox(BaseSandbox):
                         "ON %s.* TO %s;\n" % (account, _string(secret), _identifier(copy.replace("_", "\\_")), account),
                         "The account of the schema check could not be created")
             check = SchemaCheck(
-                self.schema_check, database=name, copy=copy, tables=tables, views=views,
+                schema_check, database=name, copy=copy, tables=tables, views=views,
                 explain=lambda statements: self._explain(checker, secret, copy, statements),
                 add=lambda table, column: self._add(password, copy, table, column),
                 remove=lambda table, column: self._execute(password, [
                     "ALTER TABLE %s.%s DROP COLUMN %s" % (_identifier(copy), _identifier(table), _identifier(column))],
                     "The schema check could not change its copy"),
                 expired=lambda: time.monotonic() - started > CHECK_SECONDS)
-            self.schema = check.run()
+            report = check.run()
         except SandboxError as error:
             if error.reason == "timeout":
                 raise
             # The application can start without the check, and the owner sees that the check failed.
-            self.schema = {"complete": False, "reason": ("The schema check failed: %s" % error)[:500],
-                           "repaired": False, "checked": 0, "not_checked": len(self.schema_check["statements"]),
-                           "additions": [], "problems": [], "broken": []}
+            report = {"complete": False, "reason": ("The schema check failed: %s" % error)[:500],
+                      "repaired": False, "checked": 0, "not_checked": len(schema_check["statements"]),
+                      "additions": [], "problems": [], "broken": []}
         self._query(self._admin, password, "DROP USER IF EXISTS %s;\nDROP DATABASE IF EXISTS %s;\n"
                     "SET GLOBAL general_log=1;\n" % (account, _identifier(copy)), "The query log could not be started again")
         self._require_query_log(password, "The query log did not start again after the schema check")
-        additions = self.schema["additions"]
-        self.log("schema check: %d statements checked, %d not checked, %d additions needed%s" % (
-            self.schema["checked"], self.schema["not_checked"], len(additions),
-            "" if self.schema["complete"] else ". " + self.schema["reason"]))
-        if self.schema_check["repair"]:
-            self._repair(password, name, additions)
+        return report
 
     def _repair(self, password, name, additions):
         if not additions:
@@ -291,13 +305,16 @@ class StandaloneSandbox(BaseSandbox):
                                    reason="schema_repair_failed")
             return
         try:
-            for item in additions:
-                self._add(password, name, item["table"], item["column"])
+            self._apply(password, name, additions)
         except SandboxError as error:
             if error.reason == "timeout":
                 raise
             raise SandboxError("The database could not be repaired: %s" % error, reason="schema_repair_failed")
         self.schema = dict(self.schema, repaired=True)
+
+    def _apply(self, password, name, additions):
+        for item in additions:
+            self._add(password, name, item["table"], item["column"])
         for item in additions:
             self.log("schema repair: added %s %s" % (
                 ("table", item["table"]) if item["column"] is None
@@ -363,6 +380,45 @@ class StandaloneSandbox(BaseSandbox):
             if 0 <= position < len(statements):
                 found.setdefault(position, (int(match[1]), match[3]))
         return found
+
+    # One test of a page -----------------------------------------------------------------------------------
+
+    def add_missing(self, check, statements):
+        """Add the tables and columns that these statements of the application need. Returns the additions."""
+        name = self.app["database"]["name"]
+        report = self._find_missing(self._admin_password, name, {**check, "statements": statements, "omitted": 0})
+        self._apply(self._admin_password, name, report["additions"])
+        return report["additions"]
+
+    def _write_error_mark(self):
+        """Let the database refuse a statement of the harness, so that its error log has a known entry."""
+        mark = "cvm_mark_" + secrets.token_hex(8)
+        code, _, _ = self._exec("db", ["mariadb", "-u" + self._admin, "--batch"], user="mysql",
+                                env=("MYSQL_PWD=" + self._admin_password,),
+                                input=("SET SESSION sql_log_off=1;\nSELECT %s;\n" % mark).encode())
+        if code == 0:
+            raise SandboxError("The database accepted a wrong statement of the harness")
+        return mark
+
+    def mark_sql(self):
+        """Start to record the statements of the application, and those that the database refuses."""
+        self._error_mark = self._write_error_mark()
+        self.mark_query_log()
+
+    def sql_record(self):
+        """(general log, error log) since mark_sql. Both marks must be in the error log. If one is not there, the log
+        does not work, and its silence is not evidence that the database accepted a statement."""
+        end = self._write_error_mark()
+        _, out, _ = self._exec("db", ["tail", "-c", str(ERROR_LOG_READ), DB_ERROR_LOG], user="mysql")
+        text = out.decode("utf-8", "replace")
+        start, stop = text.rfind(self._error_mark), text.find(end)
+        if not 0 <= start < stop:
+            raise SandboxError("The record of refused SQL statements does not work")
+        return self.query_log(), text[start + len(self._error_mark):stop]
+
+    def read_file(self, path):
+        code, out, _ = self._exec("web", ["cat", path], user="www-data")
+        return out if code == 0 else None
 
     def _unpack(self):
         code, _, err = self._exec("web", ["tar", "-x", "-C", APP_ROOT], user="www-data", input=self.files,

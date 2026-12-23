@@ -7,6 +7,7 @@ payload on stdin and the PHP below is constant.
 """
 
 import base64
+import itertools
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import subprocess
 
 from codevisor.sandbox import confirm_oracles
 from codevisor.sandbox import confirm_protocol
+from codevisor.sandbox.schema_check import tokens_of
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 MU_PLUGIN_DIR = os.path.join(PROJECT_ROOT, "docker", "confirm", "mu-plugins")
@@ -259,7 +261,7 @@ def _describe(response, marker):
         return "transport error: %s" % response["error"][:120]
     body = response.get("body") or ""
     return "HTTP %s, %d characters, marker %s" % (response.get("status"), len(body),
-                                                  "present" if marker in body else "absent")
+                                                  "present" if marker[3:] in body else "absent")  # also in MARKER_TAG
 
 
 class Run:
@@ -411,8 +413,11 @@ class Run:
     # --- requests ------------------------------------------------------------------------
 
     def send(self, label, values, role, title, spec=None):
-        request = build_request(self.sandbox, spec or self.effective_spec(), values, self.sessions[role], label,
-                                self.control_post if values is self.control_values else self.shortcode_post)
+        return self.exchange(label, role, title, build_request(
+            self.sandbox, spec or self.effective_spec(), values, self.sessions[role], label,
+            self.control_post if values is self.control_values else self.shortcode_post))
+
+    def exchange(self, label, role, title, request):
         responses = self.sandbox.http([request])
         if not isinstance(responses, list) or len(responses) != 1 or not isinstance(responses[0], dict):
             raise HarnessFailure("harness_error", "invalid_response", "The runner returned an unexpected reply.")
@@ -616,6 +621,150 @@ class Run:
                 self.evidence[name] = data[:EVIDENCE_LOG_CAP].decode("utf-8", "replace")
 
 
+# The marker in the place where the neutral value stood. It ends the string, adds a comment with the token and starts
+# the string again. The database joins the strings, so the statement keeps its meaning.
+PAGE_VALUES = {"'": "%s'/*%s*/'", '"': '%s"/*%s*/"', "": "%s/*%s*/"}
+MISSING = (1146, 1054)  # no such table, no such column
+# Results that a missing table or column can cause.
+REPAIRABLE = ("statement_refused", "condition_unmet", "page_crashed")
+MAX_REPAIRS = 8
+
+
+def statement_shape(sql):
+    """The statement without its values and spaces, to compare a logged statement with one from the code."""
+    shape = []
+    for token in tokens_of(sql):
+        text = "?" if token.kind == "string" or token.kind == "word" and token.text[0].isdigit() else token.text.lower()
+        if text != "?" or shape[-1:] != ["?"]:
+            shape.append(text)
+    return shape
+
+
+FIRST_NEW_VALUE = 21
+
+
+class PageRun(Run):
+    """One test of a page of a standalone application, without login. `path` is the page's URL path. `check` has the
+    SQL statements of the application (protocol: schema_check), or is None."""
+
+    def __init__(self, sandbox, spec, finding, run_id, path, check):
+        super().__init__(sandbox, spec, finding, run_id)
+        self.path, self.check = path, check
+        self.additions = []
+        self.small_numbers = itertools.count(FIRST_NEW_VALUE)
+
+    def schema_use(self):
+        # The marker of these tests is not stored, or its stored type cannot block the flaw.
+        return {"database": "repaired" if self.additions else "supplied", "additions": self.additions,
+                "guessed_type": False}
+
+    def new_values(self):
+        """New tokens and numbers for each attempt. The numbers match no row, and each is used once."""
+        self.marker, self.control_token = new_token(), new_token()
+        first = secrets.randbelow(8 * 10 ** 8) + 10 ** 8
+        self.control_values, self.marker_values = [
+            {**{key: build_values(token)[key] for key in ("MARKER", "MARKER_TAG")}, "MARKER_VALUE": str(number),
+             "NEW_VALUE": str(next(self.small_numbers))}
+            for token, number in ((self.control_token, first), (self.marker, first + 1))]
+
+    def send(self, label, values, role, title, spec=None):
+        fields = {"query": {}, "body": {}}
+        for param in self.spec["params"]:
+            fields[param["location"]][param["name"]] = expand(param["value"], values)
+        body = fields["body"] if self.spec["method"] == "POST" else None
+        title += " after schema repair" if self.additions else ""
+        return self.exchange(label, role, title, _request(label, self.spec["method"], self.path, fields["query"], body,
+                                                          None, {}, {"cookies": {}}))
+
+    def recorded(self, name, send, value):
+        """Send one request, and read which statements the database got and which it refused."""
+        if self.check is None and self.spec["oracle"]["kind"] != "query_accepted":
+            return send(), {"value": value, "statements": []}
+        self.sandbox.mark_sql()
+        response = send()
+        log, errors = self.sandbox.sql_record()
+        self.evidence["logs/%02d-%s-query.log" % (self.sent, name)] = log[:EVIDENCE_LOG_CAP]
+        self.evidence["logs/%02d-%s-sql-errors.log" % (self.sent, name)] = errors[:EVIDENCE_LOG_CAP]
+        return response, {"value": value, "statements": confirm_oracles.read_statements(log, errors)}
+
+    def attempt(self):
+        """A neutral request, the marker request and the decision. Returns (observations, decision)."""
+        self.new_values()
+        self.marker_fatal = None
+        kind = self.spec["oracle"]["kind"]
+        obs = {"marker": self.marker, "control_token": self.control_token, "values": self.marker_values,
+               "statement": self.spec["oracle"]["statement"]}
+        neutral, number = self.control_values["MARKER_VALUE"], self.marker_values["MARKER_VALUE"]
+        obs["control"], obs["neutral"] = self.recorded("neutral", self.control_request, neutral)
+        if kind == "query_accepted":
+            seen = next(iter(confirm_oracles.page_statements(obs, "neutral")), {"sql": ""})
+            form = PAGE_VALUES.get(confirm_oracles.value_place(seen["sql"], neutral), PAGE_VALUES["'"])
+            self.marker_values["MARKER_VALUE"] = form % (number, self.marker)
+        obs["marker_response"], obs["attack"] = self.recorded("marker", self.marker_request, number)
+        return obs, self.judge(kind, obs)
+
+    def judge(self, kind, obs):
+        decision = confirm_oracles.decide(kind, obs)
+        status = obs["marker_response"].get("status") or 0
+        if decision[0] == "confirmed" or decision[1] in ("statement_refused", "control_matched"):
+            return decision
+        if self.marker_fatal or status >= 500:
+            return ("not_testable", "page_crashed", "The marker request stopped with a PHP fatal error: %s"
+                    % self.marker_fatal if self.marker_fatal else "The page answered HTTP %s." % status)
+        if kind == "html_marker" and self.marker[3:] not in (obs["marker_response"].get("body") or "") \
+                and (self.spec["conditions"] or not 200 <= status < 300):
+            decision = ("not_testable", "condition_unmet", "The page answered HTTP %s and did not show the value, so the "
+                        "code possibly did not run." % status)
+        if decision[1] == "condition_unmet" and self.spec["conditions"]:
+            condition = self.spec["conditions"][-1]
+            decision = (*decision[:2], "%s The test does not control this condition: `%s` (%s line %d)." % (
+                decision[2], condition["text"][:160], condition["path"][-120:], condition["line"]))
+        return decision
+
+    def missing_statements(self, obs):
+        """The statements that the finding needs and that the database refused, because a table or column is missing.
+
+        They are the finding's own statement when the page sent it. When not, they are the statements that failed
+        before it, because the page stopped there or took another branch."""
+        sent = obs["neutral"]["statements"] + obs["attack"]["statements"]
+        own = []
+        if obs["statement"]:
+            own = confirm_oracles.page_statements(obs, "neutral") + confirm_oracles.page_statements(obs, "attack")
+        shapes = [statement_shape(item["sql"]) for item in own or sent if item["error"]
+                  and item["error"]["code"] in MISSING]
+        return [item for item in self.check["statements"] if item["sql"] is not None
+                and statement_shape(item["sql"]) in shapes]
+
+    def execute(self):
+        self.evidence["spec.json"] = json.dumps(self.spec, indent=2)
+        kind = self.spec["oracle"]["kind"]
+        obs, decision = self.attempt()
+        for _ in range(MAX_REPAIRS):
+            # The supplied database first. Only what this finding needs is added, and only when it is missing.
+            needed = self.missing_statements(obs) if decision[1] in REPAIRABLE and self.check else []
+            added = self.sandbox.add_missing(self.check, needed) if needed else []
+            if not added:
+                break
+            self.observe("Supplied database" if not self.additions else "Database after repair", decision[2])
+            self.additions += added
+            self.observe("Added to the database", ", ".join(
+                "table %s" % item["table"] if item["column"] is None else "column %s.%s" % (item["table"], item["column"])
+                for item in added))
+            obs, decision = self.attempt()
+        self.oracle_summary = confirm_oracles.summarize(kind, obs, decision)
+        self.evidence["oracle.json"] = json.dumps(self.oracle_summary, indent=2, default=str)
+        self.observe("Oracle %s" % kind, decision[2])
+        self.collect_logs()
+        self.capture_responses(obs)
+        return decision
+
+
+def run_page_test(sandbox, spec, finding, run_id, path, check):
+    """Like run_test, for a page. The outcome also has `schema`, the database that the result applies to."""
+    outcome, run = _guarded(lambda: PageRun(sandbox, spec, finding, run_id, path, check), spec, finding)
+    return dict(outcome, schema=run.schema_use()) if run is not None and outcome["result"] != "harness_error" else outcome
+
+
 def _outcome(result, reason, detail, run):
     transcript = None
     if run is not None:
@@ -632,17 +781,22 @@ def _outcome(result, reason, detail, run):
 
 
 def run_test(sandbox, spec, finding, run_id):
+    return _guarded(lambda: Run(sandbox, spec, finding, run_id), spec, finding)[0]
+
+
+def _guarded(make_run, spec, finding):
+    """Validate and execute one run. Returns (outcome, run or None) and never raises."""
     run = None
     try:
         problem = confirm_protocol.validate_spec(spec, finding)
-        run = Run(sandbox, spec, finding, run_id)
+        run = make_run()
         if problem:
-            return _outcome("not_testable", "spec_rejected", problem, run)
+            return _outcome("not_testable", "spec_rejected", problem, run), run
         result, reason, detail = run.execute()
-        return _outcome(result, reason, detail, run)
+        return _outcome(result, reason, detail, run), run
     except HarnessFailure as failure:
-        return _outcome(failure.result, failure.reason, failure.detail, run)
+        return _outcome(failure.result, failure.reason, failure.detail, run), run
     except subprocess.TimeoutExpired:
-        return _outcome("harness_error", "timeout", "A sandbox command timed out.", run)
+        return _outcome("harness_error", "timeout", "A sandbox command timed out.", run), run
     except Exception as error:
-        return _outcome("harness_error", "sandbox_failed", "%s: %s" % (type(error).__name__, str(error)[:300]), run)
+        return _outcome("harness_error", "sandbox_failed", "%s: %s" % (type(error).__name__, str(error)[:300]), run), run

@@ -15,7 +15,7 @@ The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The p
 
 ## Standalone applications in the sandbox
 
-2026-12-23. Milestones A and B of the [plan](prompts/standalone-sandbox.md). Milestone A: type detection, override, start, SQL import, **Open site** and **End**.
+2026-12-23. Milestones A, B and C of the [plan](prompts/standalone-sandbox.md). Milestone A: type detection, override, start, SQL import, **Open site** and **End**.
 
 | Check | Result |
 |---|---|
@@ -33,7 +33,7 @@ The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The p
 
 **Browser.** Checked at 1024 and 375 pixels with a standalone application, a plugin, a revision without a saved type, and an application with unknown settings. No page scrolls sideways. This used a separate test stack, not the installed services.
 
-Repeat the unit tests with `python -m unittest tests.test_project_type tests.test_site_sandbox tests.test_confirm_standalone tests.test_site_studio tests.test_standalone_protocol tests.test_sql_statements tests.test_schema_check`.
+Repeat the unit tests with `python -m unittest tests.test_project_type tests.test_site_sandbox tests.test_confirm_standalone tests.test_site_studio tests.test_standalone_protocol tests.test_sql_statements tests.test_schema_check tests.test_page_request tests.test_page_confirmation tests.test_finding_confirm tests.test_confirm_link`.
 
 **Fixes of the known gaps, 2026-12-23.** Seven gaps of milestone A were closed.
 
@@ -72,9 +72,45 @@ The portal's missing tables are `addresses`, `cart`, `ordersdetails`, `tbladmin`
 - Three statements in `admin/include/sidebar.php` use `Orders`, and the database has `orders`.
 - One statement in `admin/edit-product.php` writes the table name `subcategory` in two ways.
 
+**Milestone C, automatic tests without login, 2026-12-23.** No model takes part. The program builds each request from the finding and the parsed code.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,420 tests OK, 0 skips. 1,300 before. One older test was replaced: it said that an application has no dynamic test. When live tests ran at the same time, `test_never_falls_back_to_an_api_key` failed once: the broker answers before it reads the request. It passed in four later runs |
+| Findings on 41 sample plugins and the portal | 1,361 before and after, identical |
+| Deliberate faults | Each of 65 faults makes a test fail. The request builder had 28 more, and the Studio part had its own set |
+| C-1 to C-8 | Pass as unit and integration tests |
+| C-10, fixture `page-tests`, live | `search.php`, `number.php`, `hello.php`, `register.php`, `profile.php`, `other-statement.php`, a path with spaces and a library page: Confirmed as shipped. `wish.php`: Confirmed after schema repair. `crash.php`: Not testable. `member.php` needs a session, so nothing is sent |
+| Safe pages of `page-tests`, live, three times | Not reproduced in all runs: `search-safe`, `number-safe`, `wish-safe`, `hello-safe`, `hello-json`, `profile-safe`, `register-safe` and the safe statement of `other-statement.php` |
+| C-9, WordPress fixtures `cvm-sqli` and `cvm-xss`, live | Same results as before, for the vulnerable and the safe variant |
+| C-11, `billingcity` in `my-cart.php` of the portal, live | Confirmed as shipped, on PHP 8.2 and with the SQL mode of the SQL file |
+| Evidence of 68 confirmed SQL runs | A separate script, which does not use the project code, checked each one. The database accepted the neutral and the marker statement, the marker is outside the quotes, and the label agrees with the database |
+| Isolation and cleanup, live | The runner and the application container cannot reach the internet or the host. No container, network or volume of these runs stays |
+| Browser, 1024 and 375 pixels, separate test stack | Real tests from the button, with no model connected: supplied, repaired, not reproduced and an unmet condition. A plugin and a revision without a saved type show no change |
+
+**Portal, all SQL injection findings outside library folders.** The program built a request for 48 of 167 findings, and all 48 ran live. 107 need a session, and 12 use `$_FILES`. The 9 XSS findings outside library folders also need a session.
+
+| Result | Findings |
+|---|---|
+| Confirmed as shipped | 32 |
+| Confirmed after schema repair | 8. They need `cart`, `tbladmin`, `ordertrackhistory.canceledBy` or `orders.orderNumber`, which are not in the supplied SQL file |
+| Not testable, condition not met | 8. The code runs only when a row in the database agrees with the request |
+
+`bcity` in `checkout.php` and the findings in `bill-ship-addresses.php` need a session. They show **Not testable** and nothing is sent. This does not show that these pages are safe.
+
+The first portal run gave a wrong result for `signup.php` line 13. The neutral request stored a user, and the marker request then took the branch for an existing user. The other fields of an `INSERT` now get a new value in each request. The 15 findings with an `INSERT` ran again with this change.
+
+Known gaps of the page tests:
+
+- A login check in an included file is not found before the request. The page then does not send the statement, and the result is **Not testable**.
+- The scanner shows `bill-ship-addresses.php` as open without login. Milestone D corrects this.
+- A new value has two digits or more, and the marker of a number has nine. A column that is too small refuses the statement, and the result is **Not testable**.
+- A page that writes to `$_GET` or `$_POST` itself can get a request that is not correct.
+- There is no request for `$_FILES` and for field names that the code computes. A page that reads the request only with `filter_input` has no page test.
+- The additions for one finding can include tables that only an earlier statement of the same page needs.
+
 Known gaps of the schema check:
 
-- The labels on real findings, and the rule that `bcity` in `checkout.php` never shows **Confirmed as shipped**, can be checked only with milestone C.
 - A word without quotes, for example `status = Active`, looks like a missing column.
 - A column that the code reads only from the result of `SELECT *` is not found.
 - A name that differs only in upper and lower case is reported and not repaired. Windows servers accept it.

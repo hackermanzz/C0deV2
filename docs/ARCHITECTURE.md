@@ -385,7 +385,7 @@ The same folder level also holds `confirmations/<revision>/index.json`, which li
 
 ### Standalone PHP applications
 
-These are milestones A and B of the [plan](prompts/standalone-sandbox.md). The owner can start an uploaded PHP application. No automatic test runs on it.
+These are milestones A, B and C of the [plan](prompts/standalone-sandbox.md). The owner can start an uploaded PHP application. Automatic tests run on its pages without a login.
 
 Flow:
 
@@ -421,7 +421,28 @@ Schema check. It runs at each start with a database, after the SQL import and be
 
 Repair. The first start always uses the supplied database. If the saved report has additions, Studio offers **Add the missing tables and columns**. The sandbox then adds tables with an `id` key and columns of nullable text. It does not change an existing table, column or row, or the application's files. A failed check does not stop a normal start. It stops a repaired start.
 
-The report is in `.site-sandbox.json` (`schema_report`), in `schema.json` of the evidence and in Studio. Test results and transcripts of a finding have an optional `schema` field. `confirm_protocol.schema_label` makes the label from it. Milestone C will write this field.
+The report is in `.site-sandbox.json` (`schema_report`), in `schema.json` of the evidence and in Studio. Test results and transcripts of a finding have an optional `schema` field. `confirm_protocol.schema_label` makes the label from it.
+
+Page tests. They check SQL injection and direct XSS in a plain PHP page. No model takes part, and no login is made.
+
+1. `analysis/page_request.py` builds the request from the finding and the parsed code. It reads the conditions before the sink and adds the fields that they need. It adds the other fields that the statement uses, with neutral values. In an `INSERT` these fields get a new small number in each request (`{{NEW_VALUE}}`), because the page can refuse a value that it already stored. A condition that needs a session gives **Not testable** with its line, and nothing is sent.
+2. The page is the finding's entry of kind `script`. The specification (template `script_page`) has no path. `confirm_protocol` refuses a path that leaves the upload, a specification for a different entry, and all fields that only WordPress uses.
+3. The run request has the specification, the start plan (`app`) and the application's statements (`schema_check`). It can have 1 MiB. The other parts keep the 64 KiB limit.
+4. The sandbox starts the application on the supplied database, without a schema check. `confirm_harness.PageRun` sends a neutral request and then the marker request.
+5. If the database refuses a statement because a table or a column is missing, the harness adds only what this statement needs. It then repeats both requests with new markers. The result has the label for a repaired database.
+
+SQL check (`query_accepted`). It reads two records of the database for each request: the query log, and the log of refused statements (MariaDB plugin `sql_errlog`). The query log also has statements that failed, so it is not proof alone. A result is **Confirmed** only if all these facts are true:
+
+- The statement in the log is the statement of the finding. Its constant parts must match the code.
+- The marker is outside of all strings in this statement.
+- The database did not refuse this statement.
+- The database also accepted the statement with a neutral value.
+
+The harness causes a known error before and after each request. If one of these errors is not in the log, the log does not work and the test gives no result about the finding.
+
+A page test never says **Not reproduced** if the code did not run. The reasons are `condition_unmet` (the page did not send the statement), `statement_refused` (the database refused it) and `page_crashed` (a PHP fatal error or HTTP 500). `Dockerfile.app` writes PHP fatal errors to a file, also when the page hides errors.
+
+Findings in bundled library folders get no automatic test. The owner can start one by hand.
 
 Passwords. `.project.json` holds the database password of the application, because the start needs it. Studio shows only where the password comes from. The password is not in the logs, the query log or the evidence.
 

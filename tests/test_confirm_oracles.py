@@ -223,7 +223,8 @@ class Others(DecisionShape):
 
 class Dispatch(unittest.TestCase):
     def test_every_protocol_oracle_has_a_function(self):
-        self.assertEqual(set(oracles.ORACLES), set(confirm_protocol.ORACLES))
+        pages = {kind for kinds in confirm_protocol.PAGE_ORACLES.values() for kind in kinds}
+        self.assertEqual(set(oracles.ORACLES), set(confirm_protocol.ORACLES) | pages)
 
     def test_missing_input_is_not_an_exception(self):
         self.assertEqual(oracles.decide("redirect", {})[0], "harness_error")

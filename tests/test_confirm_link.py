@@ -224,9 +224,9 @@ class LinkTests(unittest.TestCase):
 
     def test_address_and_limits(self):
         self.assertEqual(confirm_link.ADDRESS, "/run/codevisor-confirm/confirm.sock")
-        oversize = {"kind": "run", "request": {**REQUEST, "pad": "x" * (cp.CONFIRM_MAX_REQUEST + 8192)}}
-        with self.assertRaises((ValueError, OSError)):
-            self.ask(oversize)
+        for kind, size in (("close", cp.CONFIRM_MAX_REQUEST), ("run", cp.START_MAX_REQUEST), ("start", cp.START_MAX_REQUEST)):
+            with self.assertRaises((ValueError, OSError)):
+                self.ask({"kind": kind, "request": {**REQUEST, "pad": "x" * (size + 8192)}})
 
     def test_second_link_on_the_same_address_is_refused(self):
         with self.assertRaises(OSError):
@@ -299,13 +299,34 @@ class BrokerRouteTests(unittest.TestCase):
         self.assertEqual(env.request("POST", "/confirm/start", large), (200, STARTED))
         env.helper.start.assert_called_once_with(large)
         # A larger request is refused from its header, before the broker reads the body.
-        for path, size in (("/confirm/start", cp.START_MAX_REQUEST), ("/confirm/run", cp.CONFIRM_MAX_REQUEST)):
+        for path, size in (("/confirm/start", cp.START_MAX_REQUEST), ("/confirm/run", cp.START_MAX_REQUEST),
+                           ("/confirm/query-log", cp.CONFIRM_MAX_REQUEST)):
             connection = UnixHTTP(env.path)
             self.addCleanup(connection.close)
             connection.putrequest("POST", path)
             connection.putheader("Content-Length", str(size + 1))
             connection.endheaders()
             self.assertEqual(connection.getresponse().status, 400, path)
+
+    def test_run_route_accepts_the_statements_of_a_large_application(self):
+        env = Environment(self)
+        entry = {**FINDING["entries"][0], "kind": "script", "hook": None, "path": "shop/a.php"}
+        statement = {"path": "shop/a.php", "line": 2, "sql": "s" * 8000, "reason": None}
+        spec = {**SPEC, **cp.PAGE_FIXED, "template": cp.PAGE_TEMPLATE, "conditions": [],
+                "params": [{"name": "t", "value": "{{MARKER_VALUE}}", "location": "query"}],
+                "oracle": {"kind": "query_accepted", "compare_role": None, "observe": None, "baseline": None,
+                           "statement": {"path": "shop/a.php", "line": 2, "texts": [["SELECT '", "'"]]}}}
+        large = {**REQUEST, "finding": {**FINDING, "entries": [entry]}, "spec": spec, "app": APP,
+                 "schema_check": {"statements": [statement] * 100, "creates": [], "omitted": 0, "repair": False}}
+        self.assertGreater(len(json.dumps(large)), cp.CONFIRM_MAX_REQUEST + confirm_link.ENVELOPE)
+        self.assertEqual(env.request("POST", "/confirm/run", large), (200, RESULT))
+        env.helper.handle.assert_called_once_with(large)
+
+    def test_a_large_plugin_test_is_refused(self):
+        env = Environment(self)
+        large = {**REQUEST, "finding": {**REQUEST["finding"], "title": "x" * cp.CONFIRM_MAX_REQUEST}}
+        self.assertEqual(env.request("POST", "/confirm/run", large)[0], 400)
+        env.helper.handle.assert_not_called()
 
     def test_query_log_route(self):
         env = Environment(self)

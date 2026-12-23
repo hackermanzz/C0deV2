@@ -321,7 +321,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == "/confirm/run":
-            self.do_confirm("run", validate_run_request, validate_result)
+            self.do_confirm("run", validate_run_request, validate_result, START_MAX_REQUEST)
             return
         if self.path == "/confirm/start":
             self.do_confirm("start", validate_start_request, validate_start_result, START_MAX_REQUEST)

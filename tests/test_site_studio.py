@@ -28,6 +28,15 @@ HEADED = PLUGIN.replace("<?php", "<?php\n/* Plugin Name: Hello Plugin */", 1)
 RUN = "0123456789abcdef0123456789abcdef"
 URL = "http://cvm-01234567.localhost:40123/"
 OPEN = {"state": "open", "url": URL, "logins": [], "path": "shop/", "run_id": RUN}
+SUPPLIED = {"database": "supplied", "additions": [], "guessed_type": False}
+PAGE_SPEC = {"template": "script_page", "method": "GET", "role": "anonymous", "conditions": [],
+             "params": [{"name": "id", "value": "{{MARKER_VALUE}}", "location": "query"}],
+             "oracle": {"kind": "query_accepted", "statement": None}, "fixtures": [],
+             "rationale": "Sends the id field.",
+             "manual": {"setup": [], "steps": ["Open {{SITE_URL}}index.php?id={{MARKER}}"],
+                        "vulnerable_if": "The database accepts it.", "safe_if": "The database refuses it."}}
+PAGE_ENVIRONMENT = {"php": "8.2", "mariadb": "11.4", "url_path": "", "php_source": "sql file", "sql_mode": "",
+                    "sql_server": None, "sql_file": "shop/database.sql"}
 
 
 def at(path="shop/index.php", line=4):
@@ -58,10 +67,12 @@ class SiteStudioTests(TestCase):
         self.client = self.session(self.owner)
         self.state = {"active": False, "helper": True, "running": True}
         self.asked = []
+        self.selection = MagicMock(return_value=[])
         for target, new in (("codevisor.web.app.site_active", lambda connection, name: self.state["active"]),
                             ("codevisor.web.app.confirmation_active", lambda connection, name: False),
                             ("codevisor.web.app.helper_connected", lambda socket_path=None: self.state["helper"]),
                             ("codevisor.web.app.claude_connected", lambda: []),
+                            ("codevisor.web.app.select_candidates", self.selection),
                             ("codevisor.web.app.sandbox_running",
                              lambda path, run_id: self.asked.append(run_id) or self.state["running"])):
             patcher = patch(target, new)
@@ -405,22 +416,6 @@ class SiteStudioTests(TestCase):
             read.return_value = ("missing", None)
             self.assertIn(b"for this revision is no longer running", self.client.get(url).data)
 
-    def test_standalone_revision_refuses_the_wordpress_test(self):
-        folder = self.plugin()
-        sentence = "Automatic tests for standalone pages are not available yet."
-        report = json.loads((folder / ".findings.json").read_bytes())
-        ident = report["findings"][0]["id"]
-        self.assertNotIn(sentence, self.text(self.page("plug", f"&finding={ident}")))
-        self.post("/studio/plug/project", choice="standalone")
-        page = self.page("plug", f"&finding={ident}")
-        self.assertIn(sentence, self.text(page))
-        self.assertFalse(page.xpath("//form[@class='confirm-actions']"))
-        with patch("codevisor.web.app.enqueue_confirmation") as queue:
-            response = self.post("/studio/plug/confirm", finding=ident)
-            self.assertEqual(response.status_code, 409)
-            self.assertIn(sentence.encode(), response.data)
-            queue.assert_not_called()
-
     def test_finding_sandbox_of_a_standalone_application_has_no_wordpress_links(self):
         from codevisor.web.studio import confirm_sandbox_view
         view = confirm_sandbox_view({"sandbox": OPEN}, set())
@@ -624,3 +619,330 @@ class SiteStudioTests(TestCase):
             for data in ({}, {"repair": ""}):
                 self.assertEqual(self.post(url, **data).status_code, 303)
                 self.assertNotIn("repair", queue.call_args.kwargs)
+
+    # Automatic tests of the pages of a standalone application.
+
+    def findings(self, folder):
+        """{end of the sink path: finding id} of the revision's report."""
+        report_ = json.loads((folder / ".findings.json").read_bytes())
+        return {(item["class"], item["sink"]["path"].split("/", 1)[1]): item["id"] for item in report_["findings"]}
+
+    def app_revision(self):
+        folder = self.revision("shop", {**STANDALONE,
+                                        "shop/vendor/lib.php": "<?php\necho $_GET['v'];\n",
+                                        "shop/helper.php": "<?php\nfunction show() { echo $_GET['z']; }\n"})
+        ids = self.findings(folder)
+        return folder, ids[("sqli", "shop/index.php")], ids
+
+    def test_page_test_starts_without_a_provider(self):
+        _, ident, _ = self.app_revision()
+        form = self.page("shop", f"&finding={ident}").xpath("//form[@class='confirm-actions']")[0]
+        button = form.xpath(".//button")[0]
+        self.assertEqual(button.get("title"), "Builds the request from the code and runs it in a disposable offline "
+                                              "sandbox on this computer.")
+        self.assertNotIn("disabled", button.attrib)
+        self.assertEqual(form.xpath(".//select[@name='php']")[0].get("title"),
+                         "Auto: the PHP version of the SQL file, or the default.")
+        with patch("codevisor.web.app.enqueue_confirmation", return_value=True) as queue:
+            url = "/studio/shop/confirm"
+            self.assertEqual(self.client.post(url, data={"finding": ident}).status_code, 403)
+            self.assertEqual(self.session("someone-else").post(
+                url, data={"finding": ident, "request_token": TOKEN}).status_code, 403)
+            self.assertEqual(self.post(url, finding=ident, php="5.6").status_code, 400)
+            queue.assert_not_called()
+            response = self.post(url, finding=ident, php="7.4")
+            self.assertEqual(response.status_code, 303)
+            self.assertIn(f"finding={ident}", response.headers["Location"])
+            self.assertEqual(queue.call_args.args[1:], (self.owner, "", ""))
+            self.assertEqual(queue.call_args.kwargs["finding_ids"], [ident])
+            self.assertEqual(queue.call_args.kwargs["trigger"], "manual")
+            self.assertEqual(queue.call_args.kwargs["php"], "7.4")
+            with patch("codevisor.web.app.confirm_provider", return_value=("claude_code", "claude-test")):
+                self.assertEqual(self.post(url, finding=ident).status_code, 303)
+            self.assertEqual(queue.call_args.args[2:], ("claude_code", "claude-test"))
+            self.assertIsNone(queue.call_args.kwargs["php"])
+
+    def test_page_test_refusals(self):
+        _, ident, ids = self.app_revision()
+        untestable = ids[("xss", "shop/helper.php")]
+        page = self.page("shop", f"&finding={untestable}")
+        self.assertFalse(page.xpath("//form[@class='confirm-actions']"))
+        self.assertIn("no entry point or check", self.text(page.xpath("//section[@class='confirm-section']")[0]))
+        url = "/studio/shop/confirm"
+        with patch("codevisor.web.app.enqueue_confirmation", return_value=True) as queue:
+            response = self.post(url, finding=untestable)
+            self.assertEqual(response.status_code, 409)
+            self.assertIn(b"no entry point or check", response.data)
+            self.state["helper"] = False
+            response = self.post(url, finding=ident)
+            self.assertEqual(response.status_code, 409)
+            self.assertIn(b"sandbox service is not running", response.data)
+            form = self.page("shop", f"&finding={ident}").xpath("//form[@class='confirm-actions']")[0]
+            self.assertIn("disabled", form.xpath(".//button")[0].attrib)
+            queue.assert_not_called()
+            self.state["helper"] = True
+            queue.return_value = False
+            response = self.post(url, finding=ident)
+            self.assertEqual(response.status_code, 409)
+            self.assertIn(b"already queued or running", response.data)
+        with patch("codevisor.web.app.confirmation_active", return_value=True):
+            form = self.page("shop", f"&finding={ident}").xpath("//form[@class='confirm-actions']")[0]
+            self.assertIn("disabled", form.xpath(".//button")[0].attrib)
+
+    def test_library_finding_is_tested_by_hand(self):
+        _, _, ids = self.app_revision()
+        library = ids[("xss", "shop/vendor/lib.php")]
+        with patch("codevisor.web.app.enqueue_confirmation", return_value=True) as queue:
+            self.assertEqual(self.post("/studio/shop/confirm", finding=library).status_code, 303)
+            self.assertEqual(queue.call_args.kwargs["finding_ids"], [library])
+        self.selection.assert_not_called()
+
+    def test_top_scope_and_likely_real_button_need_no_provider(self):
+        _, ident, _ = self.app_revision()
+        button = self.page("shop").xpath("//form[@class='test-actions']//button")[0]
+        self.assertIn("disabled", button.attrib)
+        self.assertIs(self.selection.call_args.kwargs["standalone"], True)
+        self.selection.return_value = [ident]
+        button = self.page("shop").xpath("//form[@class='test-actions']//button")[0]
+        self.assertNotIn("disabled", button.attrib)
+        self.assertEqual(self.text(button), "Test likely-real 1")
+        with patch("codevisor.web.app.enqueue_confirmation", return_value=True) as queue:
+            self.selection.reset_mock()
+            self.assertEqual(self.post("/studio/shop/confirm", scope="top", php="7.4").status_code, 303)
+            self.assertIs(self.selection.call_args.kwargs["standalone"], True)
+            self.assertEqual(queue.call_args.kwargs["finding_ids"], [ident])
+            self.assertIsNone(queue.call_args.kwargs["php"])
+            self.assertEqual(queue.call_args.args[2:], ("", ""))
+            self.selection.return_value = []
+            self.assertEqual(self.post("/studio/shop/confirm", scope="top").status_code, 409)
+        note = self.text(self.page("shop").xpath("//p[@class='findings-note']")[0])
+        self.assertIn("Dynamic tests of this application work without it.", note)
+        with patch("codevisor.web.app.claude_connected",
+                   return_value=[{"id": "claude_code", "label": "Sonnet", "model": "m"}]):
+            note = self.text(self.page("shop").xpath("//p[@class='findings-note']")[0])
+            self.assertIn("checks send the code", note)
+            self.assertNotIn("tests send", note)
+
+    def test_plugin_revision_keeps_the_wordpress_test(self):
+        folder = self.plugin()
+        ident = next(iter(self.findings(folder).values()))
+        page = self.page("plug", f"&finding={ident}")
+        self.assertIs(self.selection.call_args.kwargs["standalone"], False)
+        self.assertFalse(page.xpath("//form[@class='confirm-actions']"))
+        self.assertFalse(page.xpath("//form[@class='test-actions']"))
+        self.assertIn("only for revisions reviewed with Claude", self.text(page))
+        self.assertIn("then choose Claude for this revision", self.text(page))
+        with patch("codevisor.web.app.enqueue_confirmation", return_value=True) as queue:
+            response = self.post("/studio/plug/confirm", finding=ident)
+            self.assertEqual(response.status_code, 409)
+            self.assertIn(b"reviewed with Claude", response.data)
+            queue.assert_not_called()
+        with patch("codevisor.web.app.confirm_provider", return_value=("claude_code", "claude-test")):
+            form = self.page("plug", f"&finding={ident}").xpath("//form[@class='confirm-actions']")[0]
+            self.assertIn("Claude writes a test plan", form.xpath(".//button")[0].get("title"))
+            self.assertIn("older WordPress", form.xpath(".//select[@name='php']")[0].get("title"))
+
+    def record(self, result, reason, **fields):
+        return {"state": "done", "result": result, "reason": reason, "detail": "", "attempts": 1, "rejections": [],
+                "spec": PAGE_SPEC, "environment": PAGE_ENVIRONMENT, "observations": [], "evidence_path": None,
+                "run_id": RUN, "model": "", "duration_ms": 5, "updated": 0, "sandbox": None, "schema": None, **fields}
+
+    def saved_test(self, record, attempts=(), name="shop"):
+        """The page of one finding with this confirmation record and these transcripts."""
+        if not (self.root / name).exists():
+            self.app_revision() if name == "shop" else self.plugin()
+        ids = self.findings(self.root / name)
+        ident = ids[("sqli", "shop/index.php")] if name == "shop" else next(iter(ids.values()))
+        document = {"schema": 1, "findings": {ident: record}, "job": {}}
+        with patch("codevisor.web.app.read_confirmation", lambda folder, ids=None: document), \
+                patch("codevisor.web.app.read_transcripts", lambda folder: {ident: {"attempts": list(attempts)}}):
+            page = self.page(name, f"&finding={ident}")
+        self.row = page.xpath(f"//*[@id='finding-list']/article[@data-finding='{ident}']")[0]
+        return page.xpath("//section[@class='confirm-section']")[0]
+
+    def attempt(self, result="confirmed", reason="oracle_observed", oracle=None, **transcript):
+        return {"attempt": 1, "run_id": RUN, "result": result, "reason": reason, "detail": "", "model": "",
+                "transcript": {"spec": PAGE_SPEC, "oracle": oracle, "values": {"MARKER": "cvm1"}, **transcript}}
+
+    def database(self, section):
+        """The database evidence outside the list of attempts."""
+        return [self.text(item) for item in section.xpath("./ul[@class='confirm-database']/li")]
+
+    def badge(self, element):
+        return self.text(element.xpath(".//*[@data-confirm]")[0])
+
+    def test_new_reason_texts(self):
+        for reason, expected in (
+                ("site_not_ready", "cannot start in the sandbox until its settings are complete. See the project"),
+                ("no_request", "The test could not build a request from the code."),
+                ("condition_unmet", "so the code did not run. This is not a safety verdict."),
+                ("statement_refused", "the database refused it. This is not a confirmation and not a safety verdict."),
+                ("page_crashed", "PHP fatal error before the test could observe anything. This is not a safety")):
+            record = self.record("not_testable", reason, spec=None, environment=None)
+            self.assertIn(expected, self.text(self.saved_test(record)), reason)
+
+    def test_reason_texts_of_a_page_test_name_no_plugin_or_claude(self):
+        cases = (("not_reproduced", "control_matched", "A control request gave the same result", "plugin"),
+                 ("not_testable", "unsupported_environment", "No PHP and database environment", "WordPress"),
+                 ("not_testable", "spec_rejected", "The request that the test built from the code", "Claude"))
+        for result, reason, expected, absent in cases:
+            for spec in (PAGE_SPEC, None):
+                section = self.saved_test(self.record(result, reason, spec=spec))
+                sentence = self.text(section.xpath("./p")[0])
+                self.assertIn(expected, sentence)
+                self.assertNotIn(absent, sentence)
+            # A record of a WordPress test keeps its words, also after the owner changed the type.
+            wordpress = self.record(result, reason, spec={"template": "wp_ajax"}, environment={"wordpress": "6.9"})
+            self.assertIn(absent, self.text(self.saved_test(wordpress).xpath("./p")[0]), reason)
+            self.assertIn(absent, self.text(self.saved_test(wordpress, name="plug").xpath("./p")[0]), reason)
+
+    def test_refused_request_of_a_page_test_names_no_claude(self):
+        record = self.record("not_testable", "spec_rejected", spec=None, environment=None, attempts=2,
+                             rejections=["The page test needs a field."])
+        attempt = {"attempt": 1, "run_id": None, "result": "not_testable", "reason": "spec_rejected", "model": "",
+                   "transcript": {"spec": PAGE_SPEC}}
+        text = self.text(self.saved_test(record, [attempt]))
+        self.assertIn("the request was refused before the sandbox started", text)
+        for absent in ("Claude", "WordPress", "plugin", "plan by"):
+            self.assertNotIn(absent, text)
+
+    def test_confirmed_as_shipped(self):
+        oracle = {"kind": "query_accepted", "database": {
+            "neutral": {"sql": "SELECT 1", "connection": 3, "accepted": True, "error": None},
+            "marker": {"sql": "SELECT 2 -- cvm1", "connection": 4, "accepted": True, "error": None}}}
+        record = self.record("confirmed", "oracle_observed", schema=SUPPLIED, sandbox=OPEN)
+        section = self.saved_test(record, [self.attempt(oracle=oracle, schema=SUPPLIED)])
+        self.assertEqual(self.badge(section), "Confirmed as shipped")
+        self.assertEqual(self.badge(self.row), "Confirmed as shipped")
+        self.assertEqual(self.database(section), ["Neutral request: accepted by the database SELECT 1",
+                                                  "Marker request: accepted by the database SELECT 2 -- cvm1"])
+        used = section.xpath("./details[@class='confirm-transcript']")[0]
+        self.assertIn("Attempt 1 · Confirmed as shipped", self.text(used))
+        self.assertEqual(len(used.xpath(".//ul[@class='confirm-database']/li")), 2)
+        self.assertEqual(dict(zip(section.xpath(".//dl[@class='confirm-env']/dt/text()"),
+                                  section.xpath(".//dl[@class='confirm-env']/dd/text()"))),
+                         {"PHP": "8.2", "PHP chosen by": "from the SQL file", "MariaDB": "11.4", "SQL mode": "empty",
+                          "SQL file": "shop/database.sql"})
+        text = self.text(section)
+        for expected in ("Request GET · check query_accepted", "Written by the program from the request of this test",
+                         "Test plan (built from the code)", "The request that the program built from the code",
+                         "The application this test ran on stays up", "Open site"):
+            self.assertIn(expected, text)
+        for absent in ("Claude", "WordPress", "plugin", "Plugin", "plan by", "Template", "The test could not control"):
+            self.assertNotIn(absent, text)
+
+    def test_confirmed_after_schema_repair_with_additions(self):
+        repaired = {"database": "repaired", "additions": ADDITIONS[:2], "guessed_type": True}
+        record = self.record("confirmed", "oracle_observed", schema=repaired,
+                             environment={**PAGE_ENVIRONMENT, "sql_mode": None, "php_source": "operator"})
+        section = self.saved_test(record, [self.attempt(schema=repaired)])
+        self.assertEqual(self.badge(section), "Confirmed after schema repair")
+        self.assertEqual(self.badge(self.row), "Confirmed after schema repair")
+        text = self.text(section)
+        self.assertIn("This finding needs these additions to the supplied database:", text)
+        for expected in ("Table orders needed at shop/index.php:10", "Column orders.total", "guessed column",
+                         "Attempt 1 · Confirmed after schema repair", "you chose it"):
+            self.assertIn(expected, text)
+        self.assertNotIn("SQL mode", text)
+        # The next run keeps the version that the owner chose.
+        with patch("codevisor.web.app.confirm_provider", return_value=None):
+            self.saved_test(record)
+
+    def test_run_again_keeps_the_php_version_of_the_owner(self):
+        record = self.record("not_reproduced", "oracle_silent",
+                             environment={**PAGE_ENVIRONMENT, "php_source": "operator", "php": "7.4.33"})
+        section = self.saved_test(record)
+        form = section.getparent().xpath(".//form[@class='confirm-actions']")[0]
+        self.assertEqual(form.xpath(".//option[@selected]/@value"), ["7.4"])
+
+    def test_refused_statement_and_unmet_condition(self):
+        oracle = {"database": {
+            "neutral": None,
+            "marker": {"sql": "SELECT '\"", "connection": 4, "accepted": False,
+                       "error": {"code": 1064, "message": "syntax error near"}}}}
+        record = self.record("not_testable", "statement_refused")
+        section = self.saved_test(record, [self.attempt("not_testable", "statement_refused", oracle)])
+        self.assertEqual(self.database(section), ["Neutral request: No statement of this finding was seen.",
+                                                  "Marker request: refused: error 1064 syntax error near SELECT '\""])
+        spec = {**PAGE_SPEC, "conditions": [{"path": "shop/index.php", "line": 3, "text": "$_SESSION['user'] <b>"}]}
+        section = self.saved_test(self.record("not_testable", "condition_unmet", spec=spec))
+        self.assertIn("The test could not control these conditions", self.text(section))
+        items = section.xpath("./ul[@class='confirm-conditions']/li")
+        self.assertEqual([self.text(item) for item in items], ["shop/index.php:3 $_SESSION['user'] <b>"])
+        self.assertFalse(items[0].xpath(".//b"))
+
+    def test_a_request_that_was_not_sent_has_no_empty_details(self):
+        section = self.saved_test(self.record("not_testable", "condition_unmet", spec=None, environment={},
+                                              evidence_path=None))
+        self.assertNotIn("Sandbox details", self.text(section))
+
+    def test_additions_of_a_test_without_a_result_are_not_called_needed(self):
+        repaired = {"database": "repaired", "additions": ADDITIONS[:1], "guessed_type": False}
+        text = self.text(self.saved_test(self.record("not_testable", "condition_unmet", schema=repaired)))
+        self.assertIn("The test added these to its copy of the supplied database: Table orders", text)
+        self.assertNotIn("This finding needs", text)
+
+    def test_database_evidence_is_escaped_and_cut(self):
+        oracle = {"database": {
+            "neutral": {"sql": "<img src=s>" + "a" * 5000, "accepted": True},
+            "marker": {"sql": "x", "accepted": False, "error": {"code": 1, "message": "<img src=m>" + "b" * 900}}}}
+        section = self.saved_test(self.record("confirmed", "oracle_observed"), [self.attempt(oracle=oracle)])
+        self.assertFalse(section.xpath(".//img"))
+        neutral, marker = self.database(section)
+        self.assertIn("<img src=s>", neutral)
+        self.assertIn("(cut here)", neutral)
+        self.assertLess(len(neutral), 2200)
+        self.assertIn("<img src=m>", marker)
+        self.assertLess(len(marker), 400)
+
+    def test_malformed_page_records(self):
+        for database in (None, 5, [], "x", {}, {"neutral": 5, "marker": []}, {"neutral": {"sql": 5, "accepted": True}},
+                         {"neutral": {"sql": "x", "accepted": "yes"}}):
+            section = self.saved_test(self.record("confirmed", "oracle_observed"),
+                                      [self.attempt(oracle={"database": database})])
+            self.assertEqual(self.database(section), [], database)
+        for error in (None, "x", {}, {"code": "1", "message": "m"}, {"code": 1, "message": 2}):
+            oracle = {"database": {"marker": {"sql": "q", "accepted": False, "error": error}}}
+            section = self.saved_test(self.record("confirmed", "oracle_observed"), [self.attempt(oracle=oracle)])
+            self.assertEqual(self.database(section), ["Marker request: refused q"], error)
+        for conditions in (None, 5, "x", [5, {}, {"path": 1, "line": 1, "text": "t"},
+                                          {"path": "a.php", "line": "1", "text": "t"},
+                                          {"path": "a.php", "line": 1, "text": None}]):
+            section = self.saved_test(self.record("not_testable", "condition_unmet",
+                                                  spec={**PAGE_SPEC, "conditions": conditions}))
+            self.assertNotIn("could not control", self.text(section), conditions)
+        for fields in ({"spec": "x", "environment": "x"}, {"spec": {"template": "script_page"}, "environment": []},
+                       {"environment": {"url_path": "", "php": 8, "sql_mode": [], "sql_file": None}}):
+            self.saved_test(self.record("not_testable", "no_request", **fields))
+        # Only an empty SQL mode is a value. Other empty entries are left out.
+        section = self.saved_test(self.record("not_testable", "no_request",
+                                              environment={**PAGE_ENVIRONMENT, "sql_file": "", "mariadb": ""}))
+        self.assertEqual(section.xpath(".//dl[@class='confirm-env']/dt/text()"), ["PHP", "PHP chosen by", "SQL mode"])
+
+    def test_confirmed_without_a_valid_schema_has_no_database_label(self):
+        for schema in (None, "x", {"database": "supplied"}, {**SUPPLIED, "database": "other"}):
+            section = self.saved_test(self.record("confirmed", "oracle_observed", schema=schema),
+                                      [self.attempt(schema=schema)])
+            self.assertEqual(self.badge(section), "Confirmed", schema)
+            self.assertEqual(self.badge(self.row), "Confirmed", schema)
+            self.assertNotIn("as shipped", self.text(section))
+            self.assertNotIn("schema repair", self.text(section))
+
+    def test_old_revision_and_record_render_as_before(self):
+        folder = self.plugin()
+        (folder / PROJECT_NAME).unlink()
+        record = {"state": "done", "result": "not_reproduced", "reason": "control_matched", "attempts": 2,
+                  "rejections": ["bad"], "model": "claude-test", "run_id": "r",
+                  "spec": {"template": "wp_ajax", "role": "anonymous", "oracle": {"kind": "query_log"},
+                           "manual": {"setup": [], "steps": ["s"], "vulnerable_if": "v", "safe_if": "n"}},
+                  "environment": {"wordpress": "6.9", "php": "8.3", "php_source": "plugin"}}
+        attempt = {"attempt": 1, "run_id": "r", "result": "not_reproduced", "model": "claude-test",
+                   "transcript": {"spec": {}, "oracle": {"kind": "query_log", "found": False}}}
+        section = self.saved_test(record, [attempt], name="plug")
+        text = self.text(section)
+        for expected in ("plugin's ordinary use", "Written by Claude with the test plan", "plan by claude-test",
+                         "Test plan (from Claude)", "The test plan Claude wrote", "Claude wrote 2 test plans",
+                         "Template wp_ajax · role anonymous", "PHP chosen byplugin", "WordPress6.9"):
+            self.assertIn(expected, text)
+        for absent in ("Database evidence", "could not control", "built from the code"):
+            self.assertNotIn(absent, text)

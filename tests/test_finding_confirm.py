@@ -109,6 +109,20 @@ def good_run(body, number):
     return 200, result_for(body["run_id"])
 
 
+def start_broker(test):
+    test.dir = tempfile.mkdtemp(dir="/tmp")
+    test.addCleanup(shutil.rmtree, test.dir, True)
+    test.sock = os.path.join(test.dir, "b.sock")
+    test.server = Broker(test.sock, test.report)
+    test.server.spec_script, test.server.run_script = good_spec, good_run
+    threading.Thread(target=test.server.serve_forever, daemon=True).start()
+    test.addCleanup(lambda: (test.server.shutdown(), test.server.server_close()))
+    for name in ("RETRY_DELAY", "HELPER_WAIT"):
+        patcher = patch.object(finding_confirm, name, 0)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
 class ConfirmJobTests(TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -125,18 +139,7 @@ class ConfirmJobTests(TestCase):
         self.report = json.loads((folder / FINDINGS_NAME).read_bytes())
         self.ids = [item["id"] for item in sorted(self.report["findings"], key=lambda f: (-f["priority"], f["id"]))]
         self.assertGreaterEqual(len(self.ids), 6)
-        self.dir = tempfile.mkdtemp(dir="/tmp")
-        self.addCleanup(shutil.rmtree, self.dir, True)
-        self.sock = os.path.join(self.dir, "b.sock")
-        self.server = Broker(self.sock, self.report)
-        self.server.spec_script, self.server.run_script = good_spec, good_run
-        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(lambda: (self.server.shutdown(), self.server.server_close()))
-        for name in ("RETRY_DELAY", "HELPER_WAIT"):
-            patcher = patch.object(finding_confirm, name, 0)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        start_broker(self)
 
     def run_job(self, ids=None, trigger="manual"):
         ids = self.ids[:2] if ids is None else ids
@@ -383,7 +386,6 @@ class ConfirmJobTests(TestCase):
         for ident in self.ids[:2]:
             saved = self.saved()["findings"][ident]
             self.assertEqual((saved["result"], saved["reason"]), ("not_testable", "no_template"))
-            self.assertIn("set to Standalone app", saved["detail"])
         path.write_text(json.dumps({**record, "choice": "wordpress_plugin"}), encoding="utf-8")
         self.run_job(self.ids[:1])
         self.assertEqual(self.saved()["findings"][self.ids[0]]["result"], "confirmed")
@@ -548,3 +550,124 @@ class ConfirmJobTests(TestCase):
             enqueue.assert_called_once_with(self.folder, self.owner, "claude_code", "m", trigger="auto")
         with patch("codevisor.sandbox.finding_confirm.enqueue_confirmation", side_effect=RuntimeError("boom")):
             finding_triage._start_confirmation(self.folder, self.owner, "claude_code", "m")
+
+
+PAGES = Path(__file__).parent / "fixtures" / "standalone" / "page-tests"
+
+
+def page_run(database="supplied", **over):
+    schema = {"database": database, "guessed_type": False, "additions": [
+        {"table": "wishes", "column": None, "at": [{"path": "page-tests/wish.php", "line": 4}]}] if database == "repaired" else []}
+
+    def answer(body, number):
+        return 200, cp.make_result(body["run_id"], "confirmed", "oracle_observed", "It works.",
+                                   environment={"php": "8.2.1", "mariadb": "11.4.1"}, schema=schema, duration_ms=5,
+                                   transcript={"schema": schema, "spec": body["spec"]}, **over)
+    return answer
+
+
+class PageJobTests(TestCase):
+    """The owned fixture `page-tests` from the upload to the run request, with a fake sandbox service."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.owner = "confirm-owner"
+        self.folder = Path(directory.name) / ("shop-" + "a" * 32)
+        self.folder.mkdir()
+        archive = self.folder / "pages.zip"
+        with ZipFile(archive, "w") as bundle:
+            for path in sorted(PAGES.rglob("*")):
+                if path.is_file():
+                    bundle.write(path, "page-tests/" + path.relative_to(PAGES).as_posix())
+        backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
+        self.report = json.loads((self.folder / FINDINGS_NAME).read_bytes())
+        self.by_page = {}
+        for item in self.report["findings"]:
+            self.by_page.setdefault((item["sink"]["path"].removeprefix("source/page-tests/"), item["class"]), item["id"])
+        start_broker(self)
+        self.server.run_script = page_run()
+
+    def run_job(self, *pages, trigger="manual", **options):
+        ids = [self.by_page[page] for page in pages]
+        self.assertEqual(confirm_findings(self.folder, self.owner, "", "", ids, trigger, socket_path=self.sock, **options),
+                         "done")
+        found = json.loads((self.folder / cp.CONFIRM_NAME).read_bytes())["findings"]
+        return [found[ident] for ident in ids]
+
+    def test_the_request_has_the_plan_and_the_statements_and_no_model_wrote_it(self):
+        saved, = self.run_job(("profile.php", "sqli"))
+        self.assertEqual(self.server.spec_calls, [])
+        body, = self.server.run_calls
+        self.assertIsNone(cp.validate_run_request(body))
+        self.assertEqual({(item["location"], item["name"]): item["value"] for item in body["spec"]["params"]},
+                         {("body", "city"): "{{MARKER_VALUE}}", ("body", "save"): "1", ("body", "code"): "999999937"})
+        self.assertEqual(body["finding"]["entries"][0]["path"], "page-tests/profile.php")
+        self.assertEqual((body["app"]["php"], body["app"]["database"]["name"]), ("8.2", "pages_db"))
+        self.assertIs(body["schema_check"]["repair"], False)
+        self.assertTrue(any("INTO wishes" in (item["sql"] or "") for item in body["schema_check"]["statements"]))
+        self.assertEqual((saved["state"], saved["result"], saved["model"], saved["attempts"]), ("done", "confirmed", "", 1))
+        self.assertEqual(saved["schema"], {"database": "supplied", "additions": [], "guessed_type": False})
+        self.assertEqual(saved["spec"], body["spec"])
+        transcripts = json.loads((self.folder / cp.TRANSCRIPT_NAME).read_bytes())
+        self.assertIn(saved["run_id"], json.dumps(transcripts))
+
+    def test_the_additions_are_saved(self):
+        self.server.run_script = page_run("repaired")
+        saved, = self.run_job(("wish.php", "sqli"))
+        self.assertEqual(saved["schema"]["additions"][0]["table"], "wishes")
+        self.assertEqual(cp.schema_label(saved["result"], saved["schema"]), "Confirmed after schema repair")
+
+    def test_C1_page_in_a_subfolder(self):
+        self.run_job(("sub folder/list items.php", "sqli"))
+        body, = self.server.run_calls
+        self.assertEqual(body["spec"]["params"], [{"name": "filter[label]", "value": "{{MARKER_VALUE}}", "location": "query"}])
+        self.assertIn("sub%20folder/list%20items.php", body["spec"]["manual"]["steps"][0])
+
+    def test_a_page_that_needs_a_login_is_not_sent(self):
+        saved, = self.run_job(("member.php", "sqli"))
+        self.assertEqual((saved["result"], saved["reason"], self.server.run_calls), ("not_testable", "condition_unmet", []))
+        self.assertIn("page-tests/member.php line 5", saved["detail"])
+
+    def test_C7_a_library_file_gets_only_a_manual_test(self):
+        library, own = self.by_page[("plugins/gallery/view.php", "sqli")], self.by_page[("search.php", "sqli")]
+        triage = {"findings": {ident: {"state": "done", "verdict": {"verdict": "likely_true_positive"}}
+                               for ident in (library, own)}}
+        self.assertEqual(select_candidates(self.report, triage, None, standalone=True), [own])
+        self.assertEqual(select_candidates(self.report, triage, None), [])
+        saved, = self.run_job(("plugins/gallery/view.php", "sqli"))
+        self.assertEqual(saved["result"], "confirmed")
+
+    def test_an_application_that_cannot_start(self):
+        with patch("codevisor.sandbox.site_sandbox.site_plan", return_value=(None, ["Select the SQL file."])):
+            saved, other = self.run_job(("search.php", "sqli"), ("hello.php", "xss"))
+        self.assertEqual((saved["reason"], other["reason"], self.server.run_calls), ("site_not_ready", "site_not_ready", []))
+        self.assertIn("Select the SQL file.", saved["detail"])
+
+    def test_php_version_of_the_operator_and_keep(self):
+        self.server.run_script = page_run(sandbox={"state": "open", "url": "http://cvm-aaaaaaaa.localhost:50123/",
+                                                   "logins": [], "path": ""})
+        saved, = self.run_job(("search.php", "sqli"), php="8.1")
+        body, = self.server.run_calls
+        self.assertEqual((body["app"]["php"], body["keep"], "php" in body), ("8.1", True, False))
+        self.assertEqual(saved["sandbox"]["run_id"], saved["run_id"])
+        with patch.object(finding_confirm, "close_sandbox", return_value="closed") as close:
+            self.run_job(("search.php", "sqli"), ("number.php", "sqli"))  # more than one: no sandbox stays open
+        self.assertNotIn("keep", self.server.run_calls[-1])
+        self.assertEqual(close.call_args.args[1], saved["run_id"])
+
+    def test_the_other_classes_have_no_page_test(self):
+        for item in self.report["findings"]:
+            if item["class"] not in cp.PAGE_ORACLES:
+                self.assertFalse(cp.is_testable(item, True))
+
+    def test_a_provider_is_needed_only_for_a_plugin(self):
+        queue = type("Queue", (), {"calls": [], "connection": None,
+                                 "enqueue_call": lambda self, *a, **k: self.calls.append(k)})()
+        ident = self.by_page[("search.php", "sqli")]
+        with patch.object(finding_confirm, "is_standalone", return_value=False):
+            self.assertFalse(enqueue_confirmation(self.folder, self.owner, "", "", queue=queue, finding_ids=[ident]))
+        self.assertEqual(queue.calls, [])
+        with patch.object(finding_confirm, "confirmation_active", return_value=False):
+            self.assertTrue(enqueue_confirmation(self.folder, self.owner, "", "", queue=queue, finding_ids=[ident]))
+        self.assertEqual(len(queue.calls), 1)

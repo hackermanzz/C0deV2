@@ -1,5 +1,5 @@
-"""Sandbox service for dynamic confirmation: runs one validated spec in a disposable offline WordPress sandbox,
-or starts a standalone PHP application in such a sandbox and keeps it open.
+"""Sandbox service for dynamic confirmation: runs one validated spec in a disposable offline sandbox (WordPress, or a
+page of a standalone PHP application), or starts a standalone application in such a sandbox and keeps it open.
 
 Runs as the Compose `sandbox` service, the only component that drives Docker (through the mounted Docker socket).
 It reads the retained upload from the revisions volume and answers the review broker on confirm_link's socket.
@@ -15,13 +15,14 @@ import re
 import shutil
 import subprocess
 import time
+import urllib.parse
 
 from codevisor.sandbox import confirm_environment as environment
 from codevisor.sandbox import confirm_plugin as plugin
 from codevisor.sandbox import confirm_sandbox as sandbox_module
 from codevisor.sandbox.confirm_link import ADDRESS, ConfirmLink
-from codevisor.sandbox.confirm_protocol import (CONFIRM_TIMEOUT, LIMITS, MAX_OBSERVATIONS, MAX_OPEN_SANDBOXES, RUN_ID, make_result,
-                              make_start_result, validate_run_request, validate_sandbox, validate_start_request,
+from codevisor.sandbox.confirm_protocol import (CONFIRM_TIMEOUT, LIMITS, MAX_OBSERVATIONS, MAX_OPEN_SANDBOXES, PAGE_TEMPLATE,
+                              RUN_ID, make_result, make_start_result, schema_label, validate_run_request, validate_sandbox, validate_start_request,
                               validate_transcript)
 from codevisor.sandbox.confirm_standalone import StandaloneSandbox, site_files, site_target
 
@@ -33,6 +34,8 @@ MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_EVIDENCE_FILE = 8 * 1024 * 1024
 MAX_EVIDENCE_FILES = 200
 SANDBOX_SECONDS = CONFIRM_TIMEOUT - 240
+# Start problems of a standalone application that the owner must solve before a test can run.
+NOT_READY = ("sql_import_failed", "unusable_archive")
 PROBLEM_CODES = {"keys", "identity", "finding", "size", "malformed"}
 
 
@@ -157,11 +160,12 @@ class Helper:
             if problem in PROBLEM_CODES:
                 return make_result(run_id, "harness_error", "invalid_response", "Malformed run request")
             return make_result(run_id, "not_testable", "spec_rejected", problem)
-        state = {"evidence": None, "environment": None, "files": {}, "info": {}, "sandbox": None}
+        state = {"evidence": None, "environment": None, "record": {}, "files": {}, "info": {}, "sandbox": None}
         if request.get("keep") is True:
             state["sandbox"] = {"state": "not_kept", "reason": "The test did not finish, so no sandbox was kept."}
         try:
-            result = self._run(request, state)
+            page = request["spec"]["template"] == PAGE_TEMPLATE
+            result = self._run_page(request, state) if page else self._run(request, state)
         except Exception as error:
             outcome, reason, detail = self._failure(error)
             result = {"result": outcome, "reason": reason, "detail": detail, "observations": [], "evidence": {}}
@@ -208,12 +212,7 @@ class Helper:
             harness = self.harness_loader()
         except ImportError:
             raise Outcome("harness_error", "sandbox_failed", "harness unavailable")
-        keep = request.get("keep") is True
-        if keep and len(sandbox_module.list_kept(self.runner)) >= MAX_OPEN_SANDBOXES:
-            keep = False
-            state["sandbox"] = {"state": "not_kept",
-                                "reason": "%d sandboxes are already open. End one in Studio to keep the next."
-                                          % MAX_OPEN_SANDBOXES}
+        keep = self._keep(request, state)
         options = {"keep": True} if keep else {}
         box = self.sandbox_factory(
             request["run_id"], wp_image=env["images"]["wordpress"]["tag"], db_image=env["images"]["mariadb"]["tag"],
@@ -225,15 +224,61 @@ class Helper:
                 state["info"]["sandbox"] = live.setup_info
                 outcome = harness.run_test(live, request["spec"], request["finding"], request["run_id"])
                 if keep:
-                    try:
-                        state["sandbox"] = live.open_for_owner()
-                    except sandbox_module.SandboxError as error:
-                        state["sandbox"] = {"state": "not_kept", "reason": (
-                            "The sandbox could not be opened on this computer, so it was removed: %s"
-                            % " ".join(str(error).split()))[:LIMITS["reason"]]}
+                    self._open_after_test(live, state)
         finally:
             state["files"]["logs/setup.log"] = box.setup_log()
             state["info"]["sandbox"] = getattr(box, "setup_info", {})
+        return outcome
+
+    def _keep(self, request, state):
+        """True when the sandbox stays open after this test."""
+        if request.get("keep") is not True:
+            return False
+        if len(sandbox_module.list_kept(self.runner)) < MAX_OPEN_SANDBOXES:
+            return True
+        state["sandbox"] = {"state": "not_kept",
+                            "reason": "%d sandboxes are already open. End one in Studio to keep the next."
+                                      % MAX_OPEN_SANDBOXES}
+        return False
+
+    @staticmethod
+    def _open_after_test(live, state):
+        try:
+            state["sandbox"] = live.open_for_owner()
+        except sandbox_module.SandboxError as error:
+            state["sandbox"] = {"state": "not_kept", "reason": (
+                "The sandbox could not be opened on this computer, so it was removed: %s"
+                % " ".join(str(error).split()))[:LIMITS["reason"]]}
+
+    def _run_page(self, request, state):
+        """Test one page of a standalone application. The supplied database is not changed before the test."""
+        app, entry = request["app"], next(item for item in request["finding"]["entries"]
+                                          if item["id"] == request["spec"]["entry_id"])
+        target = site_target(entry["path"], app)
+        if target is None or not target.startswith("html/"):
+            raise Outcome("not_testable", "no_request", "The web server of the application does not serve the page %s"
+                          % entry["path"][-200:])
+        try:
+            harness = self.harness_loader()
+        except ImportError:
+            raise Outcome("harness_error", "sandbox_failed", "harness unavailable")
+        box = None
+        try:
+            box = self._application(request, state, request["finding"]["id"], keep=self._keep(request, state))
+            with box as live:
+                outcome = harness.run_page_test(live, request["spec"], request["finding"], request["run_id"],
+                                                "/" + urllib.parse.quote(target[len("html/"):]),
+                                                request.get("schema_check"))
+                if live.keep:
+                    self._open_after_test(live, state)
+        except (Outcome, sandbox_module.SandboxError) as error:
+            if error.reason in NOT_READY:
+                raise Outcome("not_testable", "site_not_ready", str(error))
+            raise
+        finally:
+            if box is not None:
+                state["files"]["logs/setup.log"] = box.setup_log()
+                state["info"]["sandbox"] = getattr(box, "setup_info", {})
         return outcome
 
     def _failure(self, error):
@@ -257,7 +302,7 @@ class Helper:
         if problem:
             return make_start_result(run_id, "failed", "invalid_response",
                                      "Malformed start request" if problem in PROBLEM_CODES else problem)
-        state = {"evidence": None, "environment": None, "record": {}, "box": None, "bytes": 0}
+        state = {"evidence": None, "environment": None, "record": {}, "box": None, "info": {}}
         sandbox, reason, detail = None, None, ""
         try:
             sandbox = self._open_application(request, state)
@@ -267,12 +312,23 @@ class Helper:
                                   int((time.monotonic() - started) * 1000))
 
     def _open_application(self, request, state):
+        if len(sandbox_module.list_kept(self.runner)) >= MAX_OPEN_SANDBOXES:
+            raise Outcome("harness_error", "too_many_sandboxes",
+                          "%d sandboxes are already open. End one in Studio, then start this application."
+                          % MAX_OPEN_SANDBOXES)
+        state["box"] = box = self._application(request, state, "site", keep=True, schema_check=request.get("schema_check"))
+        with box as live:
+            return live.open_for_owner()
+
+    def _application(self, request, state, subject, **options):
+        """The sandbox of the request's application, not started. Records the evidence folder and the environment."""
         app, run_id = request["app"], request["run_id"]
         data = self.fetch(request)
         if hashlib.sha256(data).hexdigest() != request["archive_sha256"]:
             raise Outcome("not_testable", "digest_mismatch", "The retained upload does not match its recorded digest")
-        state["evidence"] = Evidence(self.root, request["revision"], "site", run_id, self.now())
-        state["bytes"] = len(data)
+        state["evidence"] = Evidence(self.root, request["revision"], subject, run_id, self.now())
+        state["info"]["archive"] = {"name": request["archive"], "sha256": request["archive_sha256"],
+                                    "bytes": len(data)}
         try:
             members = plugin.members_for(data, request["archive"], lambda name: (
                 name == app["sql_file"] or site_target(name, app) is not None))
@@ -284,25 +340,19 @@ class Helper:
             sql = members.get(app["sql_file"])
             if sql is None:
                 raise Outcome("not_testable", "unusable_archive", "The upload has no file %s" % app["sql_file"])
-        if len(sandbox_module.list_kept(self.runner)) >= MAX_OPEN_SANDBOXES:
-            raise Outcome("harness_error", "too_many_sandboxes",
-                          "%d sandboxes are already open. End one in Studio, then start this application."
-                          % MAX_OPEN_SANDBOXES)
         try:
             env = self.prepare_app(app["php"])
         except environment.BuildError as error:
-            raise Outcome("harness_error", "unsupported_environment" if error.missing else "sandbox_failed",
-                          str(error))
+            raise Outcome(*(("not_testable", "unsupported_environment") if error.missing
+                            else ("harness_error", "sandbox_failed")), str(error))
         state["environment"] = {"php": env["php"], "mariadb": env["mariadb"], "url_path": app["url_path"],
                                 **{key: app[key] for key in ("php_source", "sql_mode", "sql_server", "sql_file")}}
         database = app["database"] and {key: value for key, value in app["database"].items() if key != "password"}
         state["record"] = {**env, **state["environment"], "web_root": app["web_root"], "database": database}
-        state["box"] = box = self.standalone_factory(
+        return self.standalone_factory(
             run_id, app_image=env["images"]["app"]["tag"], db_image=env["images"]["mariadb"]["tag"],
             runner_image=env["images"]["runner"]["tag"], app=app, files=files, sql=sql, runner=self.runner,
-            schema_check=request.get("schema_check"), max_seconds=SANDBOX_SECONDS, keep=True)
-        with box as live:
-            return live.open_for_owner()
+            max_seconds=SANDBOX_SECONDS, **options)
 
     def _finish_start(self, request, state, sandbox, reason, detail, duration):
         evidence, box, run_id = state["evidence"], state["box"], request["run_id"]
@@ -322,8 +372,7 @@ class Helper:
         if evidence is not None:
             summary = {"schema": 1, "run_id": run_id, "revision": request["revision"], "finding": "site",
                        "state": status, "reason": reason, "detail": detail, "duration_ms": duration,
-                       "started": evidence.stamp, "archive": {
-                           "name": request["archive"], "sha256": request["archive_sha256"], "bytes": state["bytes"]}}
+                       "started": evidence.stamp, "archive": state["info"]["archive"]}
             record = dict(state["record"], egress=(getattr(box, "setup_info", None) or {}).get("egress"))
             try:
                 evidence.write({"environment.json": _json(record), "summary.json": _json(summary),
@@ -384,7 +433,9 @@ class Helper:
                         for item in (result.get("observations") or []) if isinstance(item, dict)][:MAX_OBSERVATIONS]
         detail = str(result.get("detail") or "")[:LIMITS["detail"]]
         env = state["environment"]
-        compact = self._compact_environment(env, state["info"])
+        page = "app" in request
+        compact = env if page else self._compact_environment(env, state["info"])
+        schema = result.get("schema")
         path = None
         if evidence is not None:
             files = dict(result.get("evidence") or {})
@@ -393,9 +444,14 @@ class Helper:
                        "finding": request["finding"]["id"], "result": result["result"], "reason": result["reason"],
                        "detail": detail, "observations": observations, "duration_ms": duration,
                        "started": evidence.stamp, "archive": state["info"].get("archive")}
+            if schema is not None:
+                summary["label"] = schema_label(result["result"], schema)
+                files["schema.json"] = _json(schema)
             files.setdefault("spec.json", _json(request["spec"]))
             files["summary.json"] = _json(summary)
             files["environment.json"] = _json({
+                **state["record"], "archive": state["info"].get("archive"),
+                "egress": (state["info"].get("sandbox") or {}).get("egress")} if page else {
                 **(env or {}), "plugin": {**(compact or {}).get("plugin", {}), **(state["info"].get("plugin") or {})},
                 "dependencies": state["info"].get("dependencies", []),
                 "egress": (state["info"].get("sandbox") or {}).get("egress"),
@@ -424,10 +480,11 @@ class Helper:
         try:
             return make_result(run_id, result["result"], result["reason"], detail, environment=compact,
                                observations=observations, evidence_path=path, duration_ms=duration,
-                               transcript=transcript, sandbox=sandbox)
+                               transcript=transcript, sandbox=sandbox, schema=schema)
         except ValueError:
             return make_result(run_id, result["result"], result["reason"], detail, environment=compact,
-                               observations=observations, evidence_path=path, duration_ms=duration, sandbox=sandbox)
+                               observations=observations, evidence_path=path, duration_ms=duration, sandbox=sandbox,
+                               schema=schema)
 
     @staticmethod
     def _compact_environment(env, info):

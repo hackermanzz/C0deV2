@@ -1,6 +1,7 @@
 """Worker job that confirms saved findings dynamically through the host confirmation helper.
 
-For each selected finding the worker asks the upload's Claude provider for a spec (validated here), then
+For each selected finding of a plugin the worker asks the upload's Claude provider for a spec (validated here). For a
+page of a standalone application it builds the spec from the parsed code, without a model. Then it
 sends the spec with the retained upload's digest to the helper through the broker. Results are validated
 again and installed after every state change through the revision store. Nothing from bundles, specs or
 results is logged.
@@ -19,6 +20,7 @@ from tempfile import TemporaryDirectory
 import rq
 from redis import RedisError
 
+from codevisor.analysis.project_type import in_library
 from codevisor.analysis.vuln_scan import all_findings
 from codevisor.pipeline import finding_evidence as evidence
 from codevisor.review.automatic_review import UnixModelConnection
@@ -65,9 +67,17 @@ def read_confirmation(folder, report_ids=None):
     return document
 
 
-def select_candidates(report, triage, confirmation, finding_ids=None):
+def is_standalone(folder):
+    """True when the saved type of this revision is a standalone application."""
+    from codevisor.sandbox import site_sandbox  # site_sandbox imports this module
+    record = site_sandbox.read_record(folder)
+    return record is not None and site_sandbox.effective_type(record) == "standalone"
+
+
+def select_candidates(report, triage, confirmation, finding_ids=None, standalone=False):
     """Finding ids to confirm. Manual: the requested ids present in the report, in report order.
-    Auto: triaged likely_true_positive or needs_human, testable, not yet confirmed; priority desc, id; AUTO_LIMIT."""
+    Auto: triaged likely_true_positive or needs_human, testable, not yet confirmed; priority desc, id; AUTO_LIMIT.
+    A finding in a bundled library folder of a standalone application gets only a manual test."""
     findings = report.get("findings", [])
     if finding_ids is not None:
         wanted = set(finding_ids)
@@ -78,7 +88,8 @@ def select_candidates(report, triage, confirmation, finding_ids=None):
     chosen = [item["id"] for item in ranked
               if (triaged.get(item["id"]) or {}).get("state") == "done"
               and ((triaged[item["id"]].get("verdict") or {}).get("verdict")) in AUTO_VERDICTS
-              and is_testable(item) and item["id"] not in done]
+              and is_testable(item, standalone) and item["id"] not in done
+              and not (standalone and any(in_library(item[part]["path"]) for part in ("source", "sink")))]
     return chosen[:AUTO_LIMIT]
 
 
@@ -203,7 +214,8 @@ def confirm_findings(folder, owner, provider, model, finding_ids=None, trigger="
     `php` is the operator's PHP version for a single finding started from Studio; it overrides the spec's.
     """
     folder = Path(folder)
-    if provider not in CONFIRM_PROVIDERS:
+    standalone = is_standalone(folder)
+    if provider not in CONFIRM_PROVIDERS and not standalone:
         return "unsupported"
     socket_path = socket_path or os.getenv("CODEVISOR_CLOUD_SOCKET")
     if not RevisionStore(folder.parent).can_prepare_explorer(folder.name, owner):
@@ -214,7 +226,7 @@ def confirm_findings(folder, owner, provider, model, finding_ids=None, trigger="
         triage = read_triage(folder, {item["id"] for item in run.report.get("findings", [])})
     except (OSError, ValueError, KeyError):
         return "stale"
-    selected = select_candidates(run.report, triage, {"findings": run.findings}, finding_ids)
+    selected = select_candidates(run.report, triage, {"findings": run.findings}, finding_ids, standalone)
     if not selected:
         return "done"
     run.job["requested"] = len(selected)
@@ -227,7 +239,7 @@ def confirm_findings(folder, owner, provider, model, finding_ids=None, trigger="
             run.previous_sandbox[ident] = sandbox["run_id"]
     for ident in selected:
         run.mark(ident, "queued")
-    final = _execute(run, selected, socket_path, provider, model)
+    final = _execute(run, selected, socket_path, provider, model, standalone)
     run.job.update(state=final, finished=time.time())
     for ident in selected:
         if run.findings[ident]["state"] in {"queued", "running"}:
@@ -246,7 +258,7 @@ def _wait_for_helper(socket_path, seconds):
         time.sleep(min(HELPER_POLL, max(0.0, deadline - time.monotonic())))
 
 
-def _execute(run, selected, socket_path, provider, model):
+def _execute(run, selected, socket_path, provider, model, standalone):
     if not socket_path:
         for ident in selected:
             run.finish(ident, "harness_error", "helper_unavailable", "The review broker is not reachable.")
@@ -254,14 +266,13 @@ def _execute(run, selected, socket_path, provider, model):
     run.helper = {"connected": helper_connected(socket_path)}
     if not run.save():
         return "stale"
-    make = None
+    make = pages = None
     waited = False
-    blocked = _standalone_reason(run.folder)
     for index, ident in enumerate(selected):
         if not run.store.can_prepare_explorer(run.folder.name, run.owner):
             return "stale"
         finding = next(item for item in run.report["findings"] if item["id"] == ident)
-        reason = blocked or _local_reason(finding)
+        reason = _local_reason(finding, standalone)
         if reason is not None:
             run.finish(ident, "not_testable", reason[0], reason[1])
             if not run.save():
@@ -281,7 +292,7 @@ def _execute(run, selected, socket_path, provider, model):
         if not run.helper["connected"]:
             for rest in selected[index:]:
                 other = next(item for item in run.report["findings"] if item["id"] == rest)
-                local = _local_reason(other)
+                local = _local_reason(other, standalone)
                 if local:
                     run.finish(rest, "not_testable", *local)
                 else:
@@ -291,6 +302,12 @@ def _execute(run, selected, socket_path, provider, model):
         run.mark(ident, "running")
         if not run.save():
             return "stale"
+        if standalone:
+            pages = pages or _page_tests(run, upload)
+            _one_page(run, pages, finding, upload, socket_path)
+            if not run.save():
+                return "stale"
+            continue
         if make is None:
             try:
                 make = bundle_factory(run.folder, run.report)
@@ -305,20 +322,10 @@ def _execute(run, selected, socket_path, provider, model):
     return "done"
 
 
-def _standalone_reason(folder):
-    """Why a WordPress test cannot run on this revision: it is a standalone application."""
-    from codevisor.sandbox import site_sandbox  # site_sandbox imports this module
-    record = site_sandbox.read_record(folder)
-    if record is None or site_sandbox.effective_type(record) != "standalone":
-        return None
-    return ("no_template", "This revision is set to Standalone app. Automatic tests for standalone pages are not "
-            "available yet.")
-
-
-def _local_reason(finding):
-    if not testable_entries(finding):
+def _local_reason(finding, standalone=False):
+    if not testable_entries(finding, standalone):
         return "no_template", "No reachable entry of this finding has a test template."
-    if not oracles_for(finding):
+    if not oracles_for(finding, standalone):
         return "no_oracle", "No oracle exists for this class of finding."
     return None
 
@@ -348,6 +355,80 @@ def _upload_record(folder):
     return {"file": record["file"], "sha256": record["sha256"]}
 
 
+def _page_tests(run, upload):
+    """What the page tests of one application share: {"plan", "requests", "check"}, or {"reason"} when it cannot start."""
+    from codevisor.analysis.page_request import PageRequests
+    from codevisor.pipeline.explorer_artifacts import source_bytes
+    from codevisor.sandbox import site_sandbox
+    plan, problems = site_sandbox.site_plan(site_sandbox.read_record(run.folder), run.php)
+    if problems:
+        return {"reason": ("site_not_ready", " ".join(problems))}
+    # The same files, under the same paths, as in the scan that made the findings.
+    sources = {path: source_bytes(run.folder, path, digest) for path, digest in run.report["sources"].items()}
+    return {"plan": plan, "requests": PageRequests(sources),
+            "check": site_sandbox.schema_statements((run.folder / upload["file"]).read_bytes(), upload["file"], plan)}
+
+
+def _archive_path(path):
+    """The path in the upload of a scanned file. The scan reads a ZIP from the folder `source`."""
+    return path.removeprefix("source/")
+
+
+def _one_page(run, pages, finding, upload, socket_path):
+    """Test one finding in a page of a standalone application. The request comes from the finding and the code."""
+    from codevisor.sandbox.confirm_standalone import site_target
+
+    def url_for(path):
+        target = site_target(_archive_path(path), pages["plan"]) or ""
+        return target[len("html/"):] if target.startswith("html/") else None
+
+    ident, started, spec = finding["id"], time.monotonic(), None
+    _end_previous(run, ident, socket_path)
+    reason = pages.get("reason")
+    if reason is None:
+        page, spec, reason = pages["requests"].build(finding, url_for)
+    if reason is None:
+        page["path"] = _archive_path(page["path"])
+        request = {"run_id": uuid.uuid4().hex, "revision": run.folder.name, "archive": upload["file"],
+                   "archive_sha256": upload["sha256"], "finding": finding_digest(finding, page), "spec": spec,
+                   "app": pages["plan"], **({"keep": True} if run.keep else {})}
+        if pages["check"] is not None:
+            # The sandbox tests the supplied database first. It uses these only when the finding needs something else.
+            request["schema_check"] = {**pages["check"], "repair": False}
+        problem = validate_run_request(request)
+        if problem is not None:
+            reason = ("no_request", "The test request is not valid: %s" % problem)
+    if reason is not None:
+        run.finish(ident, "not_testable", *reason, spec=spec, model="", duration_ms=_elapsed(started))
+        return
+    outcome = _run(socket_path, request)
+    run.record_transcript(ident, 1, request["run_id"], "", outcome)
+    _finish(run, ident, request, outcome, started, attempts=1, model="")
+
+
+def _end_previous(run, ident, socket_path):
+    """A new test replaces this finding's record, and with it the only link to the earlier open sandbox."""
+    previous = run.previous_sandbox.pop(ident, None)
+    if previous and close_sandbox(socket_path, previous) == "closed":
+        try:
+            mark_sandbox_closed(run.store, run.folder.name, run.owner, previous)
+        except (OSError, ValueError, PermissionError):
+            pass
+
+
+def _finish(run, ident, request, outcome, started, **fields):
+    """Save the result of the test that `request` started."""
+    sandbox = outcome.get("sandbox")
+    if isinstance(sandbox, dict) and sandbox.get("state") == "open":
+        sandbox = {**sandbox, "run_id": request["run_id"]}
+    run.finish(ident, outcome["result"], outcome["reason"], outcome["detail"], spec=request["spec"],
+               environment=outcome["environment"], observations=outcome["observations"],
+               evidence_path=outcome["evidence_path"], run_id=request["run_id"], sandbox=sandbox,
+               schema=outcome.get("schema"),
+               duration_ms=outcome["duration_ms"] if outcome["duration_ms"] is not None else _elapsed(started),
+               **fields)
+
+
 def _one(run, make, finding, upload, socket_path, provider, model):
     ident = finding["id"]
     started = time.monotonic()
@@ -360,14 +441,7 @@ def _one(run, make, finding, upload, socket_path, provider, model):
         run.finish(ident, "harness_error", "invalid_response", "The finding's source bundle could not be built.")
         return "failed"
     digest = finding_digest(finding)
-    previous = run.previous_sandbox.pop(ident, None)
-    if previous:
-        # A new test replaces this finding's record, and with it the only link to the earlier open sandbox.
-        if close_sandbox(socket_path, previous) == "closed":
-            try:
-                mark_sandbox_closed(run.store, run.folder.name, run.owner, previous)
-            except (OSError, ValueError, PermissionError):
-                pass
+    _end_previous(run, ident, socket_path)
     rejections, spec, spec_model = [], None, None
     for attempt in range(1, SPEC_ATTEMPTS + 1):
         status, payload = _call(socket_path, "POST", f"/spec/{provider}",
@@ -422,14 +496,7 @@ def _one(run, make, finding, upload, socket_path, provider, model):
                 feedback = "On PHP %s: %s" % ((outcome.get("environment") or {}).get("php") or "?", feedback)
             rejections.append(feedback[:LIMITS["reason"]])
             continue
-        sandbox = outcome.get("sandbox")
-        if isinstance(sandbox, dict) and sandbox.get("state") == "open":
-            sandbox = {**sandbox, "run_id": request["run_id"]}
-        run.finish(ident, outcome["result"], outcome["reason"], outcome["detail"], attempts=attempt,
-                   rejections=rejections, spec=spec, environment=outcome["environment"],
-                   observations=outcome["observations"], evidence_path=outcome["evidence_path"],
-                   run_id=request["run_id"], model=spec_model, sandbox=sandbox, schema=outcome.get("schema"),
-                   duration_ms=outcome["duration_ms"] if outcome["duration_ms"] is not None else _elapsed(started))
+        _finish(run, ident, request, outcome, started, attempts=attempt, rejections=rejections, model=spec_model)
         return "done"
     run.finish(ident, "not_testable", "spec_rejected", rejections[-1] if rejections else "",
                attempts=SPEC_ATTEMPTS, rejections=rejections, model=spec_model,
@@ -580,7 +647,8 @@ def enqueue_confirmation(folder, owner, provider, model, *, connection=None, que
                          trigger="auto", php=None):
     """Queue one confirmation job on the low queue. False when one is active, nothing qualifies or on error."""
     folder = Path(folder)
-    if provider not in CONFIRM_PROVIDERS:
+    standalone = is_standalone(folder)
+    if provider not in CONFIRM_PROVIDERS and not standalone:
         return False
     parent = rq.get_current_job()
     connection = connection or (parent.connection if parent else None)
@@ -591,7 +659,7 @@ def enqueue_confirmation(folder, owner, provider, model, *, connection=None, que
         report = json.loads((folder / FINDINGS_NAME).read_bytes())
         ids = {item["id"] for item in report.get("findings", [])}
         selected = select_candidates(report, read_triage(folder, ids), read_confirmation(folder, ids),
-                                     finding_ids)
+                                     finding_ids, standalone)
         if not selected or confirmation_active(queue.connection, folder.name):
             return False
         queue.enqueue_call(

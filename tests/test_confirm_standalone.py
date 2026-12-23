@@ -468,6 +468,87 @@ def args_data(docker):
     return next(data for args, data, _ in docker.calls if st.CHECK_SCRIPT in args)
 
 
+class LogDocker(CheckDocker):
+    """Also keeps an error log for SQL. `works` False: refused statements leave no entry."""
+
+    def __init__(self, *args, works=True, accepts=False, **kw):
+        super().__init__(*args, **kw)
+        self.errors, self.works, self.accepts = "2026-12-23 10:00:00 3 u[u] @ localhost [] `d` ERROR 1146: old : SELECT 1 \n", works, accepts
+
+    def __call__(self, args, input=None, timeout=60):
+        if args[0] == "exec" and input and b"SELECT cvm_mark_" in input:
+            self.calls.append((list(args), input, timeout))
+            mark = re.search(rb"cvm_mark_[0-9a-f]{16}", input)[0].decode()
+            if self.works:
+                self.errors += "2026-12-23 10:00:01 4 h[h] @ localhost [] NULL ERROR 1054: Unknown column '%s' : SELECT %s \n" % (mark, mark)
+            return (0 if self.accepts else 1), b"", b"ERROR 1054"
+        if args[0] == "exec" and st.DB_ERROR_LOG in args:
+            return 0, self.errors.encode(), b""
+        return super().__call__(args, input, timeout)
+
+
+class PageTestRecordTests(unittest.TestCase):
+    """What one page test reads from the database, and what it adds to it."""
+
+    def test_the_database_records_refused_statements(self):
+        docker = LogDocker()
+        with box(docker):
+            pass
+        joined = " ".join(run_of(docker, "db"))
+        for option in ("--plugin-load-add=sql_errlog", "--sql-error-log=FORCE_PLUS_PERMANENT",
+                       "--sql-error-log-filename=" + st.DB_ERROR_LOG):
+            self.assertIn(option, joined)
+
+    def test_only_the_entries_since_the_mark(self):
+        docker = LogDocker()
+        with box(docker) as live:
+            live.mark_sql()
+            docker.errors += "2026-12-23 10:00:02 9 u[u] @ localhost [] `d` ERROR 1146: new : SELECT 2 \n"
+            _, errors = live.sql_record()
+        self.assertIn("SELECT 2", errors)
+        self.assertNotIn("old", errors)
+
+    def test_a_record_that_does_not_work_is_not_evidence(self):
+        with box(LogDocker(works=False)) as live:
+            live.mark_sql()
+            with self.assertRaisesRegex(cs.SandboxError, "does not work"):
+                live.sql_record()
+        docker = LogDocker()
+        with box(docker) as live:  # the log stops during the request
+            live.mark_sql()
+            docker.works = False
+            with self.assertRaisesRegex(cs.SandboxError, "does not work"):
+                live.sql_record()
+        docker = LogDocker()
+        with box(docker) as live:  # the log loses its first part during the request
+            live.mark_sql()
+            docker.errors = ""
+            with self.assertRaisesRegex(cs.SandboxError, "does not work"):
+                live.sql_record()
+        with box(LogDocker(accepts=True)) as live:
+            with self.assertRaisesRegex(cs.SandboxError, "accepted a wrong statement"):
+                live.mark_sql()
+
+    def test_add_missing_adds_only_what_the_given_statements_need(self):
+        other = "INSERT INTO basket(b) VALUES (1)"
+        docker = LogDocker({SchemaTests.INSERT: SchemaTests.MISSING[SchemaTests.INSERT],
+                            other: [(1146, "Table 'COPY.basket' doesn't exist")]})
+        with box(docker) as live:
+            self.assertIsNone(live.schema)
+            check = schema_check(SchemaTests.INSERT, other)
+            added = live.add_missing(check, check["statements"][:1])
+        self.assertEqual([(item["table"], item["column"]) for item in added], [("cart", None), ("cart", "a")])
+        changes = [sql for _, data, _ in docker.calls for sql in dehex(data) if "`shop$_db`" in sql and "LIKE" not in sql]
+        self.assertEqual(changes, [sql % "shop$_db" for sql in SchemaTests.ADDED])
+
+    def test_the_page_error_file(self):
+        docker = LogDocker()
+        with box(docker) as live:
+            self.assertEqual(live.read_file("/tmp/x"), b"")
+            docker.fail_on = lambda args, _: "cat" in args
+            self.assertIsNone(live.read_file("/tmp/x"))
+
+
 class SiteFilesTests(unittest.TestCase):
     def files(self, members, **over):
         with tarfile.open(fileobj=io.BytesIO(st.site_files(members, plan(**over)))) as tar:

@@ -47,8 +47,8 @@ class LinkHandler(StreamRequestHandler):
         self.connection.settimeout(10)
         try:
             request = read_message(self.rfile, START_MAX_REQUEST + ENVELOPE)
-            # Only a start request carries the application's SQL statements.
-            if not (isinstance(request, dict) and request.get("kind") == "start") \
+            # Only a start and a run can carry the application's SQL statements. Their validation limits the size.
+            if not (isinstance(request, dict) and request.get("kind") in ("start", "run")) \
                     and len(json.dumps(request, separators=(",", ":"))) > CONFIRM_MAX_REQUEST + ENVELOPE:
                 raise ValueError("The request is too large")
             server = self.server

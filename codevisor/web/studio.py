@@ -5,8 +5,8 @@ import re
 from hashlib import sha256
 
 from codevisor.analysis.taint_engine import function_id
-from codevisor.sandbox.confirm_protocol import (PLACEHOLDER, SANDBOX_URL, SITE_PATH, schema_label,
-                                                validate_schema_report, validate_schema_use)
+from codevisor.sandbox.confirm_protocol import (MAX_CONDITIONS, PAGE_TEMPLATE, PLACEHOLDER, SANDBOX_URL, SITE_PATH,
+                                                schema_label, validate_schema_report, validate_schema_use)
 
 RADIUS = 10
 LINE_BYTES = 720
@@ -145,9 +145,27 @@ CONFIRM_REASON_TEXT = {
     "timeout": "The test took too long and was stopped. Try again.",
     "busy": "Another confirmation was running. Try again shortly.",
     "invalid_response": "The helper returned an unusable answer. Try again.",
+    "site_not_ready": "The application cannot start in the sandbox until its settings are complete. "
+                      "See the project panel.",
+    "no_request": "The test could not build a request from the code.",
+    "condition_unmet": "A condition before this code was not met, so the code did not run. "
+                       "This is not a safety verdict.",
+    "statement_refused": "The value left its string, or the page sent the statement, but the database refused it. "
+                         "This is not a confirmation and not a safety verdict.",
+    "page_crashed": "The page stopped with a PHP fatal error before the test could observe anything. "
+                    "This is not a safety verdict.",
+}
+# A page test of a standalone application: these replace the texts that name a plugin, WordPress or Claude.
+PAGE_REASON_TEXT = {
+    "control_matched": "A control request gave the same result, so the effect is not evidence of the finding. "
+                       "This is not a safety verdict.",
+    "unsupported_environment": "No PHP and database environment is available for this test.",
+    "spec_rejected": "The request that the test built from the code did not pass validation.",
 }
 CONFIRM_ENVIRONMENT_KEYS = (("wordpress", "WordPress"), ("php", "PHP"), ("php_source", "PHP chosen by"),
                             ("mariadb", "MariaDB"))
+PAGE_ENVIRONMENT_KEYS = (("php", "PHP"), ("php_source", "PHP chosen by"), ("mariadb", "MariaDB"),
+                         ("sql_mode", "SQL mode"), ("sql_file", "SQL file"))
 
 
 def confirm_key(record, active=True):
@@ -174,6 +192,14 @@ def confirm_environment(environment):
     if not isinstance(environment, dict):
         return []
     rows = []
+    # A standalone application: no WordPress and no plugin. An empty SQL mode is a mode of its own.
+    if "wordpress" not in environment and ("url_path" in environment or "sql_mode" in environment):
+        for key, label in PAGE_ENVIRONMENT_KEYS:
+            value = environment.get(key)
+            if isinstance(value, str) and (value or key == "sql_mode"):
+                value = PHP_SOURCE_TEXT.get(value, value) if key == "php_source" else value
+                rows.append((label, value[:300] or "empty"))
+        return rows
     for key, label in CONFIRM_ENVIRONMENT_KEYS:
         value = environment.get(key)
         if isinstance(value, (str, int, float)) and str(value):
@@ -239,6 +265,31 @@ def _pretty(value, limit=200_000):
     return text if len(text) <= limit else text[:limit] + "\n… (cut here)"
 
 
+def _database_evidence(oracle):
+    """The SQL statement of each request of a page test, with the database's answer. Malformed parts are left out."""
+    database = oracle.get("database") if isinstance(oracle, dict) else None
+    if not isinstance(database, dict):
+        return []
+    rows = []
+    for key, label in (("neutral", "Neutral request"), ("marker", "Marker request")):
+        if key not in database:
+            continue
+        item = database[key]
+        if item is None:
+            rows.append({"label": label, "sql": None, "answer": "No statement of this finding was seen."})
+            continue
+        if not isinstance(item, dict) or not isinstance(item.get("sql"), str) \
+                or not isinstance(item.get("accepted"), bool):
+            continue
+        error = item.get("error")
+        answer = "accepted by the database" if item["accepted"] else "refused"
+        if not item["accepted"] and isinstance(error, dict) and isinstance(error.get("code"), int) \
+                and isinstance(error.get("message"), str):
+            answer = "refused: error %d %s" % (error["code"], error["message"][:300])
+        rows.append({"label": label, "sql": _pretty(item["sql"], 2000), "answer": answer})
+    return rows
+
+
 def confirm_attempts_view(entry):
     """What each attempt of a finding's latest test used, as display text. Nothing here is executed."""
     attempts = (entry or {}).get("attempts") if isinstance(entry, dict) else None
@@ -286,12 +337,13 @@ def confirm_attempts_view(entry):
             "steps": steps, "requests": requests, "screenshots": screenshots,
             "run_values": transcript["values"] if isinstance(transcript.get("values"), dict) else {},
             "oracle": _pretty(transcript["oracle"]) if transcript.get("oracle") is not None else None,
+            "database": _database_evidence(transcript.get("oracle")),
             "setup_log": str(transcript.get("setup_log") or "")})
     return shown
 
 
 def confirm_manual_view(spec, attempts, sandbox):
-    """The model's steps for repeating the test by hand, with this run's values in place of the placeholders.
+    """The steps of the spec for repeating the test by hand, with this run's values in place of the placeholders.
 
     `attempts` is confirm_attempts_view(); the latest attempt that ran supplies the values. {{SITE_URL}} becomes
     the open sandbox's address, or a stand-in when no sandbox is open. Shown as text; nothing here is followed.
@@ -320,8 +372,18 @@ def confirm_spec_summary(spec):
         parts = [observe.get("type"), observe.get("name"), observe.get("key"), observe.get("expect")]
         watches = " ".join(str(part)[:60] for part in parts if isinstance(part, str) and part)
     return {"template": spec.get("template"), "role": spec.get("role"), "oracle": oracle.get("kind"),
+            "page": spec.get("template") == PAGE_TEMPLATE, "method": str(spec.get("method") or "")[:10],
             "fixtures": len(fixtures), "rationale": spec.get("rationale"), "watches": watches,
             "baseline": isinstance(oracle.get("baseline"), list)}
+
+
+def confirm_conditions(spec):
+    """(place, text) of the conditions of a page test that depend on data that the test does not control."""
+    conditions = spec.get("conditions") if isinstance(spec, dict) else None
+    return [("%s:%d" % (item["path"][:300], item["line"]), item["text"][:300])
+            for item in (conditions if isinstance(conditions, list) else [])[:MAX_CONDITIONS]
+            if isinstance(item, dict) and isinstance(item.get("path"), str) and type(item.get("line")) is int
+            and isinstance(item.get("text"), str)]
 
 
 PROJECT_TYPES = {"wordpress_plugin": "WordPress plugin", "standalone": "Standalone app", "unsupported": "Not supported"}

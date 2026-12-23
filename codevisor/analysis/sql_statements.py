@@ -20,6 +20,7 @@ HOLE = "\ue000"  # stands for a part of the SQL text that is not constant
 # Position of the SQL text in each database call.
 SQL_FUNCTIONS = {"mysqli_query": 1, "mysqli_prepare": 1, "mysqli_real_query": 1, "mysqli_multi_query": 1,
                  "mysqli_execute_query": 1, "mysqli_stmt_prepare": 1}
+OLD_FUNCTIONS = {"mysql_query": 0, "mysql_unbuffered_query": 0, "mysql_db_query": 1}  # page tests only
 SQL_METHODS = {"query": 0, "prepare": 0, "exec": 0, "real_query": 0, "multi_query": 0, "execute_query": 0}
 MULTIPLE = frozenset({"mysqli_multi_query", "multi_query", "exec"})
 CALLS = frozenset({"function_call_expression", "member_call_expression", "nullsafe_member_call_expression",
@@ -56,6 +57,52 @@ def collect_statements(sources: dict) -> dict:
     return _Collector(_Project([
         (path, data) for path, data in sorted(sources.items())
         if path.lower().endswith(".php") and data is not None and not in_library(path)])).run()
+
+
+def statement_reader(project):
+    """For the page tests: ``read(path, start_byte)`` gives (line, texts) of the database call that starts there.
+
+    ``texts`` are the SQL texts that the call can have, each as its constant parts. A hole, or a placeholder of a
+    prepared statement, is between two parts. ``read`` returns None when no database call starts there, also for
+    a call inside a wrapper function: the callers of the wrapper have the SQL text.
+    """
+    collector = _Collector(project)
+    collector.functions.update(OLD_FUNCTIONS)  # the schema check does not read these
+    for _ in range(WRAPPER_ROUNDS):
+        if not collector._wrappers():
+            break
+    calls = {(f.path, node.start_byte): (f, node) for f, node in collector.calls}
+
+    def read(path, start_byte):
+        f, node = calls.get((path, start_byte), (None, None))
+        if node is None or (path, start_byte) in collector.wrapped:
+            return None
+        argument = collector._sql_argument(f, node)[1]
+        if argument is None:
+            return None
+        collector.text.steps = 0  # each read has the full limit
+        collector.text.start_call()
+        try:
+            texts = collector._texts(f, node, argument)
+        except _TooManySteps:
+            texts = []
+        return node.start_point.row + 1, [_parts(text) for text in texts]
+
+    return read
+
+
+def _parts(text):
+    """The constant parts of a text, split at its holes and at its ``?`` and ``:name`` placeholders."""
+    out = [(match.lastgroup, match.group()) for match in TOKEN.finditer(text)]
+    previous = ""
+    for index, (kind, value) in enumerate(out):
+        following = out[index + 1] if index + 1 < len(out) else ("", "")
+        if kind == "op" and value == "?":
+            out[index] = (kind, HOLE)
+        elif kind == "op" and value == ":" and following[0] == "word" and previous != ":":
+            out[index], out[index + 1] = (kind, HOLE), ("space", "")
+        previous = value
+    return "".join(value for _, value in out).split(HOLE)
 
 
 class _TooManySteps(Exception):
