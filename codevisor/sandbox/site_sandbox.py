@@ -1,7 +1,7 @@
 """Records, worker job and queueing for "Start sandbox" of a standalone PHP application.
 
 The worker detects how an upload starts and saves that in the project record. Studio saves the owner's choice
-there. The job builds the start plan, sends it to the sandbox service through the broker and saves the answer in
+and login steps there. The job builds the start plan, sends it to the sandbox service through the broker and saves the answer in
 the site record. Ending a sandbox and its query log use finding_confirm with the site's run id. Database
 passwords and request or result content are never logged.
 """
@@ -22,7 +22,7 @@ from codevisor.sandbox import finding_confirm
 from codevisor.sandbox.confirm_environment import RECOMMENDED_PHP
 from codevisor.sandbox.confirm_plugin import read_members
 from codevisor.sandbox.confirm_protocol import (CONFIRM_MAX_RESPONSE, CONFIRM_TIMEOUT, ENV_NAME, LIMITS, PHP_CHOICES,
-                                                START_MAX_REQUEST, database_problem, validate_app,
+                                                START_MAX_REQUEST, database_problem, login_steps_problem, validate_app,
                                                 validate_start_request, validate_start_result)
 
 PROJECT_NAME = ".project.json"
@@ -64,6 +64,12 @@ def read_record(folder):
             or not isinstance(record.get("app"), (dict, type(None))):
         return None
     return record
+
+
+def saved_login(record):
+    """The owner's saved login steps when they are usable, else None."""
+    steps = ((record or {}).get("settings") or {}).get("login")
+    return None if login_steps_problem(steps) else steps
 
 
 def effective_type(record):
@@ -144,7 +150,8 @@ def project_for(store, folder, owner):
 def save_choice(store, folder, owner, choice, settings=None):
     """Save the owner's type choice and settings. Raises ValueError with a sentence for the user.
 
-    `settings` may hold `database` and `sql_file`. A key that is absent keeps its saved value.
+    `settings` may hold `database`, `sql_file` and `login` (the owner's login steps; None removes them). A key that
+    is absent keeps its saved value.
     """
     folder = Path(folder)
     if choice not in CHOICES:
@@ -174,7 +181,7 @@ def save_choice(store, folder, owner, choice, settings=None):
 
 
 def _merged_settings(record, settings):
-    if not isinstance(settings, dict) or not set(settings) <= {"database", "sql_file"}:
+    if not isinstance(settings, dict) or not set(settings) <= {"database", "sql_file", "login"}:
         raise ValueError("The settings are not valid.")
     merged = dict(record["settings"])
     app = record["app"] or {}
@@ -190,6 +197,15 @@ def _merged_settings(record, settings):
             if problem:
                 raise ValueError(problem)
             merged["database"] = dict(database)
+    if "login" in settings:
+        steps = settings["login"]
+        if steps is None:
+            merged.pop("login", None)
+        else:
+            problem = login_steps_problem(steps)
+            if problem:
+                raise ValueError(problem)
+            merged["login"] = steps
     if "sql_file" in settings:
         sql_file = settings["sql_file"]
         candidates = (app.get("sql") or {}).get("candidates") or []

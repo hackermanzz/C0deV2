@@ -12,7 +12,7 @@ SELECT = "mysqli_query($con, \"SELECT a FROM t WHERE b='\" . $_GET['q'] . \"'\")
 
 
 def build(code, source=None, kind="sqli", path="app/page.php", url_for=lambda p: p[len("app/"):], scanned=None,
-          **files):
+          owner=None, **files):
     """(page, spec, problem, finding) for the first finding of the class whose source label has ``source``."""
     members = {path: ("<?php\n" + code).encode()}
     members.update({"app/%s.php" % name: ("<?php\n" + text).encode() for name, text in files.items()})
@@ -22,7 +22,7 @@ def build(code, source=None, kind="sqli", path="app/page.php", url_for=lambda p:
                 if f["class"] == kind and (source is None or source in f["source"]["label"])]
     if not findings:
         raise AssertionError("The scan has no such finding.")
-    requests = PageRequests(members)
+    requests = PageRequests(members, login_steps=owner)
     page, spec, problem = requests.build(findings[0], url_for)
     if spec is not None:
         invalid = validate_spec(spec, finding_digest(findings[0], page))
@@ -271,24 +271,26 @@ class ConditionTests(Base):
         code = "$a = $_GET['a'];\n$a .= 'x';\nif ($a == 'go') { %s }" % SELECT
         self.assertEqual(len(self.spec(CON + code, "'q'")["conditions"]), 1)
 
-    def test_c2_session_condition_cannot_be_met(self):
+    def test_c2_session_condition_needs_a_login(self):
         code = "session_start();\nif (strlen($_SESSION['login'])==0)\n{ header('location:x'); }\nelse {\n%s }" % SELECT
-        detail = self.unmet(CON + code)
-        self.assertIn("not (strlen($_SESSION['login'])==0)", detail)
-        self.assertIn("app/page.php line 4", detail)
-        self.assertIn("session (login)", detail)
-        for condition in ("isset($_SESSION['u'])", "!empty($_SESSION['u'])", "$_SESSION['u']",
-                          "$_COOKIE['u'] == 'x'", "isset($_FILES['f'])"):
+        reason, detail = self.reason(CON + code)
+        self.assertEqual(reason, "login_unknown", detail)
+        self.assertIn("session key login", detail)
+        self.assertIn("project panel", detail)
+        for condition in ("$_COOKIE['u'] == 'x'", "isset($_FILES['f'])"):
             with self.subTest(condition):
                 self.refused(condition)
         for condition in ("empty($_SESSION['u'])", "!isset($_COOKIE['u'])", "$_SESSION['u'] == ''"):
             with self.subTest(condition):
                 self.assertEqual(self.when(condition)[1], {("query", "q"): M})
+                self.assertIsNone(self.spec("%sif (%s) { %s }" % (CON, condition, SELECT))["login"])
 
     def test_c2_session_key_that_the_file_sets(self):
         code = "$_SESSION['u'] = load();\nif (isset($_SESSION['u'])) { %s }" % SELECT
-        self.assertEqual(len(self.spec(CON + code)["conditions"]), 1)
-        self.unmet(CON + "$_SESSION['other'] = 1;\nif (isset($_SESSION['u'])) { %s }" % SELECT)
+        spec = self.spec(CON + code)
+        self.assertEqual((len(spec["conditions"]), spec["login"]), (1, None))
+        code = "$_SESSION['other'] = 1;\nif (isset($_SESSION['u'])) { %s }" % SELECT
+        self.assertEqual(self.reason(CON + code)[0], "login_unknown")
 
     def test_c2_data_condition_is_recorded(self):
         code = "$n = mysqli_num_rows($r);\nif ($n > 0) {\n %s }\nelse { }" % SELECT
@@ -323,6 +325,89 @@ class ConditionTests(Base):
         for condition in ("strlen($_GET['q']) < 10", "$_GET['q'] > 3", "intval($_GET['q'])"):
             with self.subTest(condition):
                 self.assertEqual(len(self.checked(condition)[0]["conditions"]), 1)
+
+
+class SessionTests(Base):
+    """D-3: login mode, with the login steps of the owner."""
+
+    OWNER = [{"method": "POST", "path": "in.php", "params": [{"name": "u", "value": "{{LOGIN_NAME}}"},
+                                                             {"name": "password", "value": "{{LOGIN_PASSWORD}}"}]}]
+
+    def keys(self, condition):
+        spec = self.spec("%sif (%s) { %s }" % (CON, condition, SELECT), "'q'", owner=self.OWNER)
+        self.assertEqual([p["name"] for p in spec["params"]], ["q"])
+        return spec["login"] and spec["login"]["keys"]
+
+    def test_d3_guard_forms(self):
+        for condition in ("isset($_SESSION['u'])", "!empty($_SESSION['u'])", "$_SESSION['u']",
+                          "strlen($_SESSION['u']) != 0", "strlen($_SESSION['u']) > 0",
+                          "!(strlen($_SESSION['u']) == 0)", "$_SESSION['u'] != ''", "$_SESSION['u'] != 0",
+                          "$_SESSION['u'] == true", "trim($_SESSION['u']) != ''",
+                          "isset($_SESSION['u']['id'])", "(int)$_SESSION['u'] != 0"):
+            with self.subTest(condition):
+                self.assertEqual(self.keys(condition), ["u"])
+
+    def test_d3_guard_that_exits(self):
+        for guard in ("if (strlen($_SESSION['u'])==0) { header('location:x'); exit; }",
+                      "if (!isset($_SESSION['u'])) die();", "if (empty($_SESSION['u'])) { return; }",
+                      "if ($_SESSION['u'] == '') exit;", "if ($_SESSION['u'] == false) exit;"):
+            with self.subTest(guard):
+                spec = self.spec(CON + guard + "\n" + SELECT, owner=self.OWNER)
+                self.assertEqual(spec["login"]["keys"], ["u"])
+
+    def test_d3_two_keys_in_order(self):
+        self.assertEqual(self.keys("isset($_SESSION['b'], $_SESSION['a'])"), ["a", "b"])
+
+    def test_d3_role_comparison_depends_on_data(self):
+        for condition in ("$_SESSION['role'] == 'admin'", "'admin' === $_SESSION['role']",
+                          "in_array($_SESSION['role'], ['admin'])", "$_SESSION['role'] > 2"):
+            with self.subTest(condition):
+                code = "if (!isset($_SESSION['u'])) exit;\nif (%s) { %s }" % (condition, SELECT)
+                spec = self.spec(CON + code, owner=self.OWNER)
+                self.assertEqual(spec["login"]["keys"], ["role", "u"])
+                self.assertEqual([c["text"] for c in spec["conditions"]], [condition])
+
+    def test_d3_guest_only_code(self):
+        # For a guest only: the request needs no login.
+        self.assertIsNone(self.keys("!isset($_SESSION['u'])"))
+        # For a guest and for a session at the same time: no request can do it.
+        for condition in ("!isset($_SESSION['u']) && isset($_SESSION['a'])",
+                          "isset($_SESSION['u']) && $_SESSION['u'] == ''"):
+            with self.subTest(condition):
+                self.unmet("%sif (%s) { %s }" % (CON, condition, SELECT), owner=self.OWNER)
+
+    def test_d3_computed_key(self):
+        self.unmet(CON + "$k = 'u' . time();\nif (isset($_SESSION[$k])) { %s }" % SELECT, owner=self.OWNER)
+
+    def test_d3_manual_setup(self):
+        spec = self.spec(CON + "if (!isset($_SESSION['u'])) exit;\n" + SELECT, owner=self.OWNER)
+        self.assertEqual(spec["login"]["plans"], [{"source": "owner", "steps": self.OWNER}])
+        self.assertEqual(spec["manual"]["setup"],
+                         ["Log in at {{SITE_URL}}in.php with u={{LOGIN_NAME}}, password={{LOGIN_PASSWORD}}."])
+
+
+class IncludedGuardTests(Base):
+    """A guard of an included file or a called function is solved, but it is not named as a data condition."""
+
+    PAGE = CON + "include 'config.php';\n" + SELECT
+
+    def test_connection_guard_changes_nothing(self):
+        guarded = self.spec(self.PAGE, config="if (mysqli_connect_errno()) exit;")
+        self.assertEqual(guarded, self.spec(self.PAGE, config="$x = 1;"))
+        self.assertEqual(guarded["conditions"], [])
+
+    def test_guard_of_a_called_function(self):
+        code = CON + "include 'lib.php';\ncheck();\n" + SELECT
+        self.assertEqual(self.spec(code, lib="function check() { if (!allowed()) exit; }")["conditions"], [])
+
+    def test_fields_of_an_included_guard_are_sent(self):
+        guard = "if (!isset($_GET['k'])) exit;"
+        self.assertEqual(self.fields(self.PAGE, config=guard)[1], {("query", "q"): M, ("query", "k"): "1"})
+        self.unmet(self.PAGE, config="if (isset($_GET['q'])) exit;")
+
+    def test_guard_in_the_page_is_still_named(self):
+        spec = self.spec(CON + "if (mysqli_connect_errno()) exit;\n" + SELECT)
+        self.assertEqual([c["text"] for c in spec["conditions"]], ["not (mysqli_connect_errno())"])
 
 
 class FieldAndStatementTests(Base):

@@ -555,6 +555,10 @@ class ConfirmJobTests(TestCase):
 PAGES = Path(__file__).parent / "fixtures" / "standalone" / "page-tests"
 
 
+STEP = {"method": "POST", "path": "login.php", "params": [{"name": "email", "value": "{{LOGIN_EMAIL}}"},
+        {"name": "password", "value": "{{LOGIN_PASSWORD}}"}]}
+
+
 def page_run(database="supplied", **over):
     schema = {"database": database, "guessed_type": False, "additions": [
         {"table": "wishes", "column": None, "at": [{"path": "page-tests/wish.php", "line": 4}]}] if database == "repaired" else []}
@@ -624,10 +628,95 @@ class PageJobTests(TestCase):
         self.assertEqual(body["spec"]["params"], [{"name": "filter[label]", "value": "{{MARKER_VALUE}}", "location": "query"}])
         self.assertIn("sub%20folder/list%20items.php", body["spec"]["manual"]["steps"][0])
 
-    def test_a_page_that_needs_a_login_is_not_sent(self):
+    def test_a_page_that_needs_a_login_is_not_sent_without_steps(self):
         saved, = self.run_job(("member.php", "sqli"))
-        self.assertEqual((saved["result"], saved["reason"], self.server.run_calls), ("not_testable", "condition_unmet", []))
-        self.assertIn("page-tests/member.php line 5", saved["detail"])
+        self.assertEqual((saved["result"], saved["reason"], self.server.run_calls), ("not_testable", "login_unknown", []))
+        self.assertIsNone(saved["access"])
+
+    def save_steps(self, steps):
+        path = self.folder / ".project.json"
+        record = json.loads(path.read_bytes())
+        record["settings"]["login"] = steps
+        path.write_text(json.dumps(record))
+
+    def given_steps(self, page="search.php"):
+        from codevisor.analysis import page_request
+        seen = []
+        original = page_request.PageRequests
+
+        def build(sources, login_steps=None):
+            seen.append(login_steps)
+            return original(sources, login_steps=login_steps)
+
+        with patch.object(page_request, "PageRequests", build):
+            self.run_job((page, "sqli"))
+        return seen
+
+    def test_the_owners_steps_go_to_the_requests(self):
+        self.assertEqual(self.given_steps(), [None])
+        self.save_steps([STEP])
+        self.assertEqual(self.given_steps(), [[STEP]])
+        self.save_steps([{**STEP, "path": "http://evil.test/"}])
+        self.assertEqual(self.given_steps(), [None])
+
+    def test_the_owners_steps_log_the_test_in(self):
+        self.save_steps([STEP])
+        self.run_job(("member.php", "sqli"))
+        body, = self.server.run_calls
+        self.assertEqual(body["spec"]["login"]["plans"][0], {"source": "owner", "steps": [STEP]})
+        self.assertNotIn("login", body["app"])
+
+    def steps_in_folder(self, url_path, *paths):
+        from codevisor.sandbox import site_sandbox
+        real = site_sandbox.site_plan
+
+        def plan(record, php=None):
+            found, problems = real(record, php)
+            return {**found, "url_path": url_path}, problems
+
+        self.save_steps([{**STEP, "path": path} for path in paths])
+        with patch.object(site_sandbox, "site_plan", plan):
+            return self.given_steps()[0]
+
+    def test_the_owners_steps_get_the_url_folder_one_time(self):
+        for url_path, typed, sent in (("shop", "login.php", "shop/login.php"), ("shop", "shop/login.php", "shop/login.php"),
+                                      ("shop", "shopping/login.php", "shop/shopping/login.php"),
+                                      ("", "admin/index.php", "admin/index.php")):
+            found = self.steps_in_folder(url_path, typed)
+            self.assertEqual([step["path"] for step in found], [sent], (url_path, typed))
+
+    def test_steps_that_do_not_fit_with_the_folder_are_not_used(self):
+        long = "a" * 196 + ".php"
+        self.assertIsNone(self.steps_in_folder("shop", long))
+        self.assertEqual(self.steps_in_folder("", long)[0]["path"], long)
+        with patch.object(finding_confirm, "_login_steps", return_value=(None, "Your login steps were not used.")):
+            saved, = self.run_job(("member.php", "sqli"))
+            other, = self.run_job(("search.php", "sqli"))
+        self.assertEqual(saved["reason"], "login_unknown")
+        self.assertTrue(saved["detail"].startswith("Your login steps were not used."))
+        self.assertNotIn("login steps", other["detail"])
+
+    def test_access_is_saved_from_the_result(self):
+        access = {"without_login": "not_testable", "with_login": "confirmed", "source": "owner"}
+        self.server.run_script = page_run(access=access)
+        saved, = self.run_job(("search.php", "sqli"))
+        self.assertEqual(saved["access"], access)
+        self.server.run_script = page_run()
+        saved, = self.run_job(("search.php", "sqli"))
+        self.assertIsNone(saved["access"])
+        self.server.run_script = page_run()
+        with patch.object(finding_confirm, "_call", return_value=(503, None)):
+            saved, = self.run_job(("search.php", "sqli"))
+        self.assertEqual((saved["reason"], saved["access"]), ("busy", None))
+
+    def test_a_record_without_access_stays_readable(self):
+        self.run_job(("search.php", "sqli"))
+        path = self.folder / cp.CONFIRM_NAME
+        document = json.loads(path.read_bytes())
+        for record in document["findings"].values():
+            del record["access"]
+        path.write_text(json.dumps(document))
+        self.assertEqual(read_confirmation(self.folder), document)
 
     def test_C7_a_library_file_gets_only_a_manual_test(self):
         library, own = self.by_page[("plugins/gallery/view.php", "sqli")], self.by_page[("search.php", "sqli")]

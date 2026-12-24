@@ -17,6 +17,11 @@ A path is proven when the resolver finds one target for each call on it. A path 
 assumed when it follows an ambiguous method call into one of a few candidates.
 Assumed paths give only the ``possibly_`` exposures. Guards and authorization
 findings use proven paths only.
+
+A plain PHP page is open. Its entry records in ``session_spans`` the code that runs
+only with a session (see page_conditions). A finding with its sink there has the
+exposure ``authenticated`` for that page. A key that a visitor gets without a login,
+for example a cart, does not count.
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ from collections import Counter, defaultdict, deque
 from tree_sitter import Node, Parser
 
 from codevisor.analysis.hook_values import Evaluator, Unknown
+from codevisor.analysis.page_conditions import guest_keys, session_regions
 from codevisor.analysis.php_symbols import PHP, inspect_source, php_fold
 from codevisor.analysis.taint_engine import MAX_CANDIDATES
 
@@ -754,6 +760,53 @@ def _request_dispatch(project: _Project, unit) -> tuple[str, list[tuple]] | None
     return None
 
 
+def _session_spans(project: _Project, page_unit: tuple[str, int], reach: dict, guest: frozenset) -> list[dict]:
+    """Code that the page runs only with a session: blocks of code, and functions that only such code calls.
+
+    A function that open code also calls is not listed, and neither is code whose call is not known.
+    """
+    page = page_unit[0]
+    spans, guarded = [], {}
+
+    def add(path, first, last, keys):
+        spans.append({"path": path, "span": {"start_byte": first["start_byte"], "end_byte": last["end_byte"],
+                                             "start_line": first["start_line"], "end_line": last["end_line"]},
+                      "keys": sorted(keys)})
+
+    opened = {page_unit}
+    queue = deque([page_unit])
+    while queue:
+        unit = queue.popleft()
+        f = project.files[unit[0]]
+        scope = f.root if not unit[1] else project.values.unit_node(unit)
+        if scope is None:
+            continue
+        regions, includes = session_regions(project, f, scope, page, guest)
+        for first, last, keys in regions:
+            add(f.path, _span(first), _span(last), keys)
+        targets = [(path, 0) for path in includes]
+        for target, call in project.callees(unit):
+            keys = [k for first, last, k in regions
+                    if first.start_byte <= call.span["start_byte"] and call.span["end_byte"] <= last.end_byte]
+            if keys:
+                guarded.setdefault(target, set()).update(*keys)
+            else:
+                targets.append(target)
+        for target in targets:
+            if target not in opened:
+                opened.add(target)
+                queue.append(target)
+
+    for unit, (_, parent, _) in reach.items():  # a parent comes before its callees
+        if unit in opened:
+            continue
+        keys = guarded.setdefault(unit, set())
+        keys.update(guarded.get(parent, ()))
+        if keys:
+            add(unit[0], project.unit_span(unit), project.unit_span(unit), keys)
+    return sorted(spans, key=lambda item: (item["path"], item["span"]["start_byte"], item["span"]["end_byte"]))
+
+
 def discover_entry_points(sources: list[tuple[str, bytes]]) -> dict:
     project = _Project(sources)
     entries: list[dict] = []
@@ -797,6 +850,8 @@ def discover_entry_points(sources: list[tuple[str, bytes]]) -> dict:
                            id_extra=f"{id_extra}{project.decl(method_unit).name}",
                            inference={**(inference or {}), "dispatch": dispatch[0]}, dispatcher=unit)
 
+    uses_session = any(b"_SESSION" in f.data for f in project.files.values())
+    guest = guest_keys(project) if uses_session else frozenset()
     for path, f in project.files.items():
         for node in _walk(f.root):
             if node.type in {"function_call_expression", "member_call_expression"}:
@@ -821,6 +876,7 @@ def discover_entry_points(sources: list[tuple[str, bytes]]) -> dict:
             if not reach_items:
                 reach_items = [{"path": path, "span": dict(file_span), "hops": 0, "main_only": True}]
             registration = _span(read)
+            session = _session_spans(project, unit, reach, guest) if unit and uses_session else []
             entries.append({
                 "id": _stable_id("E", 12, "script", path, registration["start_byte"], "", "", "{main}", ""),
                 "kind": "script", "hook": None, "route": None, "methods": None,
@@ -828,6 +884,7 @@ def discover_entry_points(sources: list[tuple[str, bytes]]) -> dict:
                 "registration": {"path": path, "span": registration},
                 "handler": handler, "guards": _collect_guards(project, reach), "reach": reach_items,
                 "assumed_reach": project.assumed_reach(unit) if unit is not None else [],
+                **({"session_spans": session} if session else {}),
             })
 
     entries.sort(key=lambda e: (e["registration"]["path"], e["registration"]["span"]["start_byte"], e["id"]))
@@ -1323,6 +1380,14 @@ def _entries_for_scope(index: list[dict], scope: dict | None, source: dict | Non
     return matched, nearest
 
 
+def _for_sink(entry: dict, sink: dict | None) -> dict:
+    """The entry as it is for this sink: a page needs a login when the sink runs only with a session."""
+    if not any(item["path"] == sink["path"] and _contains(item["span"], sink["span"])
+               for item in entry.get("session_spans", ()) if sink):
+        return entry
+    return {**entry, "unauthenticated": False, "guards": {**entry["guards"], "logged_in": [True]}}
+
+
 def annotate_findings(report: dict, entries: dict) -> dict:
     result = copy.deepcopy(report)
     index = [e for e in entries.get("entries", []) if e.get("reach")]
@@ -1333,6 +1398,7 @@ def annotate_findings(report: dict, entries: dict) -> dict:
         if assumed:
             matched, nearest = _entries_for_scope(index, finding.get("scope"), finding.get("source"),
                                                   "assumed_reach")
+        matched = [_for_sink(entry, finding.get("sink")) for entry in matched]
         reachability = _reachability(matched, {ident: item["hops"] for ident, item in nearest.items()}, assumed)
         if assumed and matched:
             first = nearest[reachability["entries"][0]["id"]]

@@ -312,7 +312,7 @@ class BrokerRouteTests(unittest.TestCase):
         env = Environment(self)
         entry = {**FINDING["entries"][0], "kind": "script", "hook": None, "path": "shop/a.php"}
         statement = {"path": "shop/a.php", "line": 2, "sql": "s" * 8000, "reason": None}
-        spec = {**SPEC, **cp.PAGE_FIXED, "template": cp.PAGE_TEMPLATE, "conditions": [],
+        spec = {**SPEC, **cp.PAGE_FIXED, "template": cp.PAGE_TEMPLATE, "conditions": [], "login": None,
                 "params": [{"name": "t", "value": "{{MARKER_VALUE}}", "location": "query"}],
                 "oracle": {"kind": "query_accepted", "compare_role": None, "observe": None, "baseline": None,
                            "statement": {"path": "shop/a.php", "line": 2, "texts": [["SELECT '", "'"]]}}}

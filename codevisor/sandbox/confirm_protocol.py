@@ -39,6 +39,7 @@ SITE_PATH = re.compile(r"(?!\.{1,2}/)[A-Za-z0-9._-]{1,64}/")  # folder of a stan
 SANDBOX_STATES = ("open", "not_kept")
 LOGIN_NAME = re.compile(r"cvm_[a-z]{1,20}")
 LOGIN_PASSWORD = re.compile(r"[0-9a-f]{24}")
+APP_LOGIN_NAME = re.compile(r"cvm_[a-z]{1,20}(?:@example\.com)?")  # the account that a page test registers
 SPEC_MAX_RESPONSE = 32 * 1024
 SPEC_FINDING_LIMIT = 32 * 1024
 MODEL_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
@@ -153,14 +154,14 @@ REASONS = {
     "not_testable": ("no_template", "no_oracle", "incomplete_plugin", "missing_dependency", "no_plugin_header",
                      "multiple_plugins", "unsupported_environment", "spec_rejected", "digest_mismatch",
                      "provider_unavailable", "plugin_crashed", "site_not_ready", "no_request", "condition_unmet",
-                     "statement_refused", "page_crashed"),
+                     "statement_refused", "page_crashed", "login_unknown", "login_failed"),
     "harness_error": ("helper_unavailable", "sandbox_failed", "timeout", "busy", "invalid_response"),
 }
 JOB_STATES = ("queued", "running", "done", "failed", "skipped")
 LIMITS = {"param_value": 512, "fixture_value": 2048, "rationale": 300, "detail": 500, "reason": 400}
 MAX_PARAMS = 16
 MAX_FIXTURES = 6
-MAX_OBSERVATIONS = 12
+MAX_OBSERVATIONS = 20
 # What the model writes for the human operator who repeats the test by hand in the kept sandbox.
 MANUAL_LIMITS = {"setup": 8, "steps": 14, "text": 400}
 MANUAL_KEYS = ("setup", "steps", "vulnerable_if", "safe_if")
@@ -450,13 +451,30 @@ def validate_spec(spec, finding):
 
 # A page test uses the keys of the other specs. What a page does not have is null or empty, and `conditions` are the
 # conditions before the code under test that depend on data that the test does not control.
-PAGE_SPEC_KEYS = (*SPEC_KEYS, "conditions")
+PAGE_SPEC_KEYS = (*SPEC_KEYS, "conditions", "login")
 PAGE_FIXED = {"role": "anonymous", "action": None, "route": None, "shortcode": None, "nonce": None, "fixtures": [],
               "screenshots": [], "php": None}
 PAGE_METHODS = ("GET", "POST")
 MAX_PAGE_PARAMS = 60
 MAX_CONDITIONS = 12
 MAX_STATEMENT_TEXTS = 8
+# The account that a page test registers and logs in with. The sandbox makes new values for each test.
+LOGIN_PLACEHOLDERS = {
+    "LOGIN_NAME": "User name of the test account",
+    "LOGIN_EMAIL": "E-mail address of the test account",
+    "LOGIN_PASSWORD": "Password of the test account",
+    "LOGIN_PHONE": "Phone number of the test account, 10 digits",
+}
+LOGIN_SOURCES = ("owner", "code")  # who wrote the steps: the owner in Studio, or the program from the code
+LOGIN_KEYS = {"keys", "plans"}
+MAX_LOGIN_KEYS = 8
+MAX_LOGIN_STEPS = 6
+MAX_LOGIN_PARAMS = 40
+SESSION_KEY = re.compile(r"[^\s\[\]'\"|]{1,64}")
+PASSWORD_FIELD = re.compile(r"pass|pwd|pswd", re.IGNORECASE)
+# A page of the application: relative to its address, without a leading slash, a scheme or a host.
+LOGIN_PATH = re.compile(r"(?!.*(?:^|/)(?:\.|%2e){1,2}(?:/|\?|$))(?!.*//)[A-Za-z0-9_.~%-][A-Za-z0-9_.~%/-]{0,199}"
+                        r"(?:\?[A-Za-z0-9_.~%/=&+-]{0,200})?", re.IGNORECASE)
 FIELD_NAME = re.compile(r"[^\s\[\].&=+%;]{1,64}(?:\[[^\[\]&=+%;]{0,64}\]){0,4}")
 
 
@@ -505,7 +523,73 @@ def _validate_page_spec(spec, finding):
         return "The conditions of the page test are not usable."
     if not _clean(spec["rationale"], LIMITS["rationale"]):
         return "rationale must be a short plain sentence."
-    return _validate_manual(spec["manual"], {**PAGE_PLACEHOLDERS, "SITE_URL": ""})
+    if spec["login"] is not None:
+        problem = _validate_login(spec["login"])
+        if problem:
+            return problem
+    return _validate_manual(spec["manual"], {**PAGE_PLACEHOLDERS, **LOGIN_PLACEHOLDERS, "SITE_URL": ""})
+
+
+def _validate_login(login):
+    """How a test gets a session. `keys`: the keys of $_SESSION that the page needs. `plans`: one or two ways to log
+    in, in the order in which the sandbox tries them."""
+    if not isinstance(login, dict) or set(login) != LOGIN_KEYS:
+        return "The login of the page test is not usable."
+    keys, plans = login["keys"], login["plans"]
+    if not isinstance(keys, list) or not 1 <= len(keys) <= MAX_LOGIN_KEYS or len(set(map(str, keys))) != len(keys) \
+            or not all(isinstance(key, str) and SESSION_KEY.fullmatch(key) and _clean(key, 64) for key in keys):
+        return "The session keys of the page test are not usable."
+    if not isinstance(plans, list) or not 1 <= len(plans) <= len(LOGIN_SOURCES) or not all(
+            isinstance(plan, dict) and set(plan) == {"source", "steps"} and plan["source"] in LOGIN_SOURCES
+            for plan in plans) or len({plan["source"] for plan in plans}) != len(plans):
+        return "The login of the page test is not usable."
+    return next(filter(None, (login_steps_problem(plan["steps"]) for plan in plans)), None)
+
+
+def login_steps_problem(steps):
+    """None, or a sentence for the owner: why these login steps are not usable.
+
+    A step is {"method", "path", "params": [{"name", "value"}]}. The sandbox opens the page first, takes the hidden
+    fields of its form, and then sends the step."""
+    if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_LOGIN_STEPS:
+        return "Enter 1 to %d login steps." % MAX_LOGIN_STEPS
+    for number, step in enumerate(steps, 1):
+        if not isinstance(step, dict) or set(step) != {"method", "path", "params"} \
+                or step["method"] not in PAGE_METHODS or not isinstance(step["params"], list):
+            return "Login step %d is not complete." % number
+        if not isinstance(step["path"], str) or not LOGIN_PATH.fullmatch(step["path"]):
+            return "Login step %d needs a page of the application, for example login.php." % number
+        if PASSWORD_FIELD.search(step["path"].partition("?")[2]):
+            return "Do not put a password in the page address of login step %d. Use a field." % number
+        if len(step["params"]) > MAX_LOGIN_PARAMS:
+            return "Login step %d has more than %d fields." % (number, MAX_LOGIN_PARAMS)
+        names = set()
+        for param in step["params"]:
+            if not isinstance(param, dict) or set(param) != {"name", "value"} or not isinstance(param["name"], str) \
+                    or not FIELD_NAME.fullmatch(param["name"]) or not _clean(param["name"], 128) \
+                    or not isinstance(param["value"], str) or len(param["value"]) > LIMITS["param_value"] \
+                    or param["value"] and not _clean(param["value"], LIMITS["param_value"]) \
+                    or param["name"] in names:
+                return "A field of login step %d is not usable." % number
+            names.add(param["name"])
+            if set(PLACEHOLDER.findall(param["value"])) - set(LOGIN_PLACEHOLDERS):
+                return "Login step %d has an unknown placeholder." % number
+            if PASSWORD_FIELD.search(param["name"]) and param["value"] not in ("", "{{LOGIN_PASSWORD}}"):
+                return "Do not enter a password. Use {{LOGIN_PASSWORD}} for the field %s." % param["name"][:64]
+    return None
+
+
+def validate_access(access):
+    """What a test did without and with a login. Raises ValueError when it is not acceptable.
+
+    `without_login` and `with_login` are results; `with_login` is None when the test did not get that far. `source`
+    says whose login steps worked, None when none did."""
+    if not isinstance(access, dict) or set(access) != {"without_login", "with_login", "source"} \
+            or access["without_login"] not in RESULTS or access["with_login"] not in (None, *RESULTS) \
+            or access["source"] not in (None, *LOGIN_SOURCES) \
+            or access["with_login"] is not None and access["source"] is None:
+        raise ValueError("Malformed access")
+    return access
 
 
 def _validate_page_oracle(oracle, finding):
@@ -790,10 +874,12 @@ def validate_run_request(request):
 def validate_result(result, run_id=None):
     """Shape of the helper's result. Raises ValueError when it is not acceptable."""
     keys = {"run_id", "result", "reason", "detail", "environment", "observations", "evidence_path", "duration_ms"}
-    if not isinstance(result, dict) or not keys <= set(result) <= keys | {"transcript", "sandbox", "schema"}:
+    if not isinstance(result, dict) or not keys <= set(result) <= keys | {"transcript", "sandbox", "schema", "access"}:
         raise ValueError("Malformed confirmation result")
     if result.get("schema") is not None:
         validate_schema_use(result["schema"])
+    if result.get("access") is not None:
+        validate_access(result["access"])
     if result.get("transcript") is not None:
         validate_transcript(result["transcript"])
     if result.get("sandbox") is not None:
@@ -823,7 +909,7 @@ def validate_result(result, run_id=None):
 
 
 def make_result(run_id, result, reason, detail="", *, environment=None, observations=(), evidence_path=None,
-                duration_ms=None, transcript=None, sandbox=None, schema=None):
+                duration_ms=None, transcript=None, sandbox=None, schema=None, access=None):
     """Build and validate a result (used by the helper, and by the worker for local outcomes)."""
     value = {"run_id": run_id, "result": result, "reason": reason, "detail": detail[:LIMITS["detail"]],
              "environment": environment, "observations": list(observations)[:MAX_OBSERVATIONS],
@@ -834,6 +920,8 @@ def make_result(run_id, result, reason, detail="", *, environment=None, observat
         value["sandbox"] = sandbox
     if schema is not None:
         value["schema"] = schema
+    if access is not None:
+        value["access"] = access
     return validate_result(value, run_id)
 
 
@@ -866,7 +954,8 @@ def validate_transcript(transcript):
 def validate_sandbox(sandbox):
     """A kept sandbox's loopback address and throwaway logins, or why it was not kept.
 
-    A standalone application has ``path`` (its folder below the address, "" for none) and no logins.
+    A standalone application has ``path`` (its folder below the address, "" for none). Its logins are empty, or the
+    one account that the test registered.
     """
     if not isinstance(sandbox, dict) or sandbox.get("state") not in SANDBOX_STATES:
         raise ValueError("Malformed sandbox")
@@ -879,17 +968,21 @@ def validate_sandbox(sandbox):
         raise ValueError("Malformed sandbox")
     logins = sandbox["logins"]
     if "path" in sandbox:
-        if not isinstance(sandbox["path"], str) or logins != [] \
+        if not isinstance(sandbox["path"], str) or not isinstance(logins, list) or len(logins) > 1 \
+                or not all(_is_login(item, ("registered",), APP_LOGIN_NAME) for item in logins) \
                 or (sandbox["path"] and not SITE_PATH.fullmatch(sandbox["path"])):
             raise ValueError("Malformed sandbox")
         return sandbox
     if not isinstance(logins, list) or not 1 <= len(logins) <= len(ROLES) or not all(
-            isinstance(item, dict) and set(item) == {"role", "user", "password"} and item["role"] in ROLES
-            and isinstance(item["user"], str) and LOGIN_NAME.fullmatch(item["user"])
-            and isinstance(item["password"], str) and LOGIN_PASSWORD.fullmatch(item["password"])
-            for item in logins):
+            _is_login(item, ROLES, LOGIN_NAME) for item in logins):
         raise ValueError("Malformed sandbox logins")
     return sandbox
+
+
+def _is_login(item, roles, name):
+    return isinstance(item, dict) and set(item) == {"role", "user", "password"} and item["role"] in roles \
+        and isinstance(item["user"], str) and name.fullmatch(item["user"]) is not None \
+        and isinstance(item["password"], str) and LOGIN_PASSWORD.fullmatch(item["password"]) is not None
 
 
 # Standalone applications ------------------------------------------------------------------------------------

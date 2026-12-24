@@ -3,10 +3,13 @@
 import json
 import re
 from hashlib import sha256
+from urllib.parse import urljoin
 
 from codevisor.analysis.taint_engine import function_id
-from codevisor.sandbox.confirm_protocol import (MAX_CONDITIONS, PAGE_TEMPLATE, PLACEHOLDER, SANDBOX_URL, SITE_PATH,
-                                                schema_label, validate_schema_report, validate_schema_use)
+from codevisor.sandbox.confirm_protocol import (LOGIN_PLACEHOLDERS, MAX_CONDITIONS, MAX_LOGIN_STEPS, PAGE_TEMPLATE,
+                                                PLACEHOLDER, SANDBOX_URL, SITE_PATH, schema_label, validate_access,
+                                                validate_schema_report, validate_schema_use)
+from codevisor.sandbox.site_sandbox import saved_login
 
 RADIUS = 10
 LINE_BYTES = 720
@@ -154,6 +157,10 @@ CONFIRM_REASON_TEXT = {
                          "This is not a confirmation and not a safety verdict.",
     "page_crashed": "The page stopped with a PHP fatal error before the test could observe anything. "
                     "This is not a safety verdict.",
+    "login_unknown": "The test needs a login, and it could not get one, because it found no login steps. You can "
+                     "enter the steps in the project panel. This is not a safety verdict.",
+    "login_failed": "The test needs a login, and it could not get one, because the login steps did not work. You can "
+                    "enter the steps in the project panel. This is not a safety verdict.",
 }
 # A page test of a standalone application: these replace the texts that name a plugin, WordPress or Claude.
 PAGE_REASON_TEXT = {
@@ -230,16 +237,16 @@ def confirm_sandbox_view(record, closed, running=True):
         return {"state": "ended"}
     path = sandbox.get("path")
     if isinstance(path, str):
-        # A standalone application: its folder below the address, and no WordPress links or accounts.
+        # A standalone application: its folder below the address, and no WordPress links.
         if path and not SITE_PATH.fullmatch(path):
             return None
     if running is False:
         # No address and no accounts: nothing answers there.
         return {"state": "stopped"}
-    if isinstance(path, str):
-        return {"state": "open", "url": url + path, "admin": None, "login": None, "logins": []}
     logins = [item for item in sandbox.get("logins") or [] if isinstance(item, dict)
               and all(isinstance(item.get(key), str) for key in ("role", "user", "password"))]
+    if isinstance(path, str):
+        return {"state": "open", "url": url + path, "admin": None, "login": None, "logins": logins}
     return {"state": "open", "url": url, "admin": url + "wp-admin/", "login": url + "wp-login.php", "logins": logins}
 
 
@@ -258,6 +265,23 @@ def schema_use_view(holder, result):
     additions = [{"name": item["table"] if item["column"] is None else "%s.%s" % (item["table"], item["column"]),
                   "column": item["column"] is not None, "places": _places(item)} for item in schema["additions"]]
     return {"label": schema_label(result, schema), "additions": additions, "guessed_type": schema["guessed_type"]}
+
+
+LOGIN_SOURCE_TEXT = {"code": "The program wrote the login steps from the code.",
+                     "owner": "The test used your login steps."}
+
+
+def confirm_access(record):
+    """What one test did without and with a login, as display text, or None."""
+    try:
+        access = validate_access(record.get("access") if isinstance(record, dict) else None)
+    except (ValueError, TypeError):
+        return None
+    without, with_login = access["without_login"], access["with_login"]
+    suffix = " with login" if with_login == "confirmed" else " without login" if without == "confirmed" else ""
+    return {"line": "Without login: %s. With login: %s." % (CONFIRM_LABELS[without],
+                                                            CONFIRM_LABELS.get(with_login, "not tested")),
+            "source": LOGIN_SOURCE_TEXT.get(access["source"]), "suffix": suffix}
 
 
 def _pretty(value, limit=200_000):
@@ -353,7 +377,8 @@ def confirm_manual_view(spec, attempts, sandbox):
         return None
     ran = [item for item in attempts or [] if item.get("ran") and item.get("run_values")]
     values = {key: str(value) for key, value in (ran[-1]["run_values"] if ran else {}).items()}
-    values["SITE_URL"] = sandbox["url"] if (sandbox or {}).get("state") == "open" else "<sandbox site>/"
+    # The pages in the steps include the application's URL folder, so the address here must not.
+    values["SITE_URL"] = urljoin(sandbox["url"], "/") if (sandbox or {}).get("state") == "open" else "<sandbox site>/"
     fill = lambda text: PLACEHOLDER.sub(lambda match: values.get(match.group(1), match.group(0)), str(text))
     lists = {key: [fill(text) for text in manual.get(key) or [] if isinstance(text, str)][:20]
              for key in ("setup", "steps")}
@@ -493,6 +518,11 @@ def site_view(record, kind, plan, problems, site, active, connected, closed, run
     # A queued, running or failed start keeps the earlier sandbox until the service removes it.
     opened = confirm_sandbox_view(site, closed, running)
     report = schema_report(site)
+    # The saved login steps and one empty step, or two empty steps.
+    steps = [{"method": step["method"], "path": step["path"],
+              "fields": "\n".join("%s=%s" % (param["name"], param["value"]) for param in step["params"])}
+             for step in saved_login(record) or []]
+    steps = (steps + [{"method": "POST", "path": "", "fields": ""}] * (1 if steps else 2))[:MAX_LOGIN_STEPS]
     if opened and opened["state"] == "open":
         opened["repaired"] = site["sandbox"].get("repaired") is True
         environment = site.get("environment") or {} if state == "open" else {}
@@ -517,7 +547,8 @@ def site_view(record, kind, plan, problems, site, active, connected, closed, run
             "state": state, "opened": opened, "schema": site_schema_view(report),
             "start_text": SITE_START_TEXT.get((site or {}).get("reason"), ""),
             "detail": str((site or {}).get("detail") or "")[:500],
-            "setup_log": str((site or {}).get("setup_log") or "")}
+            "setup_log": str((site or {}).get("setup_log") or ""), "login": steps,
+            "login_placeholders": [("{{%s}}" % name, text) for name, text in LOGIN_PLACEHOLDERS.items()]}
 
 
 VALIDATOR_KINDS = {"returns_clean": "Returns a safe value", "true_if_safe": "Returns true only for a safe value",

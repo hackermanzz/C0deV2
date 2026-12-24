@@ -385,7 +385,7 @@ The same folder level also holds `confirmations/<revision>/index.json`, which li
 
 ### Standalone PHP applications
 
-These are milestones A, B and C of the [plan](prompts/standalone-sandbox.md). The owner can start an uploaded PHP application. Automatic tests run on its pages without a login.
+These are milestones A to D of the [plan](prompts/standalone-sandbox.md). The owner can start an uploaded PHP application. Automatic tests run on its pages, without and with a login.
 
 Flow:
 
@@ -423,13 +423,25 @@ Repair. The first start always uses the supplied database. If the saved report h
 
 The report is in `.site-sandbox.json` (`schema_report`), in `schema.json` of the evidence and in Studio. Test results and transcripts of a finding have an optional `schema` field. `confirm_protocol.schema_label` makes the label from it.
 
-Page tests. They check SQL injection and direct XSS in a plain PHP page. No model takes part, and no login is made.
+Page tests. They check SQL injection and direct XSS in a plain PHP page. No model takes part.
 
-1. `analysis/page_request.py` builds the request from the finding and the parsed code. It reads the conditions before the sink and adds the fields that they need. It adds the other fields that the statement uses, with neutral values. In an `INSERT` these fields get a new small number in each request (`{{NEW_VALUE}}`), because the page can refuse a value that it already stored. A condition that needs a session gives **Not testable** with its line, and nothing is sent.
+1. `analysis/page_request.py` builds the request from the finding and the parsed code. It reads the conditions before the sink and adds the fields that they need. It adds the other fields that the statement uses, with neutral values. In an `INSERT` these fields get a new small number in each request (`{{NEW_VALUE}}`), because the page can refuse a value that it already stored. If a condition needs a session, the request also gets a login (see below).
 2. The page is the finding's entry of kind `script`. The specification (template `script_page`) has no path. `confirm_protocol` refuses a path that leaves the upload, a specification for a different entry, and all fields that only WordPress uses.
 3. The run request has the specification, the start plan (`app`) and the application's statements (`schema_check`). It can have 1 MiB. The other parts keep the 64 KiB limit.
 4. The sandbox starts the application on the supplied database, without a schema check. `confirm_harness.PageRun` sends a neutral request and then the marker request.
 5. If the database refuses a statement because a table or a column is missing, the harness adds only what this statement needs. It then repeats both requests with new markers. The result has the label for a repaired database.
+
+Tests with a login. The specification has a `login`: the needed keys of `$_SESSION` and one or two plans. A plan has up to six steps with a method, a page and fields.
+
+1. `analysis/page_conditions.py` finds the checks that stop a page, also in included files and called functions. `header()` without `exit` does not stop a page. The scan uses the same rules: code that runs only with a session shows **login needed**. A session value that a guest can get, such as a cart, does not count as a login.
+2. `analysis/page_login.py` finds the page that sets the keys after it reads a password, and the page that inserts into the same table. If there is no such pair, or a CAPTCHA protects a step, the result is `login_unknown` and nothing is sent.
+3. The owner can save steps in the project panel. `confirm_protocol.login_steps_problem` accepts only pages of the application and refuses real passwords. The steps of the owner run first, then the steps from the code.
+4. The sandbox first sends the test without a login, on the supplied database and without a repair. If this confirms the finding, no login follows.
+5. For each plan, the sandbox makes a new account with random values. It opens the page of each step, takes the hidden fields of its form and sends the step. Each plan runs one time. It runs again only after a repair of a table or column that the login needs.
+6. The sandbox reads the PHP session file to see that all keys have a value. It never writes one. If no plan works, the result is `login_failed`.
+7. The test then runs with the cookies of this session. If the page ends the session, the result is `login_failed` and not **Not reproduced**.
+
+The result has an optional `access` field: the result without login, the result with login, and whose steps worked. Cookies and session ids are hidden in transcripts, logs and evidence. The generated account is shown for a kept sandbox.
 
 SQL check (`query_accepted`). It reads two records of the database for each request: the query log, and the log of refused statements (MariaDB plugin `sql_errlog`). The query log also has statements that failed, so it is not proof alone. A result is **Confirmed** only if all these facts are true:
 

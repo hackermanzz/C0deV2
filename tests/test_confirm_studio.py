@@ -156,6 +156,43 @@ class ConfirmStudioTests(TestCase):
             self.document["findings"] = {self.ids[0]: record}
             self.assertEqual(self.badge_texts(self.ids[0]), [(key, label)] * 2, record.get("schema"))
 
+    def access(self, without, with_login, source):
+        return {"without_login": without, "with_login": with_login, "source": source}
+
+    def test_access_line_and_badge(self):
+        cases = (
+            (self.schema_entry("confirmed", access=self.access("not_testable", "confirmed", "code")),
+             "Confirmed as shipped with login",
+             "Without login: Not testable. With login: Confirmed. The program wrote the login steps from the code."),
+            (entry("confirmed", "oracle_observed", access=self.access("not_reproduced", "confirmed", "owner")),
+             "Confirmed with login",
+             "Without login: Not reproduced. With login: Confirmed. The test used your login steps."),
+            (self.schema_entry("confirmed", "repaired", access=self.access("confirmed", None, None)),
+             "Confirmed after schema repair without login",
+             "Without login: Confirmed. With login: not tested."),
+            (entry("not_testable", "login_failed", access=self.access("not_testable", None, None)),
+             "Not testable", "Without login: Not testable. With login: not tested."))
+        for record, label, line in cases:
+            self.document["findings"] = {self.ids[0]: record}
+            self.assertEqual([item[1] for item in self.badge_texts(self.ids[0])], [label] * 2)
+            self.assertEqual(text(self.detail().xpath("//p[@class='confirm-access']")[0]), line)
+
+    def test_absent_or_malformed_access_shows_nothing(self):
+        for access in (None, "x", [], {"without_login": "<b>", "with_login": None, "source": None},
+                       {"without_login": "confirmed", "with_login": "confirmed", "source": None},
+                       {"without_login": "confirmed", "with_login": None, "source": None, "more": 1}):
+            self.document["findings"] = {self.ids[0]: entry("confirmed", "oracle_observed", access=access)}
+            self.assertFalse(self.detail().xpath("//p[@class='confirm-access']"), access)
+            self.assertEqual([item[1] for item in self.badge_texts(self.ids[0])], ["Confirmed"] * 2)
+
+    def test_login_reasons_say_what_the_owner_can_do(self):
+        for reason in ("login_unknown", "login_failed"):
+            for part in ("needs a login", "could not get one", "project panel"):
+                self.assertIn(part, CONFIRM_REASON_TEXT[reason])
+            self.document["findings"] = {self.ids[0]: entry("not_testable", reason)}
+            # A plugin has no login steps, so there is no link to them.
+            self.assertFalse(self.detail().xpath("//a[@href='#login-steps']"))
+
     def test_filter_and_count_use_the_plain_result(self):
         self.document["findings"] = {self.ids[0]: self.schema_entry("confirmed"),
                                      self.ids[1]: self.schema_entry("confirmed", "repaired")}

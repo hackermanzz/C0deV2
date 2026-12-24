@@ -16,10 +16,12 @@ The table below contains the categories, file paths and purpose to all files wit
 | Static analysis | `codevisor/analysis/variable_references.py` | Exact PHP variable occurrences for source navigation |
 | Static analysis | `codevisor/analysis/input_inventory.py` | Source-backed untrusted-input markers (input map) |
 | Static analysis | `codevisor/analysis/explorer_index.py` | Read-only navigation index for a revision |
-| Static analysis | `codevisor/analysis/entry_points.py` | Web entry points, request guards, authorization findings and reachability (proven paths, and assumed paths through ambiguous method calls) |
+| Static analysis | `codevisor/analysis/entry_points.py` | Web entry points, request guards, authorization findings, code of a plain page that runs only with a session, and reachability (proven paths, and assumed paths through ambiguous method calls) |
 | Static analysis | `codevisor/analysis/project_type.py` | Project type of an upload (plugin, standalone application, unsupported) with evidence; for an application also the database API, connection settings, SQL file, web root and URL folder |
 | Static analysis | `codevisor/analysis/sql_statements.py` | Collects the SQL statements of an application's database calls, with file and line, for the schema check; reads the statement of one database call for a page test |
-| Static analysis | `codevisor/analysis/page_request.py` | Builds the HTTP request of a page test from a finding and the parsed code of a standalone application: fields, conditions, the SQL statement to look for, manual steps |
+| Static analysis | `codevisor/analysis/page_request.py` | Builds the HTTP request of a page test from a finding and the parsed code of a standalone application: fields, conditions, the SQL statement to look for, the login that it needs, manual steps |
+| Static analysis | `codevisor/analysis/page_conditions.py` | Conditions that lead to a place in a PHP page, also from included files and called functions; which of them need a session, and which session values a guest can get |
+| Static analysis | `codevisor/analysis/page_login.py` | Finds the registration and login steps of a standalone application for the session values that a page needs |
 | Static analysis | `codevisor/analysis/hook_values.py` | Constant evaluation of WordPress registration arguments |
 | Static analysis | `codevisor/analysis/content_exposure.py` | Protected post content returned by unauthenticated WordPress handlers |
 | Static analysis | `codevisor/analysis/taint_engine.py` | Source-level taint engine over the tree-sitter AST |
@@ -56,13 +58,13 @@ The table below contains the categories, file paths and purpose to all files wit
 | Dynamic sandbox | `codevisor/sandbox/confirm_sandbox.py` | Docker lifecycle: `BaseSandbox` (internal network, runner, relay, cleanup) and the WordPress `Sandbox`; MariaDB, WordPress, runner, loopback relay for kept sandboxes (checked from inside the relay container); `read_query_log` reads a kept sandbox's MariaDB query log, optionally filtered; `sandbox_running` tells if a kept sandbox's containers run |
 | Dynamic sandbox | `codevisor/sandbox/confirm_standalone.py` | `StandaloneSandbox`: web and database containers of a standalone PHP application, SQL import, the application's database account, and the records of sent and refused SQL statements for a page test |
 | Dynamic sandbox | `codevisor/sandbox/schema_check.py` | Compares the collected statements with the supplied database through `EXPLAIN` errors on an empty copy; lists the missing tables and columns |
-| Dynamic sandbox | `codevisor/sandbox/site_sandbox.py` | Project record (`.project.json`), owner's type choice and settings, start plan, and the worker job that starts an application (`.site-sandbox.json`) |
+| Dynamic sandbox | `codevisor/sandbox/site_sandbox.py` | Project record (`.project.json`), owner's type choice, settings and login steps, start plan, and the worker job that starts an application (`.site-sandbox.json`) |
 | Dynamic sandbox | `codevisor/sandbox/confirm_environment.py` | Picks WordPress/PHP/MariaDB images from plugin headers, or for a pinned PHP version (newest WordPress with an official image for it; a cached one first); builds the image for standalone applications |
 | Dynamic sandbox | `codevisor/sandbox/confirm_plugin.py` | Inspects and repackages the uploaded plugin archive |
-| Dynamic sandbox | `codevisor/sandbox/confirm_harness.py` | Turns a spec into fixtures and HTTP requests from fixed templates; records the transcript; captures the spec's screenshot pages and the marker response; reports a PHP fatal during the marker request as `plugin_crashed`; `PageRun` tests one page of a standalone application, first on the supplied database |
+| Dynamic sandbox | `codevisor/sandbox/confirm_harness.py` | Turns a spec into fixtures and HTTP requests from fixed templates; records the transcript; captures the spec's screenshot pages and the marker response; reports a PHP fatal during the marker request as `plugin_crashed`; `PageRun` tests one page of a standalone application, first on the supplied database and without a login, then with an account that it registers |
 | Dynamic sandbox | `codevisor/sandbox/confirm_oracles.py` | Pure oracle functions that decide the result |
 | Dynamic sandbox | `codevisor/sandbox/confirm_runner.py` | Runs inside the runner container: request, listener, egress check, relay, headless-Chromium screenshot |
-| Dynamic sandbox | `codevisor/sandbox/confirm_protocol.py` | Shared contract: specs (incl. the operator's `manual` steps, `screenshots` and optional `php`), page tests (`script_page`) and start plans of standalone applications, run requests (optional operator `php`), `PHP_CHOICES`, results, validation |
+| Dynamic sandbox | `codevisor/sandbox/confirm_protocol.py` | Shared contract: specs (incl. the operator's `manual` steps, `screenshots` and optional `php`), page tests (`script_page`) with their login steps and start plans of standalone applications, run requests (optional operator `php`), `PHP_CHOICES`, results, validation |
 | Dynamic sandbox | `codevisor/sandbox/confirm_link.py` | Unix socket between the broker (client) and the sandbox service (server): run, start, close, query-log and state requests; validates requests and results |
 | Dynamic sandbox | `codevisor/sandbox/finding_confirm.py` | Worker job: asks Claude for specs (a page test of a standalone application uses `page_request.py` and no model), runs them, stores results, transcripts and closed sandboxes |
 | Dynamic sandbox | `docker/confirm/mu-plugins/codevisor-probe.php` | Probe mu-plugin copied into each sandbox |
@@ -71,7 +73,7 @@ The table below contains the categories, file paths and purpose to all files wit
 | Studio | `codevisor/web/studio.py` | View helpers: `confirm_sandbox_view` (links, logins), `confirm_attempts_view` (transcript, screenshots), `confirm_manual_view` (manual steps with run values) |
 | Studio | `codevisor/web/templates/` | Jinja pages: Studio (`studio_*.html`), classic pages, explorer and review pages |
 | Studio | `codevisor/web/templates/studio_finding_detail.html` | Finding panel: Run dynamic test, sandbox links, Query log, End, "How to verify by hand", screenshots, "What the test used" |
-| Studio | `codevisor/web/templates/studio_site.html` | Project type panel above the findings: type choice, connection settings, Start sandbox, Open site, Query log, End |
+| Studio | `codevisor/web/templates/studio_site.html` | Project type panel above the findings: type choice, connection settings, login steps, Start sandbox, Open site, Query log, End |
 | Studio | `codevisor/web/templates/studio_validators.html`, `codevisor/web/templates/studio_validator_macros.html` | "Reviewed functions" page with the function search, and the review card it shares with the finding panel |
 | Studio | `codevisor/web/templates/connect_accounts.html`, `codevisor/web/static/connect_panel.js` | Connect accounts panel |
 | Studio | `codevisor/web/static/` | Studio and classic CSS/JavaScript, palette and bundled `svg-pan-zoom` |
@@ -85,7 +87,7 @@ The table below contains the categories, file paths and purpose to all files wit
 | Docs | `docs/taint-traces-lost-findings.md` | Reason for each finding that taint engine version 4 removed on the sample plugins |
 | Docs | `docs/taint-checks-lost-findings.md` | Reason for each finding that taint engine version 5 removed on the sample plugins |
 | Docs | `docs/prompts/taint-gaps.md` | Plan for the known gaps of the taint engine: milestones A (done), B (built, live review open) and C (built) |
-| Docs | `docs/prompts/standalone-sandbox.md` | Plan for dynamic tests of standalone PHP applications: milestones A to C (built), D and E (not built) with test requirements |
+| Docs | `docs/prompts/standalone-sandbox.md` | Plan for dynamic tests of standalone PHP applications: milestones A to D (built), E (not built) with test requirements |
 | Docs | `docs/CLASSIC_INTERFACE.md`, `docs/images/` | Illustrated guide to the classic interface |
 | Samples | `samples/php/` | Historical PHP samples (`examples/`, `test-files/`) |
 | Samples | `samples/wordpress-plugins/` | Public plugin archives with `PROVENANCE.md` |

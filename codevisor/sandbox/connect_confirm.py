@@ -271,6 +271,8 @@ class Helper:
                                                 request.get("schema_check"))
                 if live.keep:
                     self._open_after_test(live, state)
+                    if outcome.get("logins") and state["sandbox"]["state"] == "open":
+                        state["sandbox"] = dict(state["sandbox"], logins=outcome["logins"])
         except (Outcome, sandbox_module.SandboxError) as error:
             if error.reason in NOT_READY:
                 raise Outcome("not_testable", "site_not_ready", str(error))
@@ -435,7 +437,7 @@ class Helper:
         env = state["environment"]
         page = "app" in request
         compact = env if page else self._compact_environment(env, state["info"])
-        schema = result.get("schema")
+        schema, access = result.get("schema"), result.get("access")
         path = None
         if evidence is not None:
             files = dict(result.get("evidence") or {})
@@ -447,6 +449,8 @@ class Helper:
             if schema is not None:
                 summary["label"] = schema_label(result["result"], schema)
                 files["schema.json"] = _json(schema)
+            if access is not None:
+                summary["access"] = access
             files.setdefault("spec.json", _json(request["spec"]))
             files["summary.json"] = _json(summary)
             files["environment.json"] = _json({
@@ -480,11 +484,11 @@ class Helper:
         try:
             return make_result(run_id, result["result"], result["reason"], detail, environment=compact,
                                observations=observations, evidence_path=path, duration_ms=duration,
-                               transcript=transcript, sandbox=sandbox, schema=schema)
+                               transcript=transcript, sandbox=sandbox, schema=schema, access=access)
         except ValueError:
             return make_result(run_id, result["result"], result["reason"], detail, environment=compact,
                                observations=observations, evidence_path=path, duration_ms=duration, sandbox=sandbox,
-                               schema=schema)
+                               schema=schema, access=access)
 
     @staticmethod
     def _compact_environment(env, info):

@@ -161,5 +161,79 @@ class StartMessages(unittest.TestCase):
                 cp.validate_sandbox({**SANDBOX, **change})
 
 
+def login(**changes):
+    step = {"method": "POST", "path": "shop/login.php", "params": [
+        {"name": "email", "value": "{{LOGIN_EMAIL}}"}, {"name": "password", "value": "{{LOGIN_PASSWORD}}"}]}
+    return {"keys": ["login"], "plans": [{"source": "code", "steps": [{**step, **changes}]}]}
+
+
+class LoginProtocolTests(unittest.TestCase):
+    def problem(self, **changes):
+        return cp.login_steps_problem(login(**changes)["plans"][0]["steps"])
+
+    def test_steps_that_are_valid(self):
+        self.assertIsNone(self.problem())
+        self.assertIsNone(self.problem(path="a%20b/login.php?next=home", method="GET", params=[]))
+        self.assertIsNone(self.problem(params=[{"name": "confirm_password", "value": ""}]))
+
+    def test_d5_only_local_pages(self):
+        for path in ("http://example.com/login.php", "//example.com/", "/login.php", "../login.php", "a/../b.php",
+                     "a/%2E%2e/b.php", "a//b.php", "", "user@host/x", "a\\b.php", "login.php#x", "x" * 201, None):
+            self.assertIn("needs a page of the application", self.problem(path=path) or "", path)
+
+    def test_d5_sizes_and_shape(self):
+        steps = login()["plans"][0]["steps"]
+        self.assertIsNone(cp.login_steps_problem(steps * 6))
+        for value in (steps * 7, [], None, "login.php"):
+            self.assertEqual(cp.login_steps_problem(value), "Enter 1 to 6 login steps.")
+        fields = [{"name": "f%d" % n, "value": "1"} for n in range(41)]
+        self.assertIsNone(self.problem(params=fields[:40]))
+        self.assertIn("more than 40 fields", self.problem(params=fields))
+        self.assertIn("not usable", self.problem(params=[{"name": "a", "value": "x" * 513}]))
+        self.assertIn("not usable", self.problem(params=[{"name": "a", "value": "x\ny"}]))
+        self.assertIn("not usable", self.problem(params=[{"name": "a", "value": "1"}, {"name": "a", "value": "2"}]))
+        self.assertIn("not complete", self.problem(method="PUT"))
+        self.assertIn("not complete", cp.login_steps_problem([{"path": "a.php"}]))
+
+    def test_d5_no_password_and_no_marker(self):
+        for name in ("password", "user[Pass]", "PWD"):
+            self.assertIn("Do not enter a password", self.problem(params=[{"name": name, "value": "secret1"}]), name)
+        self.assertIn("password in the page address", self.problem(path="login.php?a=1&pwd=secret1") or "")
+        self.assertIn("unknown placeholder", self.problem(params=[{"name": "a", "value": "{{MARKER_VALUE}}"}]))
+
+    def test_login_of_a_spec(self):
+        check = cp._validate_login
+        plan = login()["plans"][0]
+        self.assertIsNone(check(login()))
+        self.assertIsNone(check({"keys": ["id", "login"], "plans": [{**plan, "source": "owner"}, plan]}))
+        for value in ({}, {"keys": ["a"]}, {**login(), "x": 1}, {**login(), "keys": []}, {**login(), "keys": ["a", "a"]},
+                      {**login(), "keys": ["a'b"]}, {**login(), "keys": [1]}, {**login(), "keys": list("abcdefghi")},
+                      {**login(), "plans": []}, {**login(), "plans": [plan, plan]},
+                      {**login(), "plans": [{**plan, "source": "model"}]}, login(path="http://x/")):
+            self.assertIsNotNone(check(value), value)
+
+    def test_access(self):
+        good = {"without_login": "not_testable", "with_login": "confirmed", "source": "code"}
+        for changes in ({}, {"with_login": None}, {"with_login": None, "source": None}, {"source": "owner"}):
+            cp.validate_access({**good, **changes})
+        for changes in ({"without_login": None}, {"with_login": "yes"}, {"source": "model"}, {"source": None}, {"x": 1}):
+            with self.assertRaises(ValueError, msg=changes):
+                cp.validate_access({**good, **changes})
+        result = cp.make_result("a" * 32, "confirmed", "oracle_observed", access=good)
+        self.assertEqual(result["access"], good)
+        with self.assertRaises(ValueError):
+            cp.make_result("a" * 32, "confirmed", "oracle_observed", access={**good, "source": "model"})
+
+    def test_account_of_an_open_application(self):
+        account = {"role": "registered", "user": "cvm_abc@example.com", "password": "a" * 24}
+        box = {"state": "open", "url": "http://cvm-1a2b3c4d.localhost:5000/", "path": "", "logins": [account]}
+        for logins in ([], [account], [{**account, "user": "cvm_abc"}]):
+            cp.validate_sandbox({**box, "logins": logins})
+        for logins in ([account, account], None, [{**account, "password": "secret"}], [{**account, "user": "me@real.org"}],
+                       [{**account, "role": "administrator"}]):
+            with self.assertRaises(ValueError, msg=logins):
+                cp.validate_sandbox({**box, "logins": logins})
+
+
 if __name__ == "__main__":
     unittest.main()

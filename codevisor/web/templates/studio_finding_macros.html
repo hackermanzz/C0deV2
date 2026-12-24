@@ -18,5 +18,5 @@ Suppressed because {% for entry in item.suppressed_by %}{{ entry.name }}(){% if 
 {% macro confirm_badge(crec) -%}
 {%- set view = confirm_view(crec, confirmation.active) if confirmation else none -%}
 {%- set key = view.key if view else none -%}
-{%- if key %} <span class="ai-badge confirm-badge confirm-{{ key }}" data-confirm="{{ key }}" title="Dynamic confirmation in a disposable offline sandbox">{{ (view.schema or {}).label or confirm_labels[key] }}</span>{% endif -%}
+{%- if key %} <span class="ai-badge confirm-badge confirm-{{ key }}" data-confirm="{{ key }}" title="Dynamic confirmation in a disposable offline sandbox">{{ (view.schema or {}).label or confirm_labels[key] }}{% if key == 'confirmed' and view.access %}{{ view.access.suffix }}{% endif %}</span>{% endif -%}
 {%- endmacro %}

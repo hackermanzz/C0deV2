@@ -7,11 +7,15 @@ payload on stdin and the PHP below is constant.
 """
 
 import base64
+import email.utils
+import html.parser
 import itertools
 import json
 import os
 import re
 import secrets
+import string
+import time
 import urllib.parse
 import subprocess
 
@@ -417,21 +421,31 @@ class Run:
             self.sandbox, spec or self.effective_spec(), values, self.sessions[role], label,
             self.control_post if values is self.control_values else self.shortcode_post))
 
-    def exchange(self, label, role, title, request):
+    def shown(self, response):
+        """The form of an answer that the transcript and the evidence show."""
+        return response
+
+    def hide(self, value):
+        """A value without the secrets of the test, for the transcript and the evidence. WordPress runs have none."""
+        return value
+
+    def exchange(self, label, role, title, request, note=True):
         responses = self.sandbox.http([request])
         if not isinstance(responses, list) or len(responses) != 1 or not isinstance(responses[0], dict):
             raise HarnessFailure("harness_error", "invalid_response", "The runner returned an unexpected reply.")
         response = responses[0]
         self.sent += 1
-        body = str(response.get("body") or "")
+        shown, asked = self.shown(response), self.hide(redact(request))
+        body = str(shown.get("body") or "")
         self.exchanges.append({
-            "label": label, "title": title, "role": role, "request": redact(request),
-            "response": {"status": response.get("status"), "headers": dict(response.get("headers") or {}),
-                         "body": body, "body_length": len(body), "body_truncated": bool(response.get("body_truncated")),
-                         "elapsed_ms": response.get("elapsed_ms"), "error": response.get("error")}})
+            "label": label, "title": title, "role": role, "request": asked,
+            "response": {"status": shown.get("status"), "headers": dict(shown.get("headers") or {}),
+                         "body": body, "body_length": len(body), "body_truncated": bool(shown.get("body_truncated")),
+                         "elapsed_ms": shown.get("elapsed_ms"), "error": shown.get("error")}})
         self.evidence["requests/%02d-%s.json" % (self.sent, label)] = json.dumps(
-            {"request": redact(request), "response": _truncate_response(response)}, indent=2, default=str)
-        self.observe("%s (%s)" % (title, role), _describe(response, self.marker))
+            {"request": asked, "response": _truncate_response(shown)}, indent=2, default=str)
+        if note:
+            self.observe("%s (%s)" % (title, role), _describe(response, self.marker))
         return response
 
     def php_errors(self):
@@ -618,7 +632,7 @@ class Run:
             except Exception:
                 data = None
             if data:
-                self.evidence[name] = data[:EVIDENCE_LOG_CAP].decode("utf-8", "replace")
+                self.evidence[name] = self.hide(data.decode("utf-8", "replace"))[:EVIDENCE_LOG_CAP]
 
 
 # The marker in the place where the neutral value stood. It ends the string, adds a comment with the token and starts
@@ -642,16 +656,152 @@ def statement_shape(sql):
 
 FIRST_NEW_VALUE = 21
 
+# The official PHP images set no session.save_path, so PHP keeps its sessions in /tmp (checked in the image).
+SESSION_DIR = "/tmp"
+SESSION_ID = re.compile(r"[A-Za-z0-9,-]{16,128}")
+# Values that PHP writes for a key that holds nothing.
+EMPTY_VALUES = (b"N;", b's:0:"";', b"b:0;", b"a:0:{}")
+_SCALAR = re.compile(rb'N;|[bidrR]:[^;{}"]*;')
+_COMPOUND = re.compile(rb"([saOCE]):([0-9]{1,9}):")
+# A cookie value of at least this length is hidden wherever it appears. A shorter one would change ordinary text.
+SECRET_LENGTH = 8
+HIDDEN = "(hidden)"
+MAX_COOKIES = 20
+MAX_FORMS = 50
+MAX_HIDDEN_VALUE = 512
+LOGIN_BODY_SHOWN = 2000
+MAX_LOGIN_EVIDENCE = 150  # requests of login steps after this number stay in the transcript only
+PLAN_NAMES = {"owner": "steps of the owner", "code": "steps from the code"}
+ENTER_STEPS = " Enter the login steps in the project panel."
+
+
+def _value_end(data, at, depth=0):
+    """The index after the serialised PHP value that starts at `at`. Raises ValueError for text that PHP does not
+    write. Lengths are in bytes, and a string can contain any byte."""
+    scalar = _SCALAR.match(data, at)
+    if scalar:
+        return scalar.end()
+    head = _COMPOUND.match(data, at)
+    if head is None or depth > 32:
+        raise ValueError("not a PHP value")
+    kind, number, at = head[1], int(head[2]), head.end()
+    if kind in (b"s", b"E"):
+        end = at + number + 3  # "text";
+        if data[at:at + 1] != b'"' or data[end - 2:end] != b'";':
+            raise ValueError("not a PHP string")
+        return end
+    if kind in (b"O", b"C"):  # "Class":count:{
+        counted = re.compile(rb":([0-9]{1,9}):").match(data, at + number + 2)
+        if counted is None:
+            raise ValueError("not a PHP object")
+        number, at = int(counted[1]), counted.end()
+    if data[at:at + 1] != b"{":
+        raise ValueError("not a PHP array")
+    at += 1
+    if kind == b"C":
+        at += number
+    else:
+        for _ in range(number * 2):
+            at = _value_end(data, at, depth + 1)
+    if data[at:at + 1] != b"}":
+        raise ValueError("not a PHP array")
+    return at + 1
+
+
+def session_set_keys(data):
+    """The keys of a session file (PHP's `php` form: key|value key|value) that hold a value."""
+    found, at = set(), 0
+    try:
+        while (bar := data.find(b"|", at)) >= 0:
+            end = _value_end(data, bar + 1)
+            if data[bar + 1:end] not in EMPTY_VALUES:
+                found.add(data[at:bar].decode("utf-8", "replace"))
+            at = end
+    except (ValueError, RecursionError):
+        pass
+    return found
+
+
+def keep_cookies(jar, header):
+    """Apply a Set-Cookie header (one line for each cookie) to {name: value}. Domain and path are ignored."""
+    for line in header.split("\n"):
+        first, *attributes = line.split(";")
+        name, equals, value = (part.strip() for part in first.partition("="))
+        if not equals or not name:
+            continue
+        options = {key.strip().lower(): text.strip() for key, _, text in (item.partition("=") for item in attributes)}
+        expired = value in ("", "deleted")
+        if "max-age" in options:
+            expired = expired or not options["max-age"].isdigit() or int(options["max-age"]) == 0
+        elif "expires" in options:
+            try:
+                expired = expired or email.utils.parsedate_to_datetime(options["expires"]).timestamp() < time.time()
+            except (TypeError, ValueError, OverflowError):
+                pass
+        if expired:
+            jar.pop(name, None)
+        elif name in jar or len(jar) < MAX_COOKIES:
+            jar[name] = value
+
+
+class _Forms(html.parser.HTMLParser):
+    """The forms of a page: the names of the fields, and the hidden fields with their values."""
+
+    def __init__(self):
+        super().__init__()
+        self.forms, self.current = [], None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "form" and len(self.forms) < MAX_FORMS:
+            self.current = {"names": set(), "hidden": {}}
+            self.forms.append(self.current)
+        elif tag in ("input", "select", "textarea", "button") and self.current is not None:
+            fields = dict(attrs)
+            name = fields.get("name")
+            if name:
+                self.current["names"].add(name)
+                value = fields.get("value") or ""
+                if (fields.get("type") or "").lower() == "hidden" and len(name) <= 128 \
+                        and len(value) <= MAX_HIDDEN_VALUE:
+                    self.current["hidden"][name] = value
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.current = None
+
+
+def hidden_fields(page, names):
+    """The hidden fields, such as a CSRF token, of the form that shares the most field names with a login step."""
+    reader = _Forms()
+    try:
+        reader.feed(page)
+    except (AssertionError, ValueError):
+        return {}
+    best = max(reader.forms, key=lambda form: len(form["names"] & names), default=None)
+    return best["hidden"] if best and best["names"] & names else {}
+
+
+def _new_account():
+    name = "cvm_" + "".join(secrets.choice(string.ascii_lowercase) for _ in range(8))
+    return {"LOGIN_NAME": name, "LOGIN_EMAIL": name + "@example.com", "LOGIN_PASSWORD": secrets.token_hex(12),
+            "LOGIN_PHONE": "9%09d" % secrets.randbelow(10 ** 9)}
+
 
 class PageRun(Run):
-    """One test of a page of a standalone application, without login. `path` is the page's URL path. `check` has the
-    SQL statements of the application (protocol: schema_check), or is None."""
+    """One test of a page of a standalone application. `path` is the page's URL path. `check` has the SQL statements
+    of the application (protocol: schema_check), or is None.
+
+    A spec with a `login` is tested without a session first. When that does not confirm the finding, the run registers
+    and logs in through the application's own pages and tests again."""
 
     def __init__(self, sandbox, spec, finding, run_id, path, check):
         super().__init__(sandbox, spec, finding, run_id)
         self.path, self.check = path, check
         self.additions = []
         self.small_numbers = itertools.count(FIRST_NEW_VALUE)
+        self.jar = None  # the cookies of the session, only while the test has one
+        self.secrets = set()  # cookie values that no evidence shows
+        self.account, self.access, self.logins = {}, None, []
 
     def schema_use(self):
         # The marker of these tests is not stored, or its stored type cannot block the flaw.
@@ -672,9 +822,62 @@ class PageRun(Run):
         for param in self.spec["params"]:
             fields[param["location"]][param["name"]] = expand(param["value"], values)
         body = fields["body"] if self.spec["method"] == "POST" else None
+        if self.jar is not None:
+            role, title = "registered", title + " with login"
         title += " after schema repair" if self.additions else ""
         return self.exchange(label, role, title, _request(label, self.spec["method"], self.path, fields["query"], body,
-                                                          None, {}, {"cookies": {}}))
+                                                          None, {}, {"cookies": self.jar or {}}))
+
+    # --- what the evidence shows -------------------------------------------------------------------------
+
+    def shown(self, response):
+        header = (response.get("headers") or {}).get("set-cookie")
+        if not header:
+            return self.hide(response)
+        jar = {}
+        keep_cookies(jar, header)
+        sent = (self.marker, self.control_token, self.account.get("LOGIN_NAME", self.marker))
+        for value in jar.values():
+            for text in (value, urllib.parse.unquote(value)):
+                if len(text) >= SECRET_LENGTH and not any(part in text for part in sent):
+                    self.secrets.add(text)
+        if self.jar is not None:
+            keep_cookies(self.jar, header)
+        names = "\n".join("%s=%s" % (line.partition("=")[0].strip()[:64], HIDDEN) for line in header.split("\n"))
+        hidden = self.hide(response)
+        return dict(hidden, headers=dict(hidden["headers"], **{"set-cookie": names}))
+
+    def hide(self, value):
+        if isinstance(value, str):
+            for secret in sorted(self.secrets, key=len, reverse=True):
+                value = value.replace(secret, HIDDEN)
+        elif isinstance(value, dict):
+            return {key: self.hide(item) for key, item in value.items()}
+        elif isinstance(value, (list, tuple)):
+            return type(value)(self.hide(item) for item in value)
+        return value
+
+    def observe(self, label, text):
+        super().observe(label, self.hide(text))
+
+    def transcript(self):
+        document = self.hide(super().transcript())
+        document["values"].update(self.account)
+        requests = document["requests"]
+        while len(json.dumps(document, separators=(",", ":"))) > confirm_protocol.TRANSCRIPT_LIMIT - 64 * 1024:
+            older = next((item for item in requests if item["label"].startswith("login-")), None)
+            if older is None:
+                break
+            requests.remove(older)
+        return document
+
+    def capture_responses(self, obs):
+        super().capture_responses(self.hide(obs))
+
+    def capture(self, label, role, when, item, shown_path):
+        super().capture(label, role if self.jar is None else "registered", when, item, shown_path)
+
+    # --- one test ----------------------------------------------------------------------------------------
 
     def recorded(self, name, send, value):
         """Send one request, and read which statements the database got and which it refused."""
@@ -682,10 +885,14 @@ class PageRun(Run):
             return send(), {"value": value, "statements": []}
         self.sandbox.mark_sql()
         response = send()
+        return response, {"value": value, "statements": self.sql_statements(name)}
+
+    def sql_statements(self, name):
+        """The statements since mark_sql. Both logs go to the evidence."""
         log, errors = self.sandbox.sql_record()
-        self.evidence["logs/%02d-%s-query.log" % (self.sent, name)] = log[:EVIDENCE_LOG_CAP]
-        self.evidence["logs/%02d-%s-sql-errors.log" % (self.sent, name)] = errors[:EVIDENCE_LOG_CAP]
-        return response, {"value": value, "statements": confirm_oracles.read_statements(log, errors)}
+        self.evidence["logs/%02d-%s-query.log" % (self.sent, name)] = self.hide(log)[:EVIDENCE_LOG_CAP]
+        self.evidence["logs/%02d-%s-sql-errors.log" % (self.sent, name)] = self.hide(errors)[:EVIDENCE_LOG_CAP]
+        return confirm_oracles.read_statements(log, errors)
 
     def attempt(self):
         """A neutral request, the marker request and the decision. Returns (observations, decision)."""
@@ -730,39 +937,160 @@ class PageRun(Run):
         own = []
         if obs["statement"]:
             own = confirm_oracles.page_statements(obs, "neutral") + confirm_oracles.page_statements(obs, "attack")
-        shapes = [statement_shape(item["sql"]) for item in own or sent if item["error"]
-                  and item["error"]["code"] in MISSING]
+        return self.refused_for_missing(own or sent)
+
+    def refused_for_missing(self, sent):
+        """The application's statements with the form of a sent statement that needs a missing table or column."""
+        shapes = [statement_shape(item["sql"]) for item in sent if item["error"] and item["error"]["code"] in MISSING]
         return [item for item in self.check["statements"] if item["sql"] is not None
                 and statement_shape(item["sql"]) in shapes]
+
+    def repair(self, needed, problem):
+        """Add the tables and columns that `needed` statements miss. Returns False when nothing was added."""
+        added = self.sandbox.add_missing(self.check, needed) if needed else []
+        if not added:
+            return False
+        self.observe("Supplied database" if not self.additions else "Database after repair", problem)
+        self.additions += added
+        self.observe("Added to the database", ", ".join(
+            "table %s" % item["table"] if item["column"] is None else "column %s.%s" % (item["table"], item["column"])
+            for item in added))
+        return True
+
+    def test(self):
+        """One attempt. With a session, a result that does not confirm counts only while the session stays."""
+        obs, decision = self.attempt()
+        if self.jar is not None and decision[0] != "confirmed" and self.session_keys()[1]:
+            decision = ("not_testable", "login_failed", "The page ended the session, so the test does not show "
+                        "whether the finding is real." + ENTER_STEPS)
+        return obs, decision
+
+    def repaired_test(self):
+        obs, decision = self.test()
+        for _ in range(MAX_REPAIRS):
+            # The supplied database first. Only what this finding needs is added, and only when it is missing.
+            needed = self.missing_statements(obs) if decision[1] in REPAIRABLE and self.check else []
+            if not self.repair(needed, decision[2]):
+                break
+            obs, decision = self.test()
+        return obs, decision
+
+    # --- login -------------------------------------------------------------------------------------------
+
+    def session_keys(self):
+        """(PHP has a session file for a cookie, the needed keys that are not set in it)."""
+        keys = self.spec["login"]["keys"]
+        found, missing = False, keys
+        for value in list(self.jar.values()):
+            if not SESSION_ID.fullmatch(value):
+                continue
+            data = self.sandbox.read_file("%s/sess_%s" % (SESSION_DIR, value))
+            if data is None:
+                continue
+            present = session_set_keys(data)
+            rest = [key for key in keys if key not in present]
+            if not found or len(rest) < len(missing):
+                found, missing = True, rest
+        return found, missing
+
+    def login_request(self, label, title, method, path, params):
+        query, body = (params, None) if method == "GET" else ({}, params)
+        response = self.exchange(label, "registered", title, _request(
+            label, method, "/" + path, query, body, None, {}, {"cookies": self.jar}), note=False)
+        item = self.exchanges[-1]["response"]
+        item["body"] = item["body"][:LOGIN_BODY_SHOWN]
+        if self.sent > MAX_LOGIN_EVIDENCE:
+            del self.evidence["requests/%02d-%s.json" % (self.sent, label)]
+        if response.get("error"):
+            reason = "timeout" if "timeout" in response["error"].lower() else "sandbox_failed"
+            raise HarnessFailure("harness_error", reason, "A login request failed: %s" % response["error"][:200])
+        return response
+
+    def login_step(self, step, label, title):
+        """Open the page of the step, take the hidden fields of its form and send the step. Returns the status."""
+        params = {item["name"]: expand(item["value"], self.account) for item in step["params"]}
+        if step["method"] == "POST" or params:
+            page = self.login_request(label + "-form", title + ": open the form", "GET", step["path"], {})
+            for name, value in hidden_fields(str(page.get("body") or ""), set(params)).items():
+                if len(params) < confirm_protocol.MAX_LOGIN_PARAMS:
+                    params.setdefault(name, value)
+        return self.login_request(label, title, step["method"], step["path"], params).get("status")
+
+    def try_plan(self, plan):
+        """Register and log in with a new account and no cookies. Returns (worked, what happened, statements)."""
+        self.account, self.jar = _new_account(), {}
+        if self.check:
+            self.sandbox.mark_sql()
+        answers = []
+        for number, step in enumerate(plan["steps"], 1):
+            status = self.login_step(step, "login-%d" % number, "Login step %d of %d (%s)%s" % (
+                number, len(plan["steps"]), PLAN_NAMES[plan["source"]], " after schema repair" if self.additions else ""))
+            answers.append("step %d (%s) HTTP %s" % (number, step["path"][:40], status))
+        statements = self.sql_statements("login") if self.check else []
+        found, missing = self.session_keys()
+        happened = "%s: %s" % (PLAN_NAMES[plan["source"]].capitalize(), ", ".join(answers))
+        happened += "; " + (
+            "the session key %s was not set" % ", ".join(missing)[:100] if found and missing else
+            "PHP made no session file in %s for these cookies" % SESSION_DIR if not found else "the session is set")
+        self.observe("Login", happened)
+        if missing:
+            self.jar = None
+            return False, happened, statements
+        user = "LOGIN_EMAIL" if any("{{LOGIN_EMAIL}}" in item["value"] for step in plan["steps"]
+                                    for item in step["params"]) else "LOGIN_NAME"
+        self.logins = [{"role": "registered", "user": self.account[user], "password": self.account["LOGIN_PASSWORD"]}]
+        return True, happened, statements
+
+    def log_in(self):
+        """Try each plan once, in order. When none works because a table or column is missing, add it and try again.
+        Returns (source of the plan that works or None, why none works)."""
+        for attempts in range(MAX_REPAIRS + 1):
+            happened, statements = [], []
+            for plan in self.spec["login"]["plans"]:
+                worked, text, sent = self.try_plan(plan)
+                if worked:
+                    return plan["source"], ""
+                happened.append(text)
+                statements += sent
+            needed = self.refused_for_missing(statements) if self.check and attempts < MAX_REPAIRS else []
+            if not self.repair(needed, "The login did not work. " + happened[-1]):
+                break
+        return None, "The login did not work. %s" % ". ".join(happened)[:400] + "." + ENTER_STEPS
 
     def execute(self):
         self.evidence["spec.json"] = json.dumps(self.spec, indent=2)
         kind = self.spec["oracle"]["kind"]
-        obs, decision = self.attempt()
-        for _ in range(MAX_REPAIRS):
-            # The supplied database first. Only what this finding needs is added, and only when it is missing.
-            needed = self.missing_statements(obs) if decision[1] in REPAIRABLE and self.check else []
-            added = self.sandbox.add_missing(self.check, needed) if needed else []
-            if not added:
-                break
-            self.observe("Supplied database" if not self.additions else "Database after repair", decision[2])
-            self.additions += added
-            self.observe("Added to the database", ", ".join(
-                "table %s" % item["table"] if item["column"] is None else "column %s.%s" % (item["table"], item["column"])
-                for item in added))
+        if self.spec["login"] is None:
+            obs, decision = self.repaired_test()
+        else:
+            self.observe("Without login", "The first test has no session and uses the supplied database.")
             obs, decision = self.attempt()
-        self.oracle_summary = confirm_oracles.summarize(kind, obs, decision)
+            self.access = {"without_login": decision[0], "with_login": None, "source": None}
+            if decision[0] != "confirmed":
+                self.observe("Result without login", decision[2])
+                source, problem = self.log_in()
+                if source is None:
+                    decision = ("not_testable", "login_failed", problem)
+                else:
+                    obs, decision = self.repaired_test()
+                    self.access.update(with_login=decision[0], source=source)
+        self.oracle_summary = confirm_oracles.summarize(kind, self.hide(obs), self.hide(decision))
         self.evidence["oracle.json"] = json.dumps(self.oracle_summary, indent=2, default=str)
+        del self.observations[confirm_protocol.MAX_OBSERVATIONS - 1:]  # the last place is for the decision
         self.observe("Oracle %s" % kind, decision[2])
         self.collect_logs()
         self.capture_responses(obs)
-        return decision
+        return self.hide(decision)
 
 
 def run_page_test(sandbox, spec, finding, run_id, path, check):
-    """Like run_test, for a page. The outcome also has `schema`, the database that the result applies to."""
+    """Like run_test, for a page. The outcome also has `schema`, the database that the result applies to. A test with
+    a login also has `access` and `logins`, the account that works."""
     outcome, run = _guarded(lambda: PageRun(sandbox, spec, finding, run_id, path, check), spec, finding)
-    return dict(outcome, schema=run.schema_use()) if run is not None and outcome["result"] != "harness_error" else outcome
+    if run is None or outcome["result"] == "harness_error":
+        return outcome
+    login = {"access": run.access, "logins": run.logins} if run.access else {}
+    return dict(outcome, schema=run.schema_use(), **login)
 
 
 def _outcome(result, reason, detail, run):

@@ -16,6 +16,7 @@ import uuid
 from http.client import HTTPException
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import quote
 
 import rq
 from redis import RedisError
@@ -28,7 +29,7 @@ from codevisor.sandbox.confirm_protocol import (LIMITS, ARCHIVE_NAME, AUTO_LIMIT
                               PHP_CHOICES, SANDBOXES_NAME, SHA256, SPEC_ATTEMPTS, SPEC_MAX_RESPONSE, SPEC_TIMEOUT,
                               TRANSCRIPT_FILE_LIMIT, TRANSCRIPT_NAME, UPLOAD_NAME, finding_digest, is_testable,
                               make_result, oracles_for, spec_request, testable_entries, validate_run_request,
-                              validate_result, validate_spec)
+                              validate_result, validate_spec, login_steps_problem)
 from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME
 from codevisor.review.finding_triage import read_triage
 from codevisor.review.review_protocol import CLAUDE_CODE_PROVIDERS
@@ -198,7 +199,7 @@ class _Run:
         self.findings[ident] = {"state": state, "result": None, "reason": None, "detail": "", "attempts": 0,
                                 "rejections": [], "spec": None, "environment": None, "observations": [],
                                 "evidence_path": None, "run_id": None, "duration_ms": None,
-                                "sandbox": None, "schema": None,
+                                "sandbox": None, "schema": None, "access": None,
                                 "model": self.job["model"], "updated": time.time(), **fields}
 
     def finish(self, ident, result, reason, detail="", **fields):
@@ -360,13 +361,30 @@ def _page_tests(run, upload):
     from codevisor.analysis.page_request import PageRequests
     from codevisor.pipeline.explorer_artifacts import source_bytes
     from codevisor.sandbox import site_sandbox
-    plan, problems = site_sandbox.site_plan(site_sandbox.read_record(run.folder), run.php)
+    record = site_sandbox.read_record(run.folder)
+    plan, problems = site_sandbox.site_plan(record, run.php)
     if problems:
         return {"reason": ("site_not_ready", " ".join(problems))}
+    steps, note = _login_steps(record, plan)
     # The same files, under the same paths, as in the scan that made the findings.
     sources = {path: source_bytes(run.folder, path, digest) for path, digest in run.report["sources"].items()}
-    return {"plan": plan, "requests": PageRequests(sources),
+    return {"plan": plan, "requests": PageRequests(sources, login_steps=steps), "note": note,
             "check": site_sandbox.schema_statements((run.folder / upload["file"]).read_bytes(), upload["file"], plan)}
+
+
+def _login_steps(record, plan):
+    """(the owner's login steps with the application's URL folder or None, "" or why the steps are not used).
+
+    The owner enters pages relative to the start page; the sandbox needs them from the top of its address.
+    """
+    from codevisor.sandbox import site_sandbox
+    steps = site_sandbox.saved_login(record)
+    if not steps or not plan["url_path"]:
+        return steps, ""
+    folder = quote(plan["url_path"], safe="/") + "/"
+    steps = [step if step["path"].startswith(folder) else {**step, "path": folder + step["path"]} for step in steps]
+    problem = login_steps_problem(steps)
+    return (None, "Your login steps were not used. %s" % problem) if problem else (steps, "")
 
 
 def _archive_path(path):
@@ -398,10 +416,15 @@ def _one_page(run, pages, finding, upload, socket_path):
         problem = validate_run_request(request)
         if problem is not None:
             reason = ("no_request", "The test request is not valid: %s" % problem)
+    note = pages.get("note")
     if reason is not None:
+        if note and reason[0] == "login_unknown":
+            reason = (reason[0], "%s %s" % (note, reason[1]))
         run.finish(ident, "not_testable", *reason, spec=spec, model="", duration_ms=_elapsed(started))
         return
     outcome = _run(socket_path, request)
+    if note and spec["login"]:
+        outcome["detail"] = "%s %s" % (note, outcome["detail"])
     run.record_transcript(ident, 1, request["run_id"], "", outcome)
     _finish(run, ident, request, outcome, started, attempts=1, model="")
 
@@ -424,7 +447,7 @@ def _finish(run, ident, request, outcome, started, **fields):
     run.finish(ident, outcome["result"], outcome["reason"], outcome["detail"], spec=request["spec"],
                environment=outcome["environment"], observations=outcome["observations"],
                evidence_path=outcome["evidence_path"], run_id=request["run_id"], sandbox=sandbox,
-               schema=outcome.get("schema"),
+               schema=outcome.get("schema"), access=outcome.get("access"),
                duration_ms=outcome["duration_ms"] if outcome["duration_ms"] is not None else _elapsed(started),
                **fields)
 
@@ -529,7 +552,7 @@ def _call(socket_path, method, route, body, headers, limit, timeout, busy_wait=0
 def _failure(result, reason, detail):
     return {"result": result, "reason": reason, "detail": detail, "environment": None, "observations": [],
             "evidence_path": None, "duration_ms": None, "transcript": None, "sandbox": None,
-            "schema": None}
+            "schema": None, "access": None}
 
 
 def _run(socket_path, request):
@@ -557,6 +580,7 @@ def make_result_dict(result):
     value["transcript"] = result.get("transcript")
     value["sandbox"] = result.get("sandbox")
     value["schema"] = result.get("schema")
+    value["access"] = result.get("access")
     return value
 
 

@@ -40,6 +40,20 @@
             </label>
         </details>
         {% endif %}
+        <details class="site-settings"{% if finding and confirmation and (confirmation.findings.get(finding.id) or {}).get('reason') in ['login_unknown', 'login_failed'] %} open{% endif %}>
+            <summary>Login steps</summary>
+            <p id="login-steps"><small>Tests register and log in by themselves. Enter steps only when a test says so. Enter each page relative to the start page of the application, for example login.php or admin/index.php. For each step, the sandbox opens the page, takes the hidden fields of its form and sends the step. <strong>Do not enter a real password.</strong> Use these placeholders for the test account:</small></p>
+            <ul class="site-evidence">{% for name, meaning in project.login_placeholders %}<li><code>{{ name }}</code> {{ meaning }}</li>{% endfor %}</ul>
+            {% for step in project.login %}
+            <fieldset class="site-login-step">
+                <legend>Step {{ loop.index }}</legend>
+                <label>Method <select name="login_method_{{ loop.index0 }}">{% for method in ['GET', 'POST'] %}<option{% if method == step.method %} selected{% endif %}>{{ method }}</option>{% endfor %}</select></label>
+                <label>Page <input name="login_path_{{ loop.index0 }}" value="{{ step.path }}" maxlength="401" placeholder="login.php" autocomplete="off" spellcheck="false"></label>
+                <label>Fields, one on each line as name=value <textarea name="login_fields_{{ loop.index0 }}" rows="3" autocomplete="off" spellcheck="false">{{ step.fields }}</textarea></label>
+            </fieldset>
+            {% endfor %}
+            <p><small>A step with an empty page is not saved. To remove all steps, clear each page and save.</small></p>
+        </details>
         {% endif %}
         <button class="tool">Save</button>
     </form>

@@ -372,7 +372,8 @@ a.block:hover,.call-card:hover { border-color:var(--teal); text-decoration:none 
 .confirm-sandbox h5 { margin:0 0 6px }
 .sandbox-links code { margin-left:8px; overflow-wrap:anywhere }
 .sandbox-logins table { border-collapse:collapse; font-size:13px; margin:6px 0 }
-.sandbox-logins th, .sandbox-logins td { text-align:left; padding:2px 10px 2px 0 }
+.sandbox-logins th, .sandbox-logins td { text-align:left; padding:2px 10px 2px 0; overflow-wrap:anywhere }
+.confirm-access { overflow-wrap:anywhere }
 .tool.danger { border-color:#b4443c; color:#b4443c }
 .tool.danger:hover { background:#b4443c; color:var(--panel) }
 .confirm-manual, .confirm-screenshots { margin:12px 0 }
@@ -426,9 +427,11 @@ a.block:hover,.call-card:hover { border-color:var(--teal); text-decoration:none 
 /* Project type and the standalone sandbox, above the findings. */
 .site-evidence, .site-problems { padding-left:18px; margin:6px 0; font-size:13px; overflow-wrap:anywhere }
 .site-form label, .site-start label { display:flex; flex-wrap:wrap; gap:4px 8px; align-items:center; margin:8px 0; font-size:13px; font-weight:600 }
-.site-form :is(input:not([type=checkbox]),select) { flex:1 1 12rem; min-width:0; max-width:100%; padding:6px 8px; font-weight:400; color:var(--ink); background:var(--paper); border:1px solid var(--line); border-radius:6px }
+.site-form :is(input:not([type=checkbox]),select,textarea) { flex:1 1 12rem; min-width:0; max-width:100%; padding:6px 8px; font-weight:400; color:var(--ink); background:var(--paper); border:1px solid var(--line); border-radius:6px }
 .site-form .site-settings summary { font-size:13px }
 .site-form > button { margin:4px 0 8px }
+.site-form textarea { font-family:var(--mono); resize:vertical }
+.site-login-step { min-width:0; margin:8px 0; border:1px solid var(--line); border-radius:6px }
 .site-start { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:8px 0 }
 .site-panel .sandbox-query-log { flex-wrap:wrap }
 .site-panel pre { max-width:100% }

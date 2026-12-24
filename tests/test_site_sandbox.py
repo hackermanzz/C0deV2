@@ -23,7 +23,7 @@ from codevisor.pipeline.revision_store import RevisionStore
 from codevisor.sandbox import confirm_protocol as cp
 from codevisor.sandbox import finding_confirm, site_sandbox
 from codevisor.sandbox.site_sandbox import (PROJECT_NAME, SITE_NAME, effective_type, enqueue_site, open_site,
-                                            project_for, read_site, record_project, save_choice, site_plan)
+                                            project_for, read_site, record_project, save_choice, saved_login, site_plan)
 
 OWNER = "site-owner"
 SECRET = "s3cret-database-password"
@@ -36,6 +36,10 @@ APP = {"unsupported": None, "api": "mysqli", "web_root": "shop", "url_path": "sh
                       "env": {"DB_PASS": "password"}, "reason": "", "locations": []},
        "sql": {"state": "found", "file": "shop/db/shop.sql", "reason": "", "candidates": [CANDIDATE]}}
 SANDBOX = {"state": "open", "url": "http://cvm-1234abcd.localhost:50123/", "logins": [], "path": "shop/"}
+
+
+LOGIN = [{"method": "POST", "path": "login.php", "params": [{"name": "email", "value": "{{LOGIN_EMAIL}}"},
+        {"name": "password", "value": "{{LOGIN_PASSWORD}}"}]}]
 
 
 def copy(value):
@@ -207,6 +211,52 @@ class RecordTests(Case):
                 save_choice(self.store, self.folder, OWNER, "standalone", bad)
             self.assertNotIn(SECRET, str(raised.exception))
         self.assertEqual(self.saved(), before)
+
+
+class LoginStepTests(Case):
+    def save(self, steps, owner=OWNER):
+        return save_choice(self.store, self.folder, owner, "standalone", {"login": steps})
+
+    def test_valid_steps_are_saved_kept_and_removed(self):
+        self.assertIsNone(saved_login(self.save(LOGIN) and None))
+        self.assertEqual(saved_login(self.saved()), LOGIN)
+        save_choice(self.store, self.folder, OWNER, "standalone", {"sql_file": ""})
+        self.assertEqual(self.saved()["settings"]["login"], LOGIN)
+        self.save(None)
+        self.assertNotIn("login", self.saved()["settings"])
+
+    def test_bad_steps_save_nothing(self):
+        self.save(LOGIN)
+        before = self.saved()
+        step = LOGIN[0]
+        typed = {**step, "params": [{"name": "password", "value": SECRET}]}
+        for bad, part in (([step] * 7, "1 to 6"), ([{**step, "path": "http://evil.test/x.php"}], "page"),
+                          ([typed], "Do not enter a password"), ([{**step, "method": "PUT"}], "not complete"),
+                          ([{**step, "path": "login.php?password=" + SECRET}], "Do not put a password"),
+                          ([{**step, "params": [{"name": "a", "value": "x" * 513}]}], "not usable"), ([], "1 to 6")):
+            with self.assertRaisesRegex(ValueError, part) as raised:
+                self.save(bad)
+            self.assertNotIn(SECRET, str(raised.exception))
+        self.assertEqual(self.saved(), before)
+
+    def test_only_the_owner_saves(self):
+        self.save(LOGIN)
+        before = self.saved()
+        with self.assertRaises(ValueError):
+            self.save(None, owner="someone-else")
+        self.assertEqual(self.saved(), before)
+
+    def test_old_and_changed_records(self):
+        self.assertIsNone(saved_login(None))
+        self.assertIsNone(saved_login(self.record()))
+        self.assertIsNone(saved_login(self.record(settings={"login": "x"})))
+        self.assertIsNone(saved_login(self.record(settings={"login": [{**LOGIN[0], "path": "/etc"}]})))
+
+    def test_the_start_plan_has_no_steps(self):
+        plain = site_plan(self.record())
+        with_steps = site_plan(self.record(settings={"login": LOGIN}))
+        self.assertEqual(with_steps, plain)
+        self.assertNotIn("LOGIN_EMAIL", json.dumps(with_steps))
 
 
 class PlanTests(Case):

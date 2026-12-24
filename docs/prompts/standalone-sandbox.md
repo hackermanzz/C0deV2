@@ -1,7 +1,7 @@
 # Plan: dynamic tests for standalone PHP applications
 
-Written on 2026-12-22. Milestone A was built on 2026-12-23, and its known gaps were closed on the same day. Milestones B and C were built on 2026-12-23. Milestones D and E are not built.
-[Results of milestones A to C](../TESTING.md#standalone-applications-in-the-sandbox)
+Written on 2026-12-22. Milestone A was built on 2026-12-23, and its known gaps were closed on the same day. Milestones B and C were built on 2026-12-23. Milestone D was built on 2026-12-24. Milestone E is not built.
+[Results of milestones A to D](../TESTING.md#standalone-applications-in-the-sandbox)
 
 Do one milestone at a time. After each milestone, report the results and wait for the user.
 

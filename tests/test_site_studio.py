@@ -29,7 +29,7 @@ RUN = "0123456789abcdef0123456789abcdef"
 URL = "http://cvm-01234567.localhost:40123/"
 OPEN = {"state": "open", "url": URL, "logins": [], "path": "shop/", "run_id": RUN}
 SUPPLIED = {"database": "supplied", "additions": [], "guessed_type": False}
-PAGE_SPEC = {"template": "script_page", "method": "GET", "role": "anonymous", "conditions": [],
+PAGE_SPEC = {"template": "script_page", "method": "GET", "role": "anonymous", "conditions": [], "login": None,
              "params": [{"name": "id", "value": "{{MARKER_VALUE}}", "location": "query"}],
              "oracle": {"kind": "query_accepted", "statement": None}, "fixtures": [],
              "rationale": "Sends the id field.",
@@ -946,3 +946,161 @@ class SiteStudioTests(TestCase):
             self.assertIn(expected, text)
         for absent in ("Database evidence", "could not control", "built from the code"):
             self.assertNotIn(absent, text)
+
+
+class LoginStudioTests(TestCase):
+    setUp = SiteStudioTests.setUp
+    session = SiteStudioTests.session
+    revision = SiteStudioTests.revision
+    shop = SiteStudioTests.shop
+    plugin = SiteStudioTests.plugin
+    post = SiteStudioTests.post
+    page = SiteStudioTests.page
+    panel = SiteStudioTests.panel
+    text = SiteStudioTests.text
+    saved = SiteStudioTests.saved
+    write_site = SiteStudioTests.write_site
+    URL_ = "/studio/shop/project"
+    STEP = {"method": "POST", "path": "login.php", "params": [{"name": "email", "value": "{{LOGIN_EMAIL}}"},
+        {"name": "password", "value": "{{LOGIN_PASSWORD}}"}]}
+    FIELDS = "email={{LOGIN_EMAIL}}\r\n\r\npassword={{LOGIN_PASSWORD}}\r\n"
+
+    def send(self, **data):
+        return self.post(self.URL_, choice="standalone", **data)
+
+    def step(self, number=0, path="login.php", fields=None, method="POST"):
+        return {"login_method_%d" % number: method, "login_path_%d" % number: path,
+                "login_fields_%d" % number: self.FIELDS if fields is None else fields}
+
+    def rows(self):
+        found = []
+        for box in self.panel("shop").xpath(".//fieldset[@class='site-login-step']"):
+            found.append((box.xpath("string(.//select/option[@selected])"), box.xpath(".//input")[0].get("value"),
+                          box.xpath("string(.//textarea)")))
+        return found
+
+    def test_steps_are_saved_shown_and_removed(self):
+        folder = self.shop()
+        empty = ("POST", "", "")
+        self.assertEqual(self.rows(), [empty, empty])
+        self.assertEqual(self.send(**self.step(), **self.step(1, path="")).status_code, 303)
+        self.assertEqual(read_record(folder)["settings"]["login"], [self.STEP])
+        self.assertEqual(self.rows(), [("POST", "login.php", "email={{LOGIN_EMAIL}}\npassword={{LOGIN_PASSWORD}}"), empty])
+        # A request without the login fields keeps the steps.
+        self.assertEqual(self.send().status_code, 303)
+        self.assertIn("login", read_record(folder)["settings"])
+        self.assertEqual(self.send(**self.step(path="", fields="")).status_code, 303)
+        self.assertNotIn("login", read_record(folder)["settings"])
+
+    def test_the_first_equals_sign_splits(self):
+        folder = self.shop()
+        self.send(**self.step(fields="token = a=b \nempty=", method="GET"))
+        self.assertEqual(read_record(folder)["settings"]["login"][0]["params"],
+                         [{"name": "token", "value": "a=b"}, {"name": "empty", "value": ""}])
+
+    def test_six_steps_show_no_empty_step(self):
+        self.shop()
+        data = {}
+        for number in range(6):
+            data.update(self.step(number))
+        self.assertEqual(self.send(**data).status_code, 303)
+        self.assertEqual(len(self.rows()), 6)
+
+    def test_bad_steps_are_refused(self):
+        folder = self.shop()
+        before = self.saved(folder)
+        seven = {}
+        for number in range(7):
+            seven.update(self.step(number))
+        for data, part in ((seven, b"1 to 6"), (self.step(path="http://evil.test/a.php"), b"needs a page"),
+                           (self.step(fields="password=" + PASSWORD), b"Do not enter a password"),
+                           (self.step(fields="email"), b"name=value"),
+                           (self.step(fields="a={{OTHER}}"), b"unknown placeholder")):
+            response = self.send(**data)
+            self.assertEqual(response.status_code, 409, data)
+            self.assertIn(part, response.data)
+            self.assertNotIn(PASSWORD.encode(), response.data)
+        self.assertEqual(self.saved(folder), before)
+
+    def test_only_the_owner_with_the_token_and_a_bounded_form(self):
+        folder = self.shop()
+        before = self.saved(folder)
+        data = {"choice": "standalone", **self.step()}
+        self.assertEqual(self.client.post(self.URL_, data=data).status_code, 403)
+        other = self.session("someone-else")
+        self.assertEqual(other.post(self.URL_, data={**data, "request_token": TOKEN}).status_code, 403)
+        self.assertEqual(self.send(**self.step(fields="a=" + "x" * (130 * 1024))).status_code, 413)
+        self.assertEqual(self.saved(folder), before)
+
+    def test_values_are_escaped(self):
+        self.shop()
+        self.send(**self.step(fields='a="></textarea><script>x</script>'))
+        page = self.client.get("/studio/shop?view=findings").data
+        self.assertNotIn(b"<script>x</script>", page)
+        self.assertEqual(self.rows()[0][2], 'a="></textarea><script>x</script>')
+
+    def test_the_panel_explains_the_placeholders(self):
+        self.shop()
+        section = self.panel("shop").xpath(".//details[summary='Login steps']")[0]
+        self.assertIsNone(section.get("open"))
+        for expected in ("Do not enter a real password", *("{{%s}} %s" % item
+                                                            for item in confirm_protocol.LOGIN_PLACEHOLDERS.items())):
+            self.assertIn(expected, self.text(section))
+
+    def test_a_plugin_and_a_revision_without_its_upload_have_no_login_section(self):
+        self.plugin()
+        self.assertFalse(self.panel("plug").xpath(".//textarea"))
+        folder = self.shop()
+        (folder / PROJECT_NAME).unlink()
+        (folder / "upload.zip").unlink()
+        self.assertNotIn("Login steps", self.text(self.panel("shop")))
+
+    def test_a_finding_that_needs_steps_links_to_the_open_section(self):
+        folder = self.shop()
+        ident = json.loads((folder / ".findings.json").read_bytes())["findings"][0]["id"]
+        for reason, linked in (("login_failed", True), ("login_unknown", True), ("no_request", False)):
+            record = {"state": "done", "result": "not_testable", "reason": reason}
+            document = {"schema": 1, "findings": {ident: record}, "job": {}}
+            with patch("codevisor.web.app.read_confirmation", lambda folder, ids=None: document):
+                page = self.page("shop", f"&finding={ident}")
+            self.assertEqual(bool(page.xpath("//a[@href='#login-steps']")), linked)
+            self.assertEqual(page.xpath("//details[summary='Login steps']")[0].get("open") is not None, linked)
+            self.assertTrue(page.xpath("//*[@id='login-steps']"))
+
+    def test_the_registered_login_and_the_values_of_the_run(self):
+        from codevisor.web.studio import confirm_manual_view, confirm_sandbox_view
+        login = {"role": "registered", "user": "cvm_tester@example.com", "password": "a" * 24}
+        sandbox = {**OPEN, "logins": [login]}
+        view = confirm_sandbox_view({"sandbox": sandbox}, set())
+        self.assertEqual(view["logins"], [login])
+        values = {name: "v-" + name for name in confirm_protocol.LOGIN_PLACEHOLDERS}
+        steps = ["Open {{SITE_URL}}shop/login.php"] + ["{{%s}}" % name for name in values]
+        manual = confirm_manual_view({"manual": {"setup": steps, "steps": [], "vulnerable_if": "v", "safe_if": "s"}},
+                                     [{"ran": True, "run_values": values}], view)
+        # The pages name the URL folder, so it appears one time.
+        self.assertEqual(manual["setup"], ["Open " + URL + "shop/login.php", *values.values()])
+        folder = self.shop()
+        ident = json.loads((folder / ".findings.json").read_bytes())["findings"][0]["id"]
+        record = {"state": "done", "result": "confirmed", "reason": "oracle_observed", "sandbox": sandbox}
+        document = {"schema": 1, "findings": {ident: record}, "job": {}}
+        with patch("codevisor.web.app.read_confirmation", lambda folder, ids=None: document):
+            box = self.page("shop", f"&finding={ident}").xpath("//details[@class='sandbox-logins']")[0]
+        self.assertEqual([self.text(cell) for cell in box.xpath(".//tbody/tr/td")][:2],
+                         ["Registered by the test", login["user"]])
+
+    def test_login_chip_only_for_a_standalone_application(self):
+        folder = self.shop()
+        path = folder / ".findings.json"
+        report = json.loads(path.read_bytes())
+        report["findings"][0]["reachability"]["exposure"] = "authenticated"
+        path.write_text(json.dumps(report))
+        chips = self.page("shop").xpath("//*[@id='finding-list']//span[@class='chip']/text()")
+        self.assertEqual(chips, ["login needed"])
+        self.assertTrue(self.page("shop", "&exposure=authenticated").xpath("//*[@id='finding-list']/article"))
+        folder = self.plugin()
+        path = folder / ".findings.json"
+        report = json.loads(path.read_bytes())
+        for item in report["findings"]:
+            item["reachability"]["exposure"] = "authenticated"
+        path.write_text(json.dumps(report))
+        self.assertNotIn("login needed", self.text(self.page("plug")))

@@ -38,7 +38,7 @@ def spec(kind="sqli", texts=TEXTS, **over):
             "params": [{"name": "q", "value": marker, "location": "query"}],
             "oracle": {"kind": cp.PAGE_ORACLES[kind][0], "compare_role": None, "observe": None, "baseline": None,
                        "statement": {"path": "shop/find.php", "line": 4, "texts": texts} if kind == "sqli" else None},
-            "rationale": "Send the marker to the page.", "conditions": [],
+            "rationale": "Send the marker to the page.", "conditions": [], "login": None,
             "manual": {"setup": [], "steps": ["Open {{SITE_URL}}shop/find.php.", "Search for {{MARKER}}."],
                        "vulnerable_if": "It is there.", "safe_if": "It is not there."}, **over}
 
@@ -65,7 +65,7 @@ class ProtocolTests(unittest.TestCase):
                      "shop//x.php", "shop/x.php\n"):
             self.assertIn("path", cp.validate_spec(spec(), finding(path=path)), path)
         self.assertIsNotNone(cp.validate_spec(spec(template="page"), finding()))
-        plain = {key: value for key, value in spec(template="page").items() if key != "conditions"}
+        plain = {key: value for key, value in spec(template="page").items() if key not in ("conditions", "login")}
         self.assertIn("template", cp.validate_spec(plain, finding()))
         self.assertIn("entry_id", cp.validate_spec(spec(entry_id="E2"), finding()))
         other = finding()
@@ -515,6 +515,346 @@ ENV = {"php": "8.2.1", "mariadb": "11.4.1", "php_line": "8.2",
        "images": {key: {"tag": key, "id": "1"} for key in ("app", "mariadb", "runner")}}
 
 
+def step(path, method="POST", **params):
+    return {"method": method, "path": path, "params": [{"name": key, "value": value} for key, value in params.items()]}
+
+
+REGISTER = step("shop/register.php", name="{{LOGIN_NAME}}", email="{{LOGIN_EMAIL}}", password="{{LOGIN_PASSWORD}}",
+                phone="{{LOGIN_PHONE}}")
+SIGN_IN = step("shop/login.php", email="{{LOGIN_EMAIL}}", password="{{LOGIN_PASSWORD}}")
+
+
+def plans(*named):
+    return {"keys": ["login", "id"], "plans": [{"source": source, "steps": steps} for source, steps in named]}
+
+
+LOGIN = plans(("code", [REGISTER, SIGN_IN]))
+INSERT = dict(STATEMENT, path="shop/register.php", line=3, sql="INSERT INTO accounts (email) VALUES ('x')")
+HEADER = dict(STATEMENT, path="shop/header.php", line=2, sql="SELECT title FROM banners")
+LOGIN_CHECK = dict(CHECK, statements=[STATEMENT, INSERT, HEADER])
+ACCOUNTS = [{"table": "accounts", "column": None, "at": [{"path": "shop/register.php", "line": 3}]}]
+
+
+def php_string(value):
+    return 's:%d:"%s";' % (len(value.encode()), value)
+
+
+class FakeApp:
+    """A standalone application with registration, login and one page that needs a session. It keeps PHP session
+    files, answers requests and records SQL statements."""
+
+    def __init__(self, safe=False, public=False, captcha=False, confirm_email=False, missing=(), header=False,
+                 end_session=False, regenerate=True, echo_session=False):
+        self.__dict__.update({key: value for key, value in locals().items() if key != "self"})
+        self.missing = set(missing)
+        self.requests, self.sessions, self.accounts, self.added, self.shots = [], {}, {}, [], []
+        self.log = self.errors = ""
+        self.ids, self.keep, self.every_id = 0, False, []
+
+    def new_session(self, data=None):
+        self.ids += 1
+        ident = "sessionid%017d" % self.ids
+        self.sessions[ident] = dict(data or {})
+        self.every_id.append(ident)
+        return ident
+
+    def statement(self, sql, table=None):
+        self.log += sent(sql)
+        if table in self.missing:
+            self.errors += refused(sql, 1146, "Table 'd.%s' doesn't exist" % table)
+            return False
+        return True
+
+    def http(self, requests):
+        request = requests[0]
+        self.requests.append(request)
+        values = {**request["query"], **(request["body"] or {})}
+        ident = request["cookies"].get("PHPSESSID")
+        headers = {"content-type": "text/html"}
+        if ident not in self.sessions:
+            ident = self.new_session()
+            headers["set-cookie"] = "PHPSESSID=%s; path=/\ntheme=dark; path=/" % ident
+        session = self.sessions[ident]
+        page = request["path"].rsplit("/", 1)[1]
+        body, status = "", 200
+        if page in ("register.php", "login.php") and request["method"] == "GET":
+            session["token"] = "csrf-%d" % len(self.requests)
+            fields = ("name", "email", "password", "phone") if page == "register.php" else ("email", "password")
+            body = ('<form action="/elsewhere"><input name="q"></form><form method=post><input type=hidden name=token '
+                    'value="%s">%s</form>' % (session["token"], "".join("<input name=%s>" % name for name in fields)))
+        elif page == "register.php":
+            if values.get("token") != session.get("token"):
+                body = "bad token"
+            elif self.statement("INSERT INTO accounts (email) VALUES ('%s')" % values["email"], "accounts"):
+                self.accounts[values["email"]] = None if self.confirm_email else values["password"]
+                status = 302
+        elif page == "login.php":
+            good = values.get("token") == session.get("token") and not self.captcha \
+                and self.accounts.get(values.get("email")) == values.get("password")
+            if good:
+                if self.regenerate:
+                    del self.sessions[ident]
+                    ident = self.new_session(session)
+                    session = self.sessions[ident]
+                    headers["set-cookie"] = "PHPSESSID=%s; path=/" % ident
+                session.update(login=values["email"], id="1")
+                status, headers["location"] = 302, "find.php?PHPSESSID=" + ident
+            else:
+                body = "wrong"
+        else:
+            if self.header and "login" not in session:
+                self.statement("SELECT title FROM banners", "banners")
+            if self.public or "login" in session:
+                value = values["q"].replace("'", "\\'") if self.safe else values["q"]
+                self.statement(select(value))
+                body = "session %s" % ident if self.echo_session else ""
+                if self.end_session and "/*" in values["q"]:
+                    session.clear()
+            else:
+                status = 302
+        return [{"headers": headers, "body": body, "error": None, "status": status}]
+
+    def mark_sql(self):
+        self.log = self.errors = ""
+
+    def sql_record(self):
+        # A log of the application can name a session.
+        return self.log + "".join(sent("UPDATE s SET id='%s'" % ident) for ident in self.sessions), self.errors
+
+    def add_missing(self, check, statements):
+        self.added.append(statements)
+        tables = [sql["sql"].split()[2] for sql in statements if sql["sql"].startswith("INSERT")]
+        self.missing -= set(tables)
+        return [item for item in ACCOUNTS if item["table"] in tables]
+
+    def read_file(self, path):
+        if path == harness.PHP_ERROR_LOG:
+            return ("warning for %s" % " ".join(self.every_id)).encode() if self.every_id else None
+        ident = path.rpartition("/sess_")[2]
+        if not path.startswith("/tmp/sess_") or ident not in self.sessions:
+            return None
+        return "".join("%s|%s" % (key, php_string(value)) for key, value in self.sessions[ident].items()).encode()
+
+    def screenshot(self, item):
+        self.shots.append(item)
+        return {"status": 200, "path": "/", "png": None, "error": "none"}
+
+
+class LoginTests(unittest.TestCase):
+    def run_app(self, app, login=LOGIN, check=LOGIN_CHECK, kind="sqli"):
+        self.app = app
+        out = run_page(app, spec(kind, login=login), kind=kind, check=check)
+        cp.make_result(RUN_ID, out["result"], out["reason"], out["detail"], observations=out["observations"],
+                       schema=out.get("schema"), transcript=out["transcript"], access=out.get("access"))
+        self.assertLessEqual(len(out["observations"]), cp.MAX_OBSERVATIONS)
+        self.assertTrue(out["observations"][-1]["label"].startswith("Oracle"))
+        return out
+
+    def pages(self):
+        return [request["path"].rsplit("/", 1)[1] for request in self.app.requests]
+
+    def assert_no_session_id(self, out):
+        self.assertTrue(self.app.every_id)
+        everything = json.dumps([out["transcript"], out["observations"], out["detail"],
+                                 {name: data for name, data in out["evidence"].items() if isinstance(data, str)},
+                                 self.app.shots])
+        for ident in self.app.every_id:
+            self.assertNotIn(ident, everything)
+
+    def test_not_confirmed_without_and_confirmed_with_login(self):
+        out = self.run_app(FakeApp(echo_session=True))
+        self.assertEqual((out["result"], out["access"]), (
+            "confirmed", {"without_login": "not_testable", "with_login": "confirmed", "source": "code"}))
+        self.assertEqual(self.pages(), ["find.php"] * 2 + ["register.php"] * 2 + ["login.php"] * 2 + ["find.php"] * 2)
+        self.assertEqual([request["cookies"] for request in self.app.requests[:3]], [{}, {}, {}])
+        # One jar for the steps and the test. The id changes at the login and the test sends the new one.
+        self.assertEqual(self.app.requests[-1]["cookies"]["PHPSESSID"], self.app.requests[-2]["cookies"]["PHPSESSID"])
+        self.assertNotEqual(self.app.requests[-1]["cookies"]["PHPSESSID"], self.app.requests[-3]["cookies"]["PHPSESSID"])
+        [login] = out["logins"]
+        self.assertEqual(login["role"], "registered")
+        self.assertRegex(login["user"], r"\Acvm_[a-z]{8}@example\.com\Z")
+        self.assertRegex(login["password"], cp.LOGIN_PASSWORD)
+        values = out["transcript"]["values"]
+        self.assertEqual((values["LOGIN_EMAIL"], values["LOGIN_PASSWORD"]), (login["user"], login["password"]))
+        self.assertRegex(values["LOGIN_PHONE"], r"\A9[0-9]{9}\Z")
+        cp.validate_sandbox({"state": "open", "url": "http://cvm-aaaaaaaa.localhost:50123/", "path": "shop/",
+                             "logins": out["logins"]})
+        sent_token = self.app.requests[3]["body"]["token"]
+        self.assertTrue(sent_token.startswith("csrf-"))
+        titles = [item["title"] for item in out["transcript"]["requests"]]
+        self.assertIn("Login step 2 of 2 (steps from the code)", titles)
+        self.assertIn("Marker request with login", titles)
+        self.assertEqual([item["label"] for item in out["transcript"]["requests"]][2:6],
+                         ["login-1-form", "login-1", "login-2-form", "login-2"])
+        labels = [item["label"] for item in out["observations"]]
+        order = [labels.index(name) for name in ("Without login", "Result without login", "Login",
+                                                 "Marker request with login (registered)")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("(hidden)", json.dumps(out["transcript"]))
+        self.assertIn("theme=(hidden)", json.dumps(out["transcript"]))
+        self.assert_no_session_id(out)
+
+    def test_the_name_is_the_user_when_no_step_uses_the_address(self):
+        steps = [step("shop/register.php", name="{{LOGIN_NAME}}", email="{{LOGIN_NAME}}", password="{{LOGIN_PASSWORD}}"),
+                 step("shop/login.php", email="{{LOGIN_NAME}}", password="{{LOGIN_PASSWORD}}")]
+        out = self.run_app(FakeApp(), plans(("owner", steps)))
+        self.assertEqual(out["access"]["source"], "owner")
+        self.assertRegex(out["logins"][0]["user"], r"\Acvm_[a-z]{8}\Z")
+
+    def test_confirmed_without_login_stops(self):
+        out = self.run_app(FakeApp(public=True))
+        self.assertEqual((out["result"], out["access"], out["logins"]), (
+            "confirmed", {"without_login": "confirmed", "with_login": None, "source": None}, []))
+        self.assertEqual(self.pages(), ["find.php"] * 2)
+
+    def test_a_safe_page_with_login_is_not_reproduced(self):
+        out = self.run_app(FakeApp(safe=True))
+        self.assertEqual((out["result"], out["access"]["with_login"]), ("not_reproduced", "not_reproduced"))
+        self.assert_no_session_id(out)
+
+    def test_the_second_plan_works_after_the_first_fails(self):
+        wrong = [SIGN_IN]  # no registration
+        out = self.run_app(FakeApp(), plans(("owner", wrong), ("code", [REGISTER, SIGN_IN])))
+        self.assertEqual((out["result"], out["access"]["source"]), ("confirmed", "code"))
+        self.assertEqual(self.pages().count("login.php"), 4)
+        # A new account and no cookie for the second plan.
+        self.assertEqual(self.app.requests[4]["cookies"], {})
+        first, second = (self.app.requests[index]["body"]["email"] for index in (3, 7))
+        self.assertNotEqual(first, second)
+        self.assertEqual(out["transcript"]["values"]["LOGIN_EMAIL"], second)
+
+    def test_no_plan_works(self):
+        for app in (FakeApp(captcha=True), FakeApp(confirm_email=True), FakeApp()):
+            login = plans(("owner", [step("shop/login.php", email="{{LOGIN_EMAIL}}", password="")]),
+                          ("code", [REGISTER, SIGN_IN]))
+            if not app.captcha and not app.confirm_email:  # a wrong password
+                login = plans(("owner", [REGISTER, step("shop/login.php", email="{{LOGIN_EMAIL}}", password="")]))
+            out = self.run_app(app, login)
+            self.assertEqual((out["result"], out["reason"], out["access"]["with_login"], out["access"]["source"],
+                              out["logins"]), ("not_testable", "login_failed", None, None, []))
+            self.assertIn("Enter the login steps in the project panel.", out["detail"])
+            self.assertIn("HTTP 200", out["detail"])
+            self.assertIn("login, id was not set", out["detail"])
+            # Each plan once: two requests without login, and two for each step.
+            steps = sum(len(plan["steps"]) for plan in login["plans"])
+            self.assertEqual(len(app.requests), 2 + 2 * steps)
+            self.assertEqual(app.added, [])
+            self.assert_no_session_id(out)
+
+    def test_no_session_file(self):
+        app = FakeApp()
+        app.read_file = lambda path: None
+        out = self.run_app(app)
+        self.assertEqual(out["reason"], "login_failed")
+        self.assertIn("PHP made no session file in /tmp", out["detail"])
+
+    def test_a_get_step_without_fields_is_one_request(self):
+        out = self.run_app(FakeApp(), plans(("owner", [step("shop/login.php", "GET")])))
+        self.assertEqual((out["reason"], len(self.app.requests)), ("login_failed", 3))
+
+    def test_a_missing_table_of_the_registration_is_added_once(self):
+        out = self.run_app(FakeApp(missing={"accounts"}))
+        self.assertEqual((out["result"], out["access"]["with_login"], out["schema"]["database"]),
+                         ("confirmed", "confirmed", "repaired"))
+        self.assertEqual(self.app.added, [[INSERT]])
+        self.assertEqual(len(self.app.requests), 2 + 4 + 4 + 2)
+        self.assertIn("table accounts", {item["label"]: item["text"] for item in out["observations"]}
+                      ["Added to the database"])
+        self.assertIn("Marker request with login after schema repair",
+                      [item["title"] for item in out["transcript"]["requests"]])
+
+    def test_a_missing_table_that_stays_ends_the_login(self):
+        app = FakeApp(missing={"accounts"})
+        app.add_missing = lambda check, statements: app.added.append(1) or [
+            dict(ACCOUNTS[0], table="t%d" % len(app.added))]
+        out = self.run_app(app)
+        self.assertEqual((out["reason"], len(app.added)), ("login_failed", harness.MAX_REPAIRS))
+        self.assertEqual(len(app.requests), 2 + 4 * (harness.MAX_REPAIRS + 1))
+
+    def test_a_table_that_only_the_attempt_without_login_needs_is_not_added(self):
+        out = self.run_app(FakeApp(header=True, missing={"banners"}))
+        self.assertEqual((out["result"], out["schema"]["database"], self.app.added), ("confirmed", "supplied", []))
+
+    def test_the_page_ends_the_session(self):
+        out = self.run_app(FakeApp(safe=True, end_session=True))
+        self.assertEqual((out["result"], out["reason"], out["access"]), (
+            "not_testable", "login_failed",
+            {"without_login": "not_testable", "with_login": "not_testable", "source": "code"}))
+        self.assertIn("ended the session", out["detail"])
+        out = self.run_app(FakeApp(end_session=True))
+        self.assertEqual(out["result"], "confirmed")
+
+    def test_a_cross_site_scripting_page_shows_no_session_id(self):
+        app = FakeApp(echo_session=True)
+        out = self.run_app(app, kind="xss", check=None)
+        self.assertEqual((out["result"], out["reason"]), ("not_reproduced", "oracle_silent"))
+        self.assertTrue(app.shots)
+        self.assertEqual([shot["role"] for shot in out["transcript"]["screenshots"]], ["registered"])
+        self.assert_no_session_id(out)
+
+    def test_limits(self):
+        many = [step("shop/login.php", email="a", **{"f%d" % n: "x" * 500 for n in range(cp.MAX_LOGIN_PARAMS - 1)})
+                for _ in range(cp.MAX_LOGIN_STEPS)]
+        app = FakeApp(missing={"accounts"})
+        app.add_missing = lambda check, statements: app.added.append(1) or [
+            dict(ACCOUNTS[0], table="t%d" % len(app.added))]
+        out = self.run_app(app, plans(("owner", many), ("code", [REGISTER, *many[1:]])))
+        self.assertEqual(out["reason"], "login_failed")
+        self.assertIsNotNone(out["transcript"])
+        cp.validate_transcript(out["transcript"])
+        self.assertLessEqual(len(out["evidence"]), cc.MAX_EVIDENCE_FILES)
+        # A hidden field does not take a login step past the limit of fields.
+        self.assertEqual(max(len(request["body"] or {}) for request in app.requests), cp.MAX_LOGIN_PARAMS)
+
+    def test_a_page_without_login_keeps_its_requests_and_hides_cookies(self):
+        app = FakeApp(public=True)
+        out = self.run_app(app, login=None)
+        self.assertEqual(out["result"], "confirmed")
+        self.assertNotIn("access", out)
+        self.assertEqual([(request["method"], request["cookies"]) for request in app.requests], [("GET", {})] * 2)
+        self.assertEqual([item["title"] for item in out["transcript"]["requests"]],
+                         ["Control request", "Marker request"])
+        self.assertEqual(out["transcript"]["requests"][0]["response"]["headers"]["set-cookie"],
+                         "PHPSESSID=(hidden)\ntheme=(hidden)")
+        self.assert_no_session_id(out)
+
+
+class SessionTests(unittest.TestCase):
+    def test_the_keys_of_a_session_file(self):
+        keys = lambda text: harness.session_set_keys(text.encode())
+        self.assertEqual(keys('login|s:5:"a@b.c";id|s:1:"3";'), {"login", "id"})
+        # A string can hold the text of another key, and lengths are in bytes.
+        self.assertEqual(keys('note|s:12:"id|s:1:"1";x";'), {"note"})
+        self.assertEqual(keys('n|s:2:"\u00e9";id|i:0;'), {"n", "id"})
+        self.assertEqual(keys('a|N;b|s:0:"";c|b:0;d|a:0:{}e|b:1;f|i:5;g|d:0.5;'), {"e", "f", "g"})
+        self.assertEqual(keys('cart|a:1:{s:3:"a|b";a:1:{i:0;s:2:"}{";}}o|O:8:"stdClass":1:{s:1:"a";N;}id|s:1:"1";'),
+                         {"cart", "o", "id"})
+        self.assertEqual(keys('c|C:3:"Abc":3:{}|;}id|i:1;u|E:5:"A:one";'), {"c", "id", "u"})
+        for broken in ("", "login", 'login|s:9:"a";', "login|x", "a|" + "a:1:{i:0;" * 100):
+            self.assertEqual(keys(broken), set(), broken[:20])
+        self.assertEqual(keys('id|i:1;login|s:9:"a";'), {"id"})
+
+    def test_cookies(self):
+        jar = {}
+        harness.keep_cookies(jar, "a=1; path=/; HttpOnly\nb=2; expires=Thu, 01-Jan-2099 00:00:00 GMT\nc=3")
+        self.assertEqual(jar, {"a": "1", "b": "2", "c": "3"})
+        harness.keep_cookies(jar, "a=deleted; expires=Thu, 01-Jan-1970 00:00:01 GMT; Max-Age=0\n"
+                                  "b=9; expires=Thu, 01-Jan-1970 00:00:01 GMT\nc=4; Max-Age=0\nbroken\n=x")
+        self.assertEqual(jar, {})
+        harness.keep_cookies(jar, "d=5; Max-Age=60; expires=Thu, 01-Jan-1970 00:00:01 GMT")
+        self.assertEqual(jar, {"d": "5"})
+        harness.keep_cookies(jar, "\n".join("k%d=1" % n for n in range(100)))
+        self.assertEqual(len(jar), harness.MAX_COOKIES)
+
+    def test_hidden_fields(self):
+        page = ('<form><input name=q><input type=hidden name=other value=1></form><form><input name=email>'
+                '<input type="HIDDEN" name="token" value="a&amp;b"><input type=hidden name=long value="%s">'
+                '<input type=submit name=go></form>' % ("x" * 513))
+        self.assertEqual(harness.hidden_fields(page, {"email", "password"}), {"token": "a&b"})
+        self.assertEqual(harness.hidden_fields(page, {"nothing"}), {})
+        self.assertEqual(harness.hidden_fields("<input type=hidden name=email value=1>", {"email"}), {})
+
+
 class Box:
     setup_info = {"egress": {"runner": {"1.1.1.1:443": "blocked"}}}
 
@@ -591,6 +931,19 @@ class ServiceTests(unittest.TestCase):
         self.harness = PageHarness("supplied")
         out = self.handle()
         self.assertEqual(json.loads((self.root / out["evidence_path"] / "summary.json").read_text())["label"], "Confirmed as shipped")
+
+    def test_access_and_the_account_of_a_login(self):
+        access = {"without_login": "not_testable", "with_login": "confirmed", "source": "code"}
+        logins = [{"role": "registered", "user": "cvm_abc@example.com", "password": "a" * 24}]
+        plain = self.harness.run_page_test
+        self.harness.run_page_test = lambda *args: dict(plain(*args), access=access, logins=logins)
+        out = self.handle(keep=True)
+        self.assertEqual((out["access"], out["sandbox"]["logins"]), (access, logins))
+        self.assertEqual(json.loads((self.root / out["evidence_path"] / "summary.json").read_text())["access"], access)
+        self.harness.run_page_test = plain
+        out = self.handle(keep=True)
+        self.assertNotIn("access", out)
+        self.assertEqual(out["sandbox"]["logins"], [])
 
     def test_C1_path_in_a_subfolder_with_spaces(self):
         self.handle(path="shop/sub dir/a b.php")

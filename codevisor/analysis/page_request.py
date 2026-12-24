@@ -4,6 +4,9 @@ No model. The request holds the fields that lead to the sink: the field with the
 conditions before the code need, and the fields that the sink's own expression uses. The other fields of the page
 are not sent, because they can start other actions. A condition that depends on data is recorded. A condition
 that no request can meet stops the build.
+
+A request is first built without a session. When a condition on the session stops it, it is built again in login
+mode: a value of the session is then set and not empty, and ``page_login`` finds how to get such a session.
 """
 
 from __future__ import annotations
@@ -14,26 +17,24 @@ from urllib.parse import quote
 
 from codevisor.analysis.entry_points import _Project, discover_entry_points
 from codevisor.analysis.hook_values import FUNCTION_NODES, _named, _strip
+from codevisor.analysis.page_conditions import (WRITES, _apply, _compare, _function, _number, _operator, _string,
+                                                _text, _truthy, conditions)
 from codevisor.analysis.project_type import _arguments, _nodes
 from codevisor.analysis.sql_statements import statement_reader
-from codevisor.sandbox.confirm_protocol import (FIELD_NAME, LIMITS, MANUAL_LIMITS, MAX_CONDITIONS, MAX_PAGE_PARAMS,
-                                                MAX_STATEMENT_TEXTS, PAGE_FIXED, PAGE_MARKERS, PAGE_ORACLES,
-                                                PAGE_TEMPLATE, STATEMENT_LIMIT, finding_digest, testable_entries,
-                                                validate_spec)
+from codevisor.sandbox.confirm_protocol import (FIELD_NAME, LIMITS, MANUAL_LIMITS, MAX_CONDITIONS, MAX_LOGIN_KEYS,
+                                                MAX_PAGE_PARAMS, MAX_STATEMENT_TEXTS, PAGE_FIXED, PAGE_MARKERS,
+                                                PAGE_ORACLES, PAGE_TEMPLATE, SESSION_KEY, STATEMENT_LIMIT,
+                                                finding_digest, testable_entries, validate_spec)
 
 # The superglobals that a request can set, and the part of the request. "request" is decided by the method.
 SOURCES = {"_GET": "query", "_POST": "body", "_REQUEST": "request"}
-UNSET = frozenset({"_SESSION", "_COOKIE", "_FILES"})  # the test has no login, cookie or upload
+UNSET = frozenset({"_SESSION", "_COOKIE", "_FILES"})  # without a login, the test has no session, cookie or upload
 INPUTS = {"INPUT_GET": "query", "INPUT_POST": "body"}
 WRAPPERS = frozenset({"trim", "strtolower", "strtoupper", "intval", "int", "strlen", "htmlspecialchars",
                       "addslashes", "mysqli_real_escape_string", "mysql_real_escape_string"})
 TYPE_CHECKS = frozenset({"is_numeric", "ctype_digit", "filter_var"})
 NEGATED = {"==": "!=", "!=": "==", "===": "!==", "!==": "===", "<": ">=", ">=": "<", ">": "<=", "<=": ">"}
 MIRRORED = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
-BLOCKS = frozenset({"compound_statement", "program", "colon_block", "case_statement", "default_statement"})
-JUMPS = frozenset({"return_statement", "break_statement", "continue_statement"})
-WRITES = frozenset({"assignment_expression", "augmented_assignment_expression",
-                    "reference_assignment_expression"})
 NEUTRAL, NO_ROW = "1", "999999937"  # NO_ROW: a statement that changes rows matches none with it
 NEW_VALUE = "{{NEW_VALUE}}"  # an INSERT stores a row, and a page can refuse the same value in the next request
 NEW_EXAMPLES = ("21", "38")
@@ -41,7 +42,9 @@ DUMMY = ("body", "cvm_form")  # a page that only needs a POST with a field
 
 
 class PageRequests:
-    def __init__(self, members):
+    def __init__(self, members, login_steps=None):
+        """``login_steps``: the login steps of the owner, already valid."""
+        self.login_steps, self._logins = login_steps, None
         self.sources = sorted((path, data) for path, data in members.items()
                               if path.lower().endswith(".php") and isinstance(data, bytes))
         self._project = self._pages = self._reader = None
@@ -60,6 +63,13 @@ class PageRequests:
                            for entry in discover_entry_points(self.sources)["entries"] if entry["kind"] == "script"}
         return self._pages
 
+    @property
+    def logins(self):
+        if self._logins is None:
+            from codevisor.analysis.page_login import Logins  # it uses the classes of this module
+            self._logins = Logins(self, self.login_steps)
+        return self._logins
+
     def read_statement(self, path, start_byte):
         if self._reader is None:
             self._reader = statement_reader(self.project)
@@ -77,7 +87,7 @@ class PageRequests:
     def _build(self, finding, url_for):
         if finding.get("class") not in PAGE_ORACLES:
             raise _No("no_oracle", "No page test can check this class of finding.")
-        first = None
+        first, need_login = None, []
         for entry in testable_entries(finding, True):
             path = self.pages.get(entry["id"])
             url = url_for(path) if path is not None else None
@@ -85,20 +95,32 @@ class PageRequests:
                 continue
             page = {"id": entry["id"], "path": path}
             try:
-                spec = _Page(self, finding, entry["id"], path, url).spec()
-                problem = validate_spec(spec, finding_digest(finding, page))
-                if problem:
-                    raise _No("no_request", "The request is not usable. " + problem)
-                return page, spec, None
+                return self._on_page(finding, page, url, url_for, False)
             except _No as failure:
                 first = first or failure
-        raise first or _No("no_template", "No page that the sandbox serves reaches this code.")
+                if failure.session:
+                    need_login.append((page, url))
+        stopped = None
+        for page, url in need_login:
+            try:
+                return self._on_page(finding, page, url, url_for, True)
+            except _No as failure:
+                stopped = stopped or failure
+        raise stopped or first or _No("no_template", "No page that the sandbox serves reaches this code.")
+
+    def _on_page(self, finding, page, url, url_for, login):
+        spec = _Page(self, finding, page["id"], page["path"], url).spec(url_for, login)
+        problem = validate_spec(spec, finding_digest(finding, page))
+        if problem:
+            raise _No("no_request", "The request is not usable. " + problem)
+        return page, spec, None
 
 
 class _No(Exception):
-    def __init__(self, reason, detail):
+    def __init__(self, reason, detail, session=False):
         super().__init__(reason, detail)
         self.reason, self.detail = reason, detail
+        self.session = session  # a condition on the session stopped the build
 
 
 def _clean(text):
@@ -108,22 +130,6 @@ def _clean(text):
 def _one_line(text, limit):
     text = "".join(char if _clean(char) else " " for char in " ".join(text.split()))
     return text if len(text) <= limit else text[:limit - 3] + "..."
-
-
-def _text(node):
-    return node.text.decode("utf-8", "replace")
-
-
-def _operator(node):
-    operator = node.child_by_field_name("operator")
-    return _text(operator).lower() if operator is not None else ""
-
-
-def _function(node):
-    """Lower-case name of a function call, or ""."""
-    if node.type != "function_call_expression":
-        return ""
-    return _text(node.child_by_field_name("function")).lstrip("\\").lower()
 
 
 def _subscripts(node):
@@ -154,79 +160,29 @@ def _inside(node):
         stack.extend(child for child in reversed(current.named_children) if child.type not in FUNCTION_NODES)
 
 
-def _exits(statement):
-    """``exit`` or ``die``. The parser reads ``die`` and ``die(...)`` as a name and as a function call."""
-    if statement.type == "expression_statement" and statement.named_children:
-        statement = statement.named_children[0]
-    if statement.type == "name":
-        return _text(statement).lower() in ("die", "exit")
-    return statement.type == "exit_statement" or _function(statement) in ("die", "exit")
-
-
-# -- PHP values ---------------------------------------------------------------
-
-def _truthy(value):
-    return value not in (None, False, 0, 0.0, "", "0", ())
-
-
-def _number(value):
-    """The number of a numeric PHP value, or None."""
-    if isinstance(value, (int, float)):
-        return value
-    if isinstance(value, str) and re.fullmatch(r"\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?\s*", value):
-        return float(value)
+def _session_answer(wraps, operator, value):
+    """A comparison of a session value in login mode with a literal. The value is set and not empty, and its text is
+    not known. None: the answer depends on the data."""
+    if "strlen" in wraps:  # the length is 1 or more
+        if value == 0:
+            return {"==": False, "===": False, "<": False, "<=": False,
+                    "!=": True, "!==": True, ">": True, ">=": True}.get(operator)
+        return {">=": True, "<": False}.get(operator) if value == 1 else None
+    if value is True:
+        return {"==": True, "!=": False}.get(operator)
+    if value is None or value is False or value in ("", "0") or value == 0:
+        return {"==": False, "===": False, "!=": True, "!==": True}.get(operator)
     return None
-
-
-def _string(value):
-    if value is None or value is False:
-        return ""
-    return "1" if value is True else str(value)
-
-
-def _compare(left, operator, right):
-    if operator in ("===", "!=="):
-        same = type(left) is type(right) and left == right
-        return same if operator == "===" else not same
-    if isinstance(left, bool) or isinstance(right, bool) \
-            or (left is None or right is None) and not isinstance(left, str) and not isinstance(right, str):
-        a, b = _truthy(left), _truthy(right)
-    elif left is None or right is None:
-        a, b = _string(left), _string(right)
-    elif _number(left) is not None and _number(right) is not None:
-        a, b = _number(left), _number(right)
-    else:
-        a, b = _string(left), _string(right)
-    if operator in ("==", "!="):
-        return (a == b) == (operator == "==")
-    return {"<": a < b, ">": a > b, "<=": a <= b, ">=": a >= b}[operator]
-
-
-def _apply(wraps, value):
-    """The value after the wrapper functions, the inner one first. None is a field that is not sent."""
-    for name in wraps:
-        if name in ("intval", "int"):
-            match = re.match(r"\s*[+-]?\d{1,18}", _string(value))
-            value = int(match[0]) if match else 0
-        elif name == "strlen":
-            value = len(_string(value).encode("utf-8"))
-        else:
-            value = _string(value)
-            if name == "trim":
-                value = value.strip(" \t\n\r\0\x0b")
-            elif name == "strtolower":
-                value = value.lower()
-            elif name == "strtoupper":
-                value = value.upper()
-    return value
 
 
 class _State:
     """What the request must have: the method, the fields, and the conditions that depend on data."""
 
-    def __init__(self, marker):
-        self.marker = marker  # [location, name]
-        self.methods = {"POST"} if marker[0] == "body" else {"GET", "POST"}
+    def __init__(self, marker, login=False):
+        self.marker = marker  # [location, name], or None for a request without a marker
+        self.methods = {"POST"} if marker and marker[0] == "body" else {"GET", "POST"}
+        self.login = login  # login mode: the request has a session
+        self.keys = set()  # the keys of $_SESSION that the conditions need
         self.fields = {}  # (location, name) -> [sent: True, False or None, tests, candidate values]
         self.whole = {}  # location -> True when the superglobal must have a field, False when it must be empty
         self.unknown = []  # [(path, line, text)]
@@ -234,7 +190,8 @@ class _State:
         self.refused = False  # the last condition does not accept the marker
 
     def copy(self):
-        other = _State(list(self.marker))
+        other = _State(list(self.marker) if self.marker else None, self.login)
+        other.keys = set(self.keys)
         other.methods, other.whole = set(self.methods), dict(self.whole)
         other.fields = {key: [sent, list(tests), list(values)]
                         for key, (sent, tests, values) in self.fields.items()}
@@ -246,6 +203,8 @@ class _State:
 
     def marked(self, where, name):
         """"field" when the reference is the marker's field, "array" when it holds that field, else None."""
+        if self.marker is None:
+            return None
         location = self.marker[0]
         if where != location and "request" not in (where, location):
             return None
@@ -296,6 +255,7 @@ class _Page:
         self.url = quote(url.lstrip("/"), safe="/%")
         self.files = requests.project.files
         self._written = {}
+        self.scopes = None  # {(path, id of the function or file)} of the finding's places
 
     # -- code ----------------------------------------------------------------
     def node(self, path, span):
@@ -321,6 +281,10 @@ class _Page:
                         found.append(node)
             self._written[key] = sorted(found, key=lambda item: item.start_byte)
         return self._written[key]
+
+    def reaching(self, scope, name, node):
+        """The writes of a variable that can give it the value that it has at the node."""
+        return [write for write in self.writes(scope, name) if write.start_byte < node.start_byte]
 
     def value_node(self, node):
         """For a variable, the right side of its last assignment when that one always runs. Else the node."""
@@ -378,7 +342,7 @@ class _Page:
 
     def operand(self, f, node, state):
         """("lit", value), ("field", location, name, wrappers), ("whole", location, wrappers),
-        ("method", wrappers) or None when the value depends on data."""
+        ("method", wrappers), ("session", key, wrappers) in login mode, or None when the value depends on data."""
         node = self.value_node(node)
         kind = node.type
         if kind in ("string", "encapsed_string"):
@@ -416,6 +380,9 @@ class _Page:
                 if self.session_key_set(f, node, dims):
                     return None
                 state.session = True
+                key = self.key(f, dims[0]) if dims else None
+                if state.login and key is not None:
+                    return "session", key, ()
             return "lit", None
         if base == "_SERVER":
             return ("method", ()) if dims and self.key(f, dims[0]) == "REQUEST_METHOD" else None
@@ -460,11 +427,13 @@ class _Page:
                 return self.presence(whole[1], key, want, state)
         elif name == "in_array" and len(arguments) >= 2:
             item, values = self.operand(f, arguments[0], state), self.operand(f, arguments[1], state)
+            self.need_keys(state, item, values)
             if item and item[0] == "field" and values and values[0] == "lit" and isinstance(values[1], tuple):
                 return self.require(item, lambda found: any(_compare(found, "==", v) for v in values[1]) == want,
                                     [_string(v) for v in values[1]], not want, state)
         elif name in TYPE_CHECKS and arguments:
             item = self.operand(f, arguments[0], state)
+            self.need_keys(state, item)
             if item and item[0] == "field":
                 if state.marked(item[1], item[2]) == "field":
                     return self.refuse(state) if want else True
@@ -504,9 +473,15 @@ class _Page:
             return self.presence(operand[1], operand[2], want, state)
         if operand and operand[0] == "lit":
             return (operand[1] is not None) == want
-        if operand and operand[0] in ("whole", "method"):
+        if operand and operand[0] == "session" and want:
+            self.need_keys(state, operand)
+        if operand and operand[0] in ("whole", "method", "session"):
             return want  # they are always set
         return self.unknown(f, node, want, state)
+
+    def need_keys(self, state, *operands):
+        """The condition uses these values. A value of the session needs its key."""
+        state.keys.update(operand[1] for operand in operands if operand and operand[0] == "session")
 
     def refuse(self, state):
         state.refused = True
@@ -534,6 +509,10 @@ class _Page:
         if operand[0] == "lit":
             return _truthy(operand[1]) == want
         if operand[0] == "method":
+            return want
+        if operand[0] == "session":  # set and not empty
+            if want:
+                self.need_keys(state, operand)
             return want
         if operand[0] == "whole":
             return self.all_fields(operand[1], want, state)
@@ -565,10 +544,18 @@ class _Page:
                     return self.all_fields(counted, filled, state)
             return unknown()
         if not left or not right or right[0] != "lit":
+            # A comparison with a request field is a check of that field, such as a token, and no sign of a login.
+            if "field" not in [side[0] for side in (left, right) if side]:
+                self.need_keys(state, left, right)
             return unknown()
         value = right[1]
         if left[0] == "lit":
             return _compare(left[1], operator, value)
+        if left[0] == "session":
+            answer = _session_answer(left[2], operator, value)
+            if answer is not False:
+                self.need_keys(state, left)
+            return unknown() if answer is None else answer
         if isinstance(value, tuple):
             return unknown()
         if left[0] == "method":
@@ -608,87 +595,6 @@ class _Page:
         arguments = _arguments(node)
         operand = self.operand(f, arguments[0], state) if len(arguments) == 1 else None
         return operand[1] if operand and operand[0] == "whole" and operand[1] != "request" else None
-
-    def conditions(self, f, node):
-        """[(condition node, wanted truth, switch values)] that lead to the node, the outer one first."""
-        found = []
-        current = node
-        while current.parent is not None and current.type not in FUNCTION_NODES:
-            parent, here = current.parent, []
-            body = parent.child_by_field_name("body")
-            condition = parent.child_by_field_name("condition")
-            if parent.type in ("if_statement", "else_if_clause", "while_statement") and current == body:
-                here.append((condition, True, None))
-            elif parent.type == "if_statement" and current.type in ("else_clause", "else_if_clause"):
-                here.append((condition, False, None))
-                here += [(clause.child_by_field_name("condition"), False, None) for clause in parent.named_children
-                         if clause.type == "else_if_clause" and clause.start_byte < current.start_byte]
-            elif parent.type == "conditional_expression":
-                if current == body:
-                    here.append((condition, True, None))
-                elif current == parent.child_by_field_name("alternative"):
-                    here.append((condition, False, None))
-            elif parent.type == "binary_expression" and current == parent.child_by_field_name("right"):
-                operator = _operator(parent)
-                if operator in ("&&", "and", "||", "or"):
-                    here.append((parent.child_by_field_name("left"), operator in ("&&", "and"), None))
-            elif parent.type == "switch_block":
-                here += self.case(parent, current)
-            if parent.type in BLOCKS:
-                for sibling in parent.named_children:
-                    if sibling.start_byte >= current.start_byte:
-                        break
-                    here += self.guards(sibling)
-            found = here + found
-            current = parent
-        return found
-
-    @staticmethod
-    def stops(body):
-        """True when the last statement of a branch ends the page."""
-        statements = _named(body) if body.type in ("compound_statement", "colon_block") else [body]
-        if not statements:
-            return False
-        last = statements[-1]
-        if last.type == "expression_statement" and last.named_children[0].type == "throw_expression":
-            return True
-        return _exits(last) or last.type in ("return_statement", "throw_statement")
-
-    def guards(self, statement):
-        """The conditions that are false after an earlier ``if`` that stops the page."""
-        if statement.type != "if_statement":
-            return []
-        branches = [statement, *(c for c in statement.named_children if c.type == "else_if_clause")]
-        found = []
-        for branch in branches:
-            if not self.stops(branch.child_by_field_name("body")):
-                break
-            found.append((branch.child_by_field_name("condition"), False, None))
-        return found
-
-    @staticmethod
-    def case(block, current):
-        """The condition of a statement in a ``switch``: the values of its case and of the cases that fall in."""
-        cases = [c for c in block.named_children if c.type in ("case_statement", "default_statement")]
-        if current not in cases:
-            return []
-        index = cases.index(current)
-        first = index
-        while first:
-            before = cases[first - 1]
-            statements = [c for c in _named(before) if c != before.child_by_field_name("value")]
-            if statements and statements[-1].type == "compound_statement":
-                statements = _named(statements[-1])
-            last = statements[-1] if statements else None
-            if last is not None and (last.type in JUMPS or _exits(last)):
-                break
-            first -= 1
-        group = cases[first:index + 1]
-        subject = block.parent.child_by_field_name("condition")
-        if all(c.type == "case_statement" for c in group):
-            return [(subject, True, [c.child_by_field_name("value") for c in group])]
-        others = [c.child_by_field_name("value") for c in cases if c.type == "case_statement" and c not in group]
-        return [(subject, False, others)]
 
     def apply(self, f, condition, want, values, state):
         if values is None:
@@ -749,10 +655,9 @@ class _Page:
                     if name in (*SOURCES, *UNSET, "_SERVER", "GLOBALS") or (scope.id, name) in seen:
                         continue
                     seen.add((scope.id, name))
-                    for write in self.writes(scope, name):
-                        if write.start_byte < node.start_byte:
-                            pending.append(_named(write)[0] if write.type == "foreach_statement"
-                                           else write.child_by_field_name("right"))
+                    for write in self.reaching(scope, name, node):
+                        pending.append(_named(write)[0] if write.type == "foreach_statement"
+                                       else write.child_by_field_name("right"))
                 field = self.field(f, item, append=True)
                 if field and (item.parent is None or item.parent.type != "subscript_expression"
                               or item.parent.children[0] != item):
@@ -779,21 +684,31 @@ class _Page:
                 node = node.parent
         raise _No("no_request", "The database call of this finding was not found.")
 
-    def spec(self):
+    def lead(self, f, node, state, done):
+        """Add to ``state`` what leads to the node. ``done``: the conditions that the state has."""
+        for f, condition, want, values in conditions(self.requests.project, f, node):
+            key = (f.path, condition.start_byte, condition.end_byte, want)
+            if key in done:
+                continue
+            done.add(key)
+            state.session = state.refused = False
+            recorded = len(state.unknown)
+            if not self.apply(f, condition, want, values, state):
+                self.unmet(f, condition, want, values, state)
+            # A guard of an included file or a called function, such as a check of the database connection, is
+            # solved, but it is not a condition of the finding's own code that the report must name.
+            if self.scopes is not None and (f.path, _scope(condition).id) not in self.scopes:
+                del state.unknown[recorded:]
+
+    def spec(self, url_for, login):
         marker = self.source()
-        state = _State(marker)
+        state = _State(marker, login)
         places = [self.finding["source"], *self.finding.get("steps", []), self.finding["sink"]]
         done = set()
-        for place in places:
-            f, node = self.node(place["path"], place["span"])
-            for condition, want, values in self.conditions(f, node):
-                key = (f.path, condition.start_byte, condition.end_byte, want)
-                if key in done:
-                    continue
-                done.add(key)
-                state.session = state.refused = False
-                if not self.apply(f, condition, want, values, state):
-                    self.unmet(f, condition, want, values, state)
+        nodes = [self.node(place["path"], place["span"]) for place in places]
+        self.scopes = {(f.path, _scope(node).id) for f, node in nodes}
+        for f, node in nodes:
+            self.lead(f, node, state, done)
 
         fields = {}
         statement = None
@@ -805,7 +720,29 @@ class _Page:
         neutral = {"insert": NEW_VALUE, "update": NO_ROW, "delete": NO_ROW, "replace": NO_ROW}.get(verb, NEUTRAL)
         used = [(where, name) for where, name in dict.fromkeys(used) if not state.marked(where, name)
                 and FIELD_NAME.fullmatch(name) and len(name) <= 128 and _clean(name) and "{{" not in name]
-        return self.finish(state, used, neutral, statement)
+        spec = self.finish(state, used, neutral, statement)
+        if state.login:
+            self.add_login(spec, state.keys, url_for)
+        return spec
+
+    def add_login(self, spec, keys, url_for):
+        keys = sorted(keys)
+        if not keys:
+            raise _No("condition_unmet", "The page needs a session, but the code does not show which value of it.")
+        if len(keys) > MAX_LOGIN_KEYS or not all(SESSION_KEY.fullmatch(key) and _clean(key) for key in keys):
+            raise _No("login_unknown", "The page needs session values that a login plan cannot name. "
+                      "Enter the login steps in the project panel.")
+        plans, problem = self.requests.logins.plans(keys, url_for)
+        if problem:
+            raise _No("login_unknown", problem)
+        spec["login"] = {"keys": keys, "plans": plans}
+        step, limit = plans[0]["steps"][-1], MANUAL_LIMITS["text"]
+        fields = ", ".join("%s=%s" % (item["name"], item["value"] or "(empty)") for item in step["params"])
+        spec["manual"]["setup"] = [_one_line("Log in at {{SITE_URL}}%s%s." % (
+            step["path"], " with " + fields if fields else ""), limit)]
+        if len(plans[0]["steps"]) > 1:
+            spec["manual"]["setup"].append("The test registered this account." if plans[0]["source"] == "code"
+                                           else "The steps before this one prepare the account.")
 
     def unmet(self, f, condition, want, values, state):
         text = _text(_strip(condition))
@@ -821,7 +758,7 @@ class _Page:
             detail = "The condition %s at %s cannot be met." % (_one_line(text, 180), where)
             if state.session:
                 detail += " It needs a session (login)."
-        raise _No("condition_unmet", detail)
+        raise _No("condition_unmet", detail, state.session)
 
     def finish(self, state, used, neutral, statement):
         kind = self.finding["class"]
@@ -885,7 +822,7 @@ class _Page:
                 "rationale": _one_line("The request puts the marker in the field %s of the page %s."
                                        % (state.marker[1], self.path), LIMITS["rationale"]),
                 "manual": self.manual(method, params),
-                "conditions": [{"path": path, "line": line, "text": text}
+                "login": None, "conditions": [{"path": path, "line": line, "text": text}
                                for path, line, text in state.unknown[:MAX_CONDITIONS]]}
 
     def manual(self, method, params):

@@ -65,7 +65,7 @@ from codevisor.pipeline.rendering import GRAPH_LIBRARY, V_LIBRARY, aggregate_lim
 from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME, LEADS_NAME, REVIEW_VERSION, prepare_explorer
 from codevisor.analysis.explorer_index import PAGE_SIZE, open_explorer_index
 from codevisor.web.studio import (CONFIRM_GROUPS, CONFIRM_LABELS, CONFIRM_REASON_TEXT, PAGE_REASON_TEXT, annotate_variables,
-                    block_previews, confirm_attempts_view, confirm_conditions, confirm_environment, confirm_group,
+                    block_previews, confirm_access, confirm_attempts_view, confirm_conditions, confirm_environment, confirm_group,
                     confirm_key, confirm_manual_view, confirm_sandbox_view, confirm_spec_summary, project_functions,
                     schema_report, schema_use_view, site_signature, site_state, site_view, source_window,
                     validator_cards)
@@ -160,11 +160,18 @@ def request_token():
     return session.setdefault("request_token", secrets.token_hex(32))
 
 
+# The project form: connection settings and at most six login steps.
+PROJECT_FORM_LIMIT = 128 * 1024
+
+
 @app.before_request
 def verify_request_token():
     if request.method in {"GET", "HEAD", "OPTIONS"} or request.endpoint is None:
         return None
     if request.endpoint in {"studio_evidence", "studio_notebook"} and (request.content_length is None or request.content_length > 48 * 1024):
+        abort(413)
+    if request.endpoint == "studio_project" and (request.content_length is None
+                                                 or request.content_length > PROJECT_FORM_LIMIT):
         abort(413)
     if request.endpoint == "connect_account" and (request.content_length or 0) > 2048:
         abort(413)
@@ -865,7 +872,7 @@ def site_redirect(filename):
 
 
 def posted_settings(form):
-    """Connection settings and SQL file of the project form, or None when it sent none."""
+    """Connection settings, SQL file and login steps of the project form, or None when it sent none."""
     database = {key: form["db_" + key].strip() for key in ("host", "port", "user", "name")
                 if form.get("db_" + key, "").strip()}
     # The form fills in a default host and port. Without a user, name or password, there is nothing to save.
@@ -883,7 +890,30 @@ def posted_settings(form):
     settings = {"database": database} if database else {}
     if "sql_file" in form:
         settings["sql_file"] = form["sql_file"]
+    # Only the panel of a standalone application has the login fields. Its first step is always there.
+    if "login_path_0" in form:
+        settings["login"] = posted_login(form)
     return settings or None
+
+
+def posted_login(form):
+    """The login steps of the project form, or None to remove them. A step without a page is left out."""
+    steps = []
+    # One more than the limit, so that the check of the steps refuses it.
+    for number in range(confirm_protocol.MAX_LOGIN_STEPS + 1):
+        path = form.get("login_path_%d" % number, "").strip()
+        if not path:
+            continue
+        params = []
+        for line in form.get("login_fields_%d" % number, "").splitlines():
+            if not line.strip():
+                continue
+            name, separator, value = line.partition("=")
+            if not separator:
+                abort(409, description="Write each field of a login step as name=value, one field on each line.")
+            params.append({"name": name.strip(), "value": value.strip()})
+        steps.append({"method": form.get("login_method_%d" % number, ""), "path": path, "params": params})
+    return steps or None
 
 
 @app.post("/studio/<filename>/project")
@@ -1383,7 +1413,7 @@ def confirm_action(confirmation, triage, finding, standalone=False):
 @app.template_global()
 def confirm_view(record, active):
     key = confirm_key(record, active)
-    return {"key": key, "schema": schema_use_view(record, key),
+    return {"key": key, "schema": schema_use_view(record, key), "access": confirm_access(record),
             "environment": confirm_environment((record or {}).get("environment")),
             "spec": confirm_spec_summary((record or {}).get("spec")),
             "conditions": confirm_conditions((record or {}).get("spec"))}
