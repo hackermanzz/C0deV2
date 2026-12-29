@@ -1,6 +1,6 @@
 {% set standalone = project.type == 'standalone' %}
-<dialog id="site-settings" class="detail-sheet" aria-labelledby="site-settings-title">
-<form method="post" action="{{ url_for('studio_project', filename=filename, **finding_filters) }}" class="site-form">
+<dialog id="site-settings" class="detail-sheet site-sheet" aria-labelledby="site-settings-title">
+<form method="post" action="{{ url_for('studio_project', filename=filename, **finding_filters) }}" class="sheet-layout">
     <input type="hidden" name="request_token" value="{{ request_token() }}">
     <header>
         <h2 id="site-settings-title">Project settings</h2>

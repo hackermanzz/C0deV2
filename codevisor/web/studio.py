@@ -536,6 +536,10 @@ def site_view(record, kind, plan, problems, site, active, connected, closed, run
                                    if report["repaired"] else "as supplied"))
     elif not opened or opened["state"] != "stopped":
         opened = None
+    schema = site_schema_view(report)
+    # A start that is queued or running makes a new report.
+    shown = schema if opened or state in {"open", "ended", "failed"} else None
+    issues = (len(problems) if kind == "standalone" else 0) + (state == "failed") + (shown["issues"] if shown else 0)
     return {"type": kind, "type_label": PROJECT_TYPES.get(kind, "Not supported"),
             "choice": record.get("choice") or "automatic", "plugin": detected.get("type") == "wordpress_plugin",
             "reason": detected.get("reason"), "evidence": detected.get("evidence") or [],
@@ -545,7 +549,7 @@ def site_view(record, kind, plan, problems, site, active, connected, closed, run
                 ("host", "localhost"), ("port", 3306), ("user", ""), ("name", ""))},
             "sql_file": sql_file, "sql_reason": sql.get("reason") if sql.get("state") != "found" else "",
             "sql_candidates": sql.get("candidates") or [], "disabled": reason,
-            "state": state, "opened": opened, "schema": site_schema_view(report),
+            "state": state, "opened": opened, "schema": schema, "report": shown, "issues": issues,
             "start_text": SITE_START_TEXT.get((site or {}).get("reason"), ""),
             "detail": str((site or {}).get("detail") or "")[:500],
             "setup_log": str((site or {}).get("setup_log") or ""), "login": steps,

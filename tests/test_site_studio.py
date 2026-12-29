@@ -117,6 +117,12 @@ class SiteStudioTests(TestCase):
     def settings(self, name):
         return self.page(name).xpath("//dialog[@id='site-settings']")[0]
 
+    def issues(self, panel):
+        """The Issues sidebar of the page of this panel. It and every part of it are closed at first."""
+        box = panel.xpath("//dialog[@id='site-issues']")[0]
+        self.assertFalse(box.xpath("descendant-or-self::*[@open]"))
+        return box
+
     def text(self, element):
         return " ".join(element.text_content().split())
 
@@ -136,6 +142,7 @@ class SiteStudioTests(TestCase):
         self.plugin()
         panel = self.panel("plug")
         self.assertEqual(self.text(panel), "Project type: WordPress plugin Project settings")
+        self.assertIn("No issues.", self.text(self.issues(panel)))
         settings = self.settings("plug")
         self.assertIsNone(settings.get("open"))
         self.assertNotIn("chosen by you", self.text(panel))
@@ -177,7 +184,7 @@ class SiteStudioTests(TestCase):
         with patch("codevisor.web.app.site_plan", return_value=(None, ["Choose the SQL file."])):
             self.assertIn("disabled", self.start_button("shop").attrib)
             panel = self.panel("shop")
-            self.assertEqual(panel.xpath(".//ul[contains(@class,'site-problems')]/li/text()"), ["Choose the SQL file."])
+            self.assertEqual(self.issues(panel).xpath(".//ul[@class='site-problems']/li/text()"), ["Choose the SQL file."])
             self.assertIn("Solve the problems listed under Issues first.", self.text(panel))
             self.assertEqual(self.issue_count(panel), "1")
 
@@ -313,8 +320,10 @@ class SiteStudioTests(TestCase):
         panel = self.panel("shop")
         text = self.text(panel)
         self.assertIn("The database did not import the SQL file.", text)
-        self.assertIn("ERROR 1064 at line 3", text)
-        self.assertIsNone(panel.xpath(".//details[summary[text()='Sandbox setup log']]")[0].get("open"))
+        self.assertNotIn("ERROR 1064", text)
+        self.assertEqual(self.issue_count(panel), "1")
+        self.assertIn("ERROR 1064 at line 3", self.text(self.issues(panel)))
+        self.assertTrue(self.issues(panel).xpath(".//details[summary[text()='Sandbox setup log']]"))
         self.assertFalse(panel.xpath(".//a[text()='Open site']"))
 
     def test_every_start_reason_has_a_sentence(self):
@@ -475,17 +484,11 @@ class SiteStudioTests(TestCase):
         return dict(zip(box.xpath(".//dt/text()"), box.xpath(".//dd/text()")))
 
     def schema_box(self, panel):
-        found = panel.xpath(".//details[@class='site-issues']//section[@class='site-schema']")
+        found = self.issues(panel).xpath(".//section[@class='site-schema']")
         return found[0] if found else None
 
-    def issues(self, panel):
-        """The issue section. It and every part of it are closed when the page opens."""
-        box = panel.xpath(".//details[@class='site-issues']")[0]
-        self.assertFalse(box.xpath("descendant-or-self::details[@open]"))
-        return box
-
     def issue_count(self, panel):
-        return self.text(self.issues(panel).xpath("./summary/span")[0])
+        return self.text(panel.xpath(".//button[@id='site-issues-button']/span[contains(@class,'chip')]")[0])
 
     def repair_options(self, panel):
         return panel.xpath(".//form[@class='site-start']//select[@name='repair']/option/@value")
@@ -493,7 +496,8 @@ class SiteStudioTests(TestCase):
     def test_complete_schema_without_differences(self):
         panel = self.schema_panel(report())
         box = self.schema_box(panel)
-        self.assertEqual(self.text(self.issues(panel).xpath("./summary")[0]), "Database check no issues found")
+        self.assertEqual(self.text(panel.xpath(".//button[@id='site-issues-button']")[0]),
+                         "Database check no issues found")
         text = self.text(box)
         self.assertIn("The database has every table and column that the checked statements use.", text)
         self.assertIn("Statements checked: 7. Statements not checked: 2.", text)
@@ -509,12 +513,13 @@ class SiteStudioTests(TestCase):
         self.assertEqual(self.issue_count(panel), "4")
         self.assertIn("Database as supplied. The code uses 1 table and 3 columns that the database does not have.",
                       self.text(box))
-        orders, items = box.xpath("./details[@class='site-table']")
-        self.assertEqual(self.text(orders.xpath("./summary")[0]), "Missing table orders 2 columns")
+        # The page itself shows only the count.
+        self.assertNotIn("orders", self.text(panel))
+        orders, items = box.xpath("./div/details[@class='site-table']")
+        self.assertEqual(self.text(orders.xpath("./summary")[0]), "orders total, note missing table")
         self.assertEqual([self.text(li) for li in orders.xpath("./ul/li")],
                          ["Table with an id key shop/index.php:10", "Column total shop/index.php:11", "Column note shop/index.php:14"])
-        self.assertIn("Missing columns in table items", self.text(items))
-        self.assertNotIn("Missing table", self.text(items))
+        self.assertEqual(self.text(items.xpath("./summary")[0]), "items bcity missing column")
         self.assertEqual([self.text(li) for li in items.xpath("./ul/li")],
                          ["Column bcity shop/checkout.php:12 shop/index.php:13"])
         self.assertEqual(self.repair_options(panel), ["", "1"])
@@ -1089,7 +1094,7 @@ class LoginStudioTests(TestCase):
             document = {"schema": 1, "findings": {ident: record}, "job": {}}
             with patch("codevisor.web.app.read_confirmation", lambda folder, ids=None: document):
                 page = self.page("shop", f"&finding={ident}")
-            self.assertEqual(bool(page.xpath("//a[@href='#login-steps'][@data-site-settings]")), linked)
+            self.assertEqual(bool(page.xpath("//a[@href='#login-steps'][@data-sheet='site-settings']")), linked)
             self.assertTrue(page.xpath("//dialog[@id='site-settings']//*[@id='login-steps']"))
 
     def test_the_registered_login_and_the_values_of_the_run(self):

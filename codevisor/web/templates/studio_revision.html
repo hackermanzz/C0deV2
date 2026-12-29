@@ -204,7 +204,7 @@
             {% endif %}
         </aside>
         {% if mode=='findings' and finding %}</dialog>{% endif %}
-        {% if mode=='findings' and findings_report and project %}{% include 'studio_site_settings.html' %}{% endif %}
+        {% if mode=='findings' and findings_report and project %}{% include 'studio_site_settings.html' %}{% include 'studio_site_issues.html' %}{% endif %}
     </div>
 </main>
 {% endblock %}

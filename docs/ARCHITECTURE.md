@@ -454,7 +454,7 @@ Schema check. It runs at each start with a database, after the SQL import and be
 
 Repair. The first start always uses the supplied database. If the saved report has additions, Studio offers **Add the missing tables and columns**. The sandbox then adds tables with an `id` key and columns of nullable text. It does not change an existing table, column or row, or the application's files. A failed check does not stop a normal start. It stops a repaired start.
 
-The report is in `.site-sandbox.json` (`schema_report`), in `schema.json` of the evidence and in Studio. Studio shows it in the collapsed **Issues** section. The count has the start problems, a failed start, the missing tables and columns, and the statements that a repair broke. Statements that the check could not settle are not in the count. Test results and transcripts of a finding have an optional `schema` field. `confirm_protocol.schema_label` makes the label from it.
+The report is in `.site-sandbox.json` (`schema_report`), in `schema.json` of the evidence and in Studio. Studio shows it in the **Issues** side sheet. The count on its button has the start problems, a failed start, the missing tables and columns, and the statements that a repair broke. Statements that the check could not settle are not in the count. Test results and transcripts of a finding have an optional `schema` field. `confirm_protocol.schema_label` makes the label from it.
 
 Page tests. They check SQL injection and direct XSS in a plain PHP page. No model takes part.
 

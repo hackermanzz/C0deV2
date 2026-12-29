@@ -374,11 +374,9 @@ if (document.querySelector(".work")) {
     function refreshFindings(fresh) {
         const main = document.querySelector(".main-view");
         const offset = main.scrollTop;
-        const issues = document.querySelector(".site-issues");
-        const freshIssues = fresh.querySelector(".site-issues");
-        if (issues && freshIssues) freshIssues.open = issues.open;
-        // Background jobs must not replace the owner's forms while they type. #site-settings is outside these parts.
-        for (const selector of ["section.findings", "#finding-detail .finding-meta", "#finding-detail .finding-toolbar",
+        // Background jobs must not replace the owner's forms while they type, and #site-settings is such a form.
+        // For #site-issues, replace only the content, so that an open sidebar stays open.
+        for (const selector of ["#site-issues .site-fields", "section.findings", "#finding-detail .finding-meta", "#finding-detail .finding-toolbar",
                                 "#finding-detail .ai-verdict", "#finding-detail .confirm-section",
                                 "#finding-detail .suppression", "#finding-detail .validators-section"]) {
             const next = fresh.querySelector(selector);
@@ -456,16 +454,16 @@ if (document.querySelector(".work")) {
             row.querySelector(".finding-title")?.click();
             return;
         }
-        const settings = document.querySelector("#site-settings");
-        const opener = event.target.closest("[data-site-settings]");
-        if (opener && settings) {
+        const opener = event.target.closest("[data-sheet]");
+        if (opener) {
             event.preventDefault();
-            settings.showModal();
-            if (opener.hash) settings.querySelector(opener.hash)?.scrollIntoView();
+            const sheet = document.getElementById(opener.dataset.sheet);
+            sheet.showModal();
+            if (opener.hash) sheet.querySelector(opener.hash)?.scrollIntoView();
             return;
         }
-        if (event.target === settings && event.clientX < settings.getBoundingClientRect().left) {
-            settings.close();
+        if (event.target.matches(".site-sheet") && event.clientX < event.target.getBoundingClientRect().left) {
+            event.target.close();
             return;
         }
         const link = event.target.closest(".work a[href]");
@@ -482,7 +480,7 @@ if (document.querySelector(".work")) {
 
     document.addEventListener("keydown", event => {
         if (document.querySelector(".work")?.dataset.mode !== "findings") return;
-        if (document.querySelector(".studio-dialog[open], #site-settings[open]")) return;
+        if (document.querySelector(".studio-dialog[open], .site-sheet[open]")) return;
         if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.repeat) return;
         if (event.target.closest?.("input, textarea, select, button, [contenteditable]")) return;
         const detail = document.querySelector("#finding-detail");

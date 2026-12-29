@@ -5,7 +5,10 @@
 {% set standalone = project.type == 'standalone' %}
 <div class="site-head">
     <span>Project type: <strong>{{ project.type_label }}</strong>{% if project.choice != 'automatic' %} (chosen by you){% endif %}</span>
-    <button type="button" class="tool" data-site-settings aria-haspopup="dialog">{{ icon('settings') }}<span>Project settings</span></button>
+    <div class="site-buttons">
+        {% if project.issues or project.report %}<button type="button" class="tool" id="site-issues-button" data-sheet="site-issues" aria-haspopup="dialog">{{ icon('security') }}{% if project.issues %}<span>Issues</span> <span class="chip warn">{{ project.issues }}</span>{% else %}<span>Database check</span> <span class="chip">{{ 'not complete' if not project.report.complete else 'no issues found' if project.report.checked else 'nothing to check' }}</span>{% endif %}</button>{% endif %}
+        <button type="button" class="tool" data-sheet="site-settings" aria-haspopup="dialog">{{ icon('settings') }}<span>Project settings</span></button>
+    </div>
 </div>
 <div id="site-state">
     {% if standalone %}
@@ -38,7 +41,7 @@
     {% elif project.state == 'ended' %}<p><small>The sandbox was ended and removed.</small></p>
     {% endif %}
     {% if project.opened %}
-    <div class="confirm-sandbox confirm-sandbox-{{ project.opened.state }}">
+    <div class="confirm-sandbox site-sandbox confirm-sandbox-{{ project.opened.state }}">
         {% if project.opened.state == 'open' %}
         <h5>{{ icon('flask') }} Sandbox open on this computer</h5>
         <p>The application stays up until you press <strong>End</strong>. Only this computer can reach it. It has no internet access.</p>
@@ -59,42 +62,6 @@
             <button class="tool danger" title="Remove the sandbox's containers, network and data">{{ icon('cross') }}<span>End</span></button>
         </form>
     </div>
-    {% endif %}
-    {% set report = project.schema if project.state in ['open', 'ended', 'failed'] or project.opened else none %}
-    {% set failed = project.state == 'failed' %}
-    {% set issues = (project.problems|length if standalone else 0) + (1 if failed else 0) + (report.issues if report else 0) %}
-    {% if issues or report %}
-    <details class="site-issues">
-        <summary>{% if issues %}Issues <span class="chip warn">{{ issues }}</span>{% else %}Database check <span class="chip">{{ 'no issues found' if report.complete and report.checked else 'not complete' if not report.complete else 'nothing to check' }}</span>{% endif %}</summary>
-        <div class="site-issues-body">
-        {% if standalone and project.problems %}<h4>Before the sandbox can start</h4>
-        <ul class="site-problems">{% for text in project.problems %}<li>{{ text }}</li>{% endfor %}</ul>{% endif %}
-        {% if failed %}<h4>Sandbox start</h4>
-        <p>{{ project.start_text or 'The sandbox did not start.' }}</p>
-        {% if project.detail %}<p><small>Detail: {{ project.detail }}</small></p>{% endif %}
-        {% if project.setup_log %}<details><summary>Sandbox setup log</summary><pre class="transcript-code">{{ project.setup_log }}</pre></details>{% endif %}
-        {% endif %}
-        {% if report %}
-        <section class="site-schema">
-            <h4>Database check</h4>
-            <p>{{ report.summary }}</p>
-            {% if not report.complete %}<p class="notice">The check is not complete: {{ report.reason }}</p>{% endif %}
-            {% for table in report.tables %}<details class="site-table">
-                <summary>{% if table.new %}Missing table <code>{{ table.name }}</code>{% else %}Missing columns in table <code>{{ table.name }}</code>{% endif %}{% if table.columns %} <span class="count">{{ table.columns|length }} {{ 'column' if table.columns|length == 1 else 'columns' }}</span>{% endif %}</summary>
-                <ul class="site-evidence">
-                    {% if table.new %}<li>Table with an <code>id</code> key <small>{% for place in table.places %}<code>{{ place }}</code> {% endfor %}</small></li>{% endif %}
-                    {% for column in table.columns %}<li>Column <code>{{ column.name }}</code> <small>{% for place in column.places %}<code>{{ place }}</code> {% endfor %}</small></li>{% endfor %}
-                </ul></details>{% endfor %}
-            {% if report.broken %}<details class="site-broken"><summary>Statements that the repair broke <span class="count">{{ report.broken|length }}</span></summary>
-                <p>These statements worked on the supplied database and do not work after the repair:</p>
-                <ul class="site-evidence">{% for item in report.broken %}<li><code>{{ item.path }}:{{ item.line }}</code></li>{% endfor %}</ul></details>{% endif %}
-            {% if report.problems %}<details class="site-schema-problems"><summary>Statements that the check could not settle <span class="count">{{ report.problems|length }}</span></summary>
-                <ul class="site-evidence">{% for item in report.problems %}<li><code>{{ item.path }}:{{ item.line }}</code> {{ item.reason }}</li>{% endfor %}</ul></details>{% endif %}
-            <p><small>Statements checked: {{ report.checked }}. Statements not checked: {{ report.not_checked }}.</small></p>
-        </section>
-        {% endif %}
-        </div>
-    </details>
     {% endif %}
 </div>
 {% endif %}

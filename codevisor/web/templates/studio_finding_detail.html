@@ -131,7 +131,7 @@
         {% set latest = confirm_attempts|selectattr('ran')|list|last if confirm_attempts|selectattr('ran')|list else none %}
         {% if cview.access %}<p class="confirm-access">{{ cview.access.line }}{% if cview.access.source %} {{ cview.access.source }}{% endif %}</p>{% endif %}
         {% if crec.reason in confirm_reasons %}<p>{{ (page_test and page_reasons.get(crec.reason)) or confirm_reasons[crec.reason] }}</p>{% endif %}
-        {% if project and project.type == 'standalone' and crec.reason in ['login_unknown', 'login_failed'] %}<p><a href="#login-steps" data-site-settings>Enter the login steps in the project settings</a></p>{% endif %}
+        {% if project and project.type == 'standalone' and crec.reason in ['login_unknown', 'login_failed'] %}<p><a href="#login-steps" data-sheet="site-settings">Enter the login steps in the project settings</a></p>{% endif %}
         {% if crec.detail %}<p><small>Detail: {{ crec.detail }}</small></p>{% endif %}
         {% if crec.observations %}<h5>Observations</h5><ul class="confirm-observations">{% for item in crec.observations %}<li><strong>{{ item.label }}</strong> {{ item.text }}</li>{% endfor %}</ul>{% endif %}
         {% if cview.conditions %}<h5>The test could not control these conditions</h5>
