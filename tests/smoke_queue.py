@@ -79,7 +79,7 @@ def verify_provider_selection(client, stranger, path):
     anchor = json.dumps({"record_1": {"focus": "entry_boundary", "check": "anchor", "followup": "trace_use"}})
     syntax = json.dumps({"record_1": {"focus": "entry_boundary", "check": "syntax", "followup": "trace_use"}})
     def codex(request, **kwargs):
-        return "codex-smoke" if request == "status" else json.loads(anchor)
+        return [{"id": "codex-smoke", "label": "Smoke"}] if request == "status" else json.loads(anchor)
     anthropic = {"content": [{"type": "text", "text": syntax}]}
     with (
         ReviewBroker(str(path)) as broker,
@@ -92,10 +92,10 @@ def verify_provider_selection(client, stranger, path):
         runner.start()
         try:
             picker = client.get("/").data
-            assert b'<option value="codex">' in picker and b'<option value="claude">' in picker
+            assert b'<option value="codex:codex-smoke">' in picker and b'<option value="claude:claude-smoke">' in picker
             route = "/upload"
             for provider, label, check in (("codex", b"Codex (ChatGPT)", "anchor"), ("claude", b"Claude", "syntax")):
-                job = upload(client, "request.zip", INPUT, route, provider)
+                job = upload(client, "request.zip", INPUT, route, f"{provider}:{provider}-smoke")
                 result = wait_for_result(client, job)
                 name = result["new"]
                 assert (result["review_leads"], result["review_inputs"], result["ai_inputs_reviewed"]) == (0, 1, 1), result
@@ -117,7 +117,7 @@ def verify_provider_selection(client, stranger, path):
                 assert stranger.get(source_url).status_code == 403
                 route = f"/resubmit/{name}"
 
-            failed = wait_for_result(client, upload(client, "request.zip", INPUT, route, "claude"))
+            failed = wait_for_result(client, upload(client, "request.zip", INPUT, route, "claude:claude-smoke"))
             assert (failed["review_inputs"], failed["ai_inputs_reviewed"]) == (1, 0), failed
             page = client.get(f"/explore/{failed['new']}/inputs")
             assert b"Claude review was unavailable" in page.data and b"source/src/request.php:2" in page.data
@@ -131,14 +131,14 @@ def verify_provider_selection(client, stranger, path):
 
                 def slow_provider(request, **kwargs):
                     if request == "status":
-                        return "codex-smoke"
+                        return [{"id": "codex-smoke", "label": "Smoke"}]
                     started.set()
                     if not release.wait(20) or outcome == "unavailable":
                         raise ValueError("simulated outage")
                     return json.loads(anchor)
 
                 link.side_effect = slow_provider
-                job = upload(client, "compact.zip", INPUT, provider="codex", render_mode="studio")
+                job = upload(client, "compact.zip", INPUT, provider="codex:codex-smoke", render_mode="studio")
                 try:
                     assert started.wait(30), "Review job never reached the test broker"
                     published = wait_for_result(client, job, timeout=3)

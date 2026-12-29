@@ -14,7 +14,14 @@
                     <button type="submit" data-name="{{ name|studio_name }}">Delete</button>
                 </form>
             </nav></div>
-        {% else %}<p>Your completed revisions will appear here in this browser session.</p>{% endfor %}
+        {% else %}<p>Your completed revisions will appear here. They stay until you delete them.</p>{% endfor %}
+        {% if projects %}
+        <div class="project"><p>Projects stay saved in this browser until you delete them.</p>
+            <nav><form class="remove" action="{{ url_for('delete_all_projects') }}" method="post">
+                <input type="hidden" name="request_token" value="{{ request_token() }}">
+                <button type="submit" data-confirm="Delete all saved projects ({{ projects|length }}) and their notes? This cannot be undone.">Delete all projects</button>
+            </form></nav></div>
+        {% endif %}
     </section>
     <noscript>Enable JavaScript to start a review or change settings.</noscript>
     {% set overview = connect_overview() %}

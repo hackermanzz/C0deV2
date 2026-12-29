@@ -15,7 +15,8 @@ from tempfile import TemporaryDirectory
 import time
 
 from codevisor.sandbox.confirm_protocol import validate_spec_request, SPEC_SYSTEM, SPEC_TIMEOUT, parse_spec, spec_prompt, spec_schema
-from codevisor.review.review_protocol import CLAUDE_CODE_TIMEOUT, SYSTEM, parse_reviews, response_schema, validate_facts
+from codevisor.review.review_protocol import (CLAUDE_CODE_TIMEOUT, MAX_MODELS, SYSTEM, parse_reviews, response_schema,
+                             valid_models, validate_facts)
 from codevisor.review.summary_protocol import (SUMMARY_SYSTEM, SUMMARY_TIMEOUT, parse_summary, summary_prompt, summary_schema,
                               validate_summary_input)
 from codevisor.review.triage_protocol import (ALLOWED_TOOLS, SERVER_NAME, TRIAGE_SYSTEM, TRIAGE_TIMEOUT, parse_verdict, triage_prompt,
@@ -24,11 +25,10 @@ from codevisor.review.validator_protocol import (VALIDATOR_SYSTEM, VALIDATOR_TIM
                                 review_schema, validate_validator_bundle, validator_prompt)
 
 
-DEFAULT_MODEL = "claude-sonnet-5-5"
-OPUS_MODEL = "claude-opus-5-5"
 TOOLS_SERVER = Path(__file__).resolve().with_name("triage_tools.py")
 MAX_CLI_OUTPUT = 4 * 1024 * 1024
 STATUS_TIMEOUT = 20
+ACCESS_TIMEOUT = 60
 SCRUBBED_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_", "CLAUDE_AGENT_", "CLAUDE_PREVIEW_", "CODEVISOR_")
 SCRUBBED_NAMES = {"CLAUDECODE", "CLAUDE_EFFORT", "CLAUDE_PID", "AWS_BEARER_TOKEN_BEDROCK", "CLOUD_ML_REGION"}
 # Flags shared by every run.  The empty setting-source list keeps the user's
@@ -107,6 +107,46 @@ def parse_cli_output(raw):
     meta = {"num_turns": turns if type(turns) is int and turns >= 0 else None,
             "duration_ms": duration if type(duration) is int and duration >= 0 else None}
     return payload, meta
+
+
+def list_models(cli):
+    """The models Claude Code lists for this account, the current Sonnet first. Makes no model request.
+
+    The list also holds models that the plan does not include; see check_access.
+    """
+    command = [*_argv(cli), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+               "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", "--tools", ""]
+    request = {"type": "control_request", "request_id": "models", "request": {"subtype": "initialize"}}
+    _, output = run_cli(command, data=json.dumps(request).encode() + b"\n", timeout=STATUS_TIMEOUT)
+    replies = [json.loads(line) for line in output.splitlines()]
+    entries = next(item for reply in replies if reply.get("type") == "control_response"
+                   for item in [reply["response"]["response"]["models"]])
+    # "default" repeats another entry, so its label is used only when no other entry names that model.
+    entries = sorted(entries, key=lambda entry: {"sonnet": 0, "default": 2}.get(entry["value"], 1))
+    models = {}
+    for entry in entries:
+        item = {"id": entry.get("resolvedModel") or entry["value"], "label": entry.get("displayName")}
+        if not entry.get("disabled") and valid_models([item]):
+            models.setdefault(item["id"], item)
+    if not models:
+        raise ValueError("Claude Code reported no usable model list")
+    return list(models.values())[:MAX_MODELS]
+
+
+def check_access(cli, model):
+    """One minimal request: True if the plan can use the model, False if it cannot, None if this is not certain."""
+    command = [*_argv(cli), "-p", *COMMON_FLAGS, "--model", model, "--tools", "", "--system-prompt", "Reply with ok."]
+    try:
+        _, output = run_cli(command, data=b"ok", timeout=ACCESS_TIMEOUT)
+        result = json.loads(output)
+        if result["is_error"] is False:
+            return True
+        # A 429 is also a normal usage limit, which passes. Only this text says that the plan excludes the model.
+        if result.get("api_error_status") in (403, 404) or "requires usage credits" in str(result.get("result")):
+            return False
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def classify(cli, model, facts):
@@ -200,7 +240,8 @@ def summarize(cli, model, data, *, timeout=SUMMARY_TIMEOUT):
 
 
 def handle(cli, model, request):
-    if isinstance(request, dict) and request.keys() == {"kind", "facts"} and request["kind"] == "facts":
+    if isinstance(request, dict) and request.keys() == {"kind", "model", "facts"} \
+            and request["kind"] == "facts" and request["model"] == model:
         return classify(cli, model, request["facts"])
     if isinstance(request, dict) and request.keys() == {"kind", "model", "bundle"} \
             and request["kind"] == "triage" and request["model"] == model:

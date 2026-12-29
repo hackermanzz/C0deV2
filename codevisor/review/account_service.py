@@ -1,5 +1,6 @@
 """Docker-only CLI sign-in. Web controls login, the broker sees only the existing model sockets."""
 
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 import json
 import os
@@ -24,9 +25,8 @@ MODELS = "/run/account-models"
 LOGIN_SECONDS = 600
 COMMANDS = {"codex": ["codex", "login", "--device-auth"],
             "claude": ["claude", "auth", "login", "--claudeai"]}
-MODEL_IDS = {"codex": connect_codex.DEFAULT_MODEL, "claude_code": connect_claude.DEFAULT_MODEL,
-             "claude_code_opus": connect_claude.OPUS_MODEL}
-FAILURES = (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError)
+MODEL_REFRESH_SECONDS = 3600
+FAILURES = (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration, RecursionError, subprocess.SubprocessError)
 
 
 def prompt_for(account, output):
@@ -49,11 +49,46 @@ class Account:
         self.marker = Path(home) / (".studio-" + name)
         self.lock = threading.RLock()
         self.state = "off"
+        self.models = []
         self.attempt = self.owner = self.prompt = self.proc = None
 
     def signed_in(self):
         check = connect_codex.chatgpt_login if self.name == "codex" else connect_claude.claude_login
         return check(self.name)
+
+    def load_models(self):
+        """Return the models this account can use, and what is known about the access to each Claude model."""
+        if self.name == "codex":
+            return connect_codex.list_models(self.name), {}
+        # Each model is checked once per connection, because a check uses a little of the plan.
+        try:
+            access = json.loads(self.marker.read_text())
+        except (OSError, ValueError):
+            access = {}
+        listed = connect_claude.list_models(self.name)
+        unknown = [item["id"] for item in listed if item["id"] not in access]
+        with ThreadPoolExecutor(3) as pool:
+            results = pool.map(lambda model: connect_claude.check_access(self.name, model), unknown)
+            access.update({model: usable for model, usable in zip(unknown, results) if usable is not None})
+        return [item for item in listed if access.get(item["id"], True)], access
+
+    def save_models(self, models, access):
+        """Call with the lock held."""
+        self.marker.touch(mode=0o600)
+        self.marker.write_text(json.dumps(access))
+        self.models = models
+
+    def refresh_models(self):
+        """Find models that were added or removed while the account stays connected. A failure keeps the list."""
+        if self.state != "on":
+            return
+        try:
+            models, access = self.load_models()
+            with self.lock:
+                if models and self.state == "on":
+                    self.save_models(models, access)
+        except FAILURES:
+            pass
 
     def snapshot(self, owner):
         with self.lock:
@@ -95,22 +130,27 @@ class Account:
             return True
 
     def login(self, attempt, interactive):
-        success = False
+        state = "signed_out"
+        models, access = [], {}
         try:
             success = self.signed_in()
             if not success and interactive and self.run_login(attempt):
                 success = self.signed_in()
+            if success:
+                state = "no_models"
+                models, access = self.load_models()
         except FAILURES:
-            success = False
+            pass
         with self.lock:
             if attempt != self.attempt:
                 return
-            if success:
+            if models:
                 try:
-                    self.marker.touch(mode=0o600)
+                    self.save_models(models, access)
+                    state = "on"
                 except OSError:
-                    success = False
-            self.state = "on" if success else "signed_out"
+                    pass
+            self.state = state
             self.attempt = self.owner = self.prompt = self.proc = None
 
     def run_login(self, attempt):
@@ -152,23 +192,22 @@ class ModelSocket(ThreadingUnixStreamServer):
 
     def __init__(self, account, provider, path):
         self.account = account
-        self.model_id = MODEL_IDS[provider]
         self.serial = threading.Lock()
         link = codex_link if provider == "codex" else claude_link
         super().__init__(path, link.LinkHandler)
 
     @property
-    def model(self):
-        return self.model_id if self.account.state == "on" else None
+    def models(self):
+        return self.account.models if self.account.state == "on" else []
 
     def exchange(self, request, *limits):
         with self.serial:
-            if not self.model:
+            if not self.models:
                 raise ValueError("Disconnected")
             try:
                 if self.account.name == "codex":
-                    return connect_codex.classify("codex", self.model_id, request)
-                return connect_claude.handle("claude", self.model_id, request)
+                    return connect_codex.classify("codex", request["model"], request["facts"])
+                return connect_claude.handle("claude", request["model"], request)
             except FAILURES:
                 if not self.account.signed_in():
                     with self.account.lock:
@@ -210,6 +249,13 @@ class Control(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def refresh_forever(accounts):
+    while True:
+        time.sleep(MODEL_REFRESH_SECONDS)
+        for account in accounts:
+            account.refresh_models()
+
+
 def main():
     os.umask(0o077)
     accounts = {name: Account(name, Path.home()) for name in ACCOUNTS}
@@ -221,6 +267,7 @@ def main():
             threading.Thread(target=link.serve_forever, daemon=True).start()
         if account.marker.is_file():
             account.action(None, "restore", {})
+    threading.Thread(target=refresh_forever, args=(list(accounts.values()),), daemon=True).start()
     Path(CONTROL).unlink(missing_ok=True)
     with ThreadingUnixStreamServer(CONTROL, Control) as server:
         server.accounts = accounts

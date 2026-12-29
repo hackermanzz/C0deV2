@@ -83,30 +83,33 @@ Runtime data is not in Git: `uploads/user_upload/` (revisions), `confirmations/`
 
 Requirements: Docker Desktop or Docker Engine with Compose v2. The `accounts` service needs Linux amd64.
 
-1. Set a stable secret key of at least 32 random characters. Keep it outside the checkout and use the same value at each restart.
-
-   ```powershell
-   $env:CODEVISOR_SECRET_KEY = "<random value, 32 characters or more>"
-   ```
-
-2. Build and start the stack.
+1. Build and start the stack.
 
    ```sh
    docker compose up -d --build --wait
    ```
 
-3. Open <http://127.0.0.1:6969/>. Choose **Open sample** or **New review**, then upload a PHP file or a ZIP archive.
+2. Open <http://127.0.0.1:6969/>. Choose **Open sample** or **New review**, then upload a PHP file or a ZIP archive.
 
 Settings:
 
 | Variable | Default | Effect |
 |---|---|---|
 | `CODEVISOR_PORT` | `6969` | Host port of the web service |
+| `CODEVISOR_SECRET_KEY` | Made at the first start | Session key, 32 characters or more. The `web-state` volume keeps the last key |
 | `CODEVISOR_GRAPH_RENDERER` | `dotgraph` | Set `python_viz` for interactive graphs |
 | `STORAGE_OWNER_LIMIT_BYTES` | 1 GiB | Storage quota for each owner |
 | `STORAGE_TOTAL_LIMIT_BYTES` | 8 GiB | Storage quota for all owners |
 
-Named volumes keep revisions, queue state and account sign-ins when services restart. To remove old, abandoned revisions:
+### Saved projects
+
+- Projects stay available after you close the browser, restart Docker or run `docker compose down`.
+- Use the same browser and the same address. `localhost` and `127.0.0.1` have separate sessions.
+- The session cookie is valid for one year. Each page renews it.
+- To delete projects, choose **Delete** or **Delete all projects** on the Projects page.
+- These actions also remove access to the projects: clear the browser cookies, or run `docker compose down --volumes`.
+
+Named volumes keep revisions, the session key, queue state and account sign-ins. To remove old, abandoned revisions:
 
 ```sh
 docker compose run --rm cleanup --limit 100 --min-age-seconds 3600
@@ -120,7 +123,9 @@ docker compose run --rm cleanup --limit 100 --min-age-seconds 3600
 2. Choose **Connect** next to the provider.
    - **ChatGPT (Codex):** enter the displayed device code on the OpenAI page. You may need to enable [device code login](https://developers.openai.com/codex/auth/#login-on-headless-devices) for your workspace.
    - **Claude Code:** follow the Claude link. If Claude shows a one-time code, paste it into the panel and choose **Finish sign-in**.
-3. Select the model on the upload form.
+3. Select the model on the upload form. The list shows each model that your subscription can use.
+
+Connecting Claude sends one short request for each listed model, to find the models in your plan. If your plan changes, choose **Disconnect** and then **Connect**.
 
 Data boundary:
 

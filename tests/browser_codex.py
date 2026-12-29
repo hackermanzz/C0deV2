@@ -21,10 +21,11 @@ def verify(browser, base, screenshots):
                 page.get_by_role("link", name="Resubmit", exact=True).click()
             picker = page.locator("#studio-model")
             assert picker.input_value() in ("local", "off")
-            expect(picker.locator('option[value="codex"]')).to_be_enabled()
-            picker.select_option("codex")
-            option = picker.locator("option:checked").inner_text().strip()
-            assert "Codex (ChatGPT)" in option and "API key" not in page.locator("body").inner_text()
+            choice = picker.locator('optgroup[data-provider="codex"] option').first
+            expect(choice).to_be_enabled()
+            picker.select_option(choice.get_attribute("value"))
+            option = "Codex (ChatGPT) · " + picker.input_value().partition(":")[2]
+            assert "API key" not in page.locator("body").inner_text()
             page.locator("#project-file").set_input_files({
                 "name": "Caption.php", "mimeType": "text/plain",
                 "buffer": b"<?php\n$caption = $_SERVER['HTTP_X_CAPTION'];\n",

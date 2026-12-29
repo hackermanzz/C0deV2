@@ -4,12 +4,18 @@ import os
 from unittest import TestCase
 from unittest.mock import patch
 
+from lxml import html
+
 from codevisor.web import app as flask_app
 
 
 def options(**models):
-    ids = ("local", "off", "codex", "claude", "claude_code", "claude_code_opus")
-    return [{"id": key, "label": key, "model": models.get(key)} for key in ids]
+    """Review choices; each keyword is a provider with its connected model names."""
+    choices = []
+    for key in ("local", "off", "codex", "claude", "claude_code"):
+        choices += [{"id": f"{key}:{model}", "label": model.title(), "model": model} for model in models.get(key, ())] \
+            or [{"id": key, "label": key, "model": None}]
+    return choices
 
 
 READY = {"codex": {"state": "off"}, "claude": {"state": "signing_in"}}
@@ -27,8 +33,8 @@ class ConnectPanelTests(TestCase):
 
     def page(self):
         with flask_app.app.test_client() as client:
-            html = client.get("/").get_data(as_text=True)
-        return html[html.index('id="connect-accounts"'):html.index("connect_panel.js")]
+            text = client.get("/").get_data(as_text=True)
+        return text[text.index('id="connect-accounts"'):text.index("connect_panel.js")]
 
     def token(self, client):
         client.get("/")
@@ -53,22 +59,32 @@ class ConnectPanelTests(TestCase):
         self.assertNotIn("data-connect-action disabled", section)
         self.assertIn(">Connect</button>", section)
 
-    def test_connected_models_are_listed_with_disconnect(self):
+    def test_connected_account_shows_its_model_count_with_disconnect(self):
         self.report.return_value = READY
-        self.provider_options.return_value = options(claude_code="claude-sonnet-5-5", claude_code_opus="claude-opus-5-5")
+        self.provider_options.return_value = options(claude_code=("claude-a", "claude-b"), codex=("gpt-a",))
         section = self.page()
-        self.assertIn("Connected · claude-sonnet-5-5, claude-opus-5-5", section)
+        self.assertIn("Connected · 2 models<", section)
+        self.assertIn("Connected · 1 model<", section)
         self.assertIn(">Disconnect</button>", section)
 
     def test_status_reports_states_and_models(self):
         self.report.return_value = READY
-        self.provider_options.return_value = options(codex="gpt-test")
+        self.provider_options.return_value = options(codex=("gpt-test",))
         with flask_app.app.test_client() as client:
             data = client.get("/connect/status").get_json()
         self.assertEqual(data, {"connector": True, "managed": True, "accounts": {
-            "codex": {"state": "off", "models": ["gpt-test"], "providers": {"codex": "gpt-test"}},
-            "claude": {"state": "signing_in", "models": [],
-                       "providers": {"claude_code": None, "claude_code_opus": None}}}})
+            "codex": {"state": "off", "providers": {
+                "codex": [{"id": "codex:gpt-test", "label": "Gpt-Test", "model": "gpt-test"}]}},
+            "claude": {"state": "signing_in", "providers": {"claude_code": []}}}})
+
+    def test_picker_lists_every_model_of_each_account(self):
+        self.provider_options.return_value = options(codex=("gpt-a", "gpt-b"), claude_code=("claude-a", "claude-b"))
+        with flask_app.app.test_client() as client:
+            page = html.fromstring(client.get("/").data)
+        groups = {group.get("data-provider"): [option.get("value") for option in group.findall("option")]
+                  for group in page.xpath("//select[@name='review_provider']/optgroup")}
+        self.assertEqual(groups, {"codex": ["codex:gpt-a", "codex:gpt-b"],
+                                  "claude_code": ["claude_code:claude-a", "claude_code:claude-b"]})
 
     def test_connect_needs_the_page_request_token(self):
         with flask_app.app.test_client() as client:
@@ -100,8 +116,8 @@ class ConnectPanelTests(TestCase):
 
     def test_model_picker_points_to_connect_panel_instead_of_commands(self):
         with flask_app.app.test_client() as client:
-            html = client.get("/").get_data(as_text=True)
-        picker = html[html.index('class="upload-review-choice"'):html.index('id="connect-accounts"')]
+            text = client.get("/").get_data(as_text=True)
+        picker = text[text.index('class="upload-review-choice"'):text.index('id="connect-accounts"')]
         self.assertIn("#connect-accounts", picker)
         for command in ("codex login status", "claude auth login", "Connect-Claude", "connect_claude.py"):
             self.assertNotIn(command, picker)

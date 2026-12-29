@@ -1,7 +1,10 @@
 """Headless vulnerability scan for a PHP file, directory or ZIP archive.
 
     python scan.py <target> [--format text|json|sarif] [--output FILE]
-                   [--fail-on high|medium|low|none] [--max-findings N]
+                   [--fail-on high|medium|low|none] [--max-findings N] [--standalone]
+
+``--standalone`` says that the target is a standalone PHP application. The scan then also reports stored
+cross-site scripting.
 
 Static analysis only: PHP and VLD are never run. Exit status is 1 when a finding
 reaches ``--fail-on``, 2 for input errors and 0 otherwise.
@@ -15,7 +18,10 @@ import tempfile
 from pathlib import Path
 
 from codevisor.pipeline.archive_intake import ArchiveIntakeError, MAX_MEMBER_BYTES, MAX_TOTAL_BYTES, extract_php_archive
+from codevisor.analysis.project_type import detect_project
+from codevisor.analysis.stored_values import table_columns
 from codevisor.analysis.vuln_scan import SEVERITIES, TOOL_VERSION, run_scan, to_sarif
+from codevisor.sandbox.confirm_plugin import read_members
 
 RANK = {"high": 3, "medium": 2, "low": 1}
 
@@ -70,6 +76,30 @@ def load_sources(target):
     return [(target.name, target.read_bytes())]
 
 
+def standalone_tables(target, sources):
+    """The tables of the application's SQL file, chosen in the same way as at an upload.
+
+    ``sources`` is the result of ``load_sources``. A single PHP file has no SQL file.
+    """
+    target = Path(target)
+    members = dict(sources)
+    if target.is_dir():
+        for current, _, names in os.walk(target, followlinks=False):
+            for name in names:
+                path = Path(current) / name
+                if name.lower().endswith(".sql") and not path.is_symlink() and path.is_file() \
+                        and path.stat().st_size <= MAX_MEMBER_BYTES:
+                    members[path.relative_to(target).as_posix()] = path.read_bytes()
+    elif target.suffix.lower() == ".zip":
+        try:
+            found = read_members(target.read_bytes(), wanted=lambda name: name.lower().endswith(".sql"))
+        except ValueError as error:
+            raise ScanInputError(f"SQL files could not be read: {error}") from error
+        members.update({name: data for name, data in found.items() if data is not None})
+    sql_file = detect_project(members, target.name, standalone=True)["app"]["sql"]["file"]
+    return table_columns(members[sql_file].decode("utf-8", "replace")) if sql_file else {}
+
+
 def render_text(report):
     lines = []
     for item in report["findings"]:
@@ -99,6 +129,7 @@ def main(argv=None):
     parser.add_argument("--output", type=Path)
     parser.add_argument("--fail-on", choices=(*SEVERITIES, "none"), default="high")
     parser.add_argument("--max-findings", type=int, default=2000)
+    parser.add_argument("--standalone", action="store_true")
     try:
         args = parser.parse_args(argv)
     except SystemExit as exit_:
@@ -108,10 +139,11 @@ def main(argv=None):
         return 2
     try:
         sources = load_sources(args.target)
+        tables = standalone_tables(args.target, sources) if args.standalone else None
     except (ScanInputError, OSError) as error:
         print(f"scan: {error}", file=sys.stderr)
         return 2
-    report = run_scan(sources, max_findings=args.max_findings)
+    report = run_scan(sources, max_findings=args.max_findings, tables=tables)
     if args.format == "json":
         output = json.dumps(report, indent=2) + "\n"
     elif args.format == "sarif":

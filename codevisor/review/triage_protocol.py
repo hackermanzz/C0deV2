@@ -10,6 +10,9 @@ import json
 import re
 import unicodedata
 
+# Model names of every provider. `[1m]` marks a long-context variant of a Claude model.
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?:\[1m\])?")
+
 TRIAGE_MAX_BUNDLE = 4 * 1024 * 1024
 TRIAGE_MAX_REQUEST = int(4.5 * 1024 * 1024)
 TRIAGE_MAX_RESPONSE = 32 * 1024
@@ -51,6 +54,8 @@ TRIAGE_SYSTEM = (
     "the value, input validation, guards and early exits (die, exit, return, wp_die), capability and nonce "
     "checks, whether the entry points reach this code, whether the source really is attacker-controlled, "
     "and whether the sink is used in a dangerous way. Stay within the tool budget of %d calls. "
+    "A finding with a stored field saves the value in one request and prints it in another. "
+    "Check that the page prints rows that an attacker can write, and who sees them. "
     "Prefer needs_human when the evidence is incomplete or you are unsure; never guess. "
     "Cite exact files and line numbers as evidence. Answer only with the requested JSON object. "
 ) % TOOL_BUDGET + WRITING_STYLE
@@ -231,7 +236,7 @@ def check_envelope(result, key, kind):
     """Validate the envelope around a model reply; the caller validates ``result[key]``."""
     if not isinstance(result, dict) or set(result) != {key, "model", "duration_ms", "tool_calls"}:
         raise ValueError(f"Malformed {kind} result")
-    if not isinstance(result["model"], str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", result["model"]):
+    if not isinstance(result["model"], str) or not MODEL_ID.fullmatch(result["model"]):
         raise ValueError("Malformed model id")
     for name in ("duration_ms", "tool_calls"):
         value = result[name]

@@ -76,6 +76,27 @@ def effective_type(record):
     return record["detected"]["type"] if record["choice"] == "automatic" else record["choice"]
 
 
+def declared_tables(folder):
+    """The tables of the SQL file of a standalone application (also none), or None for another type of project.
+
+    It is the file that the owner chose, or else the file that the detection found.
+    """
+    record = read_record(folder)
+    if record is None or effective_type(record) != "standalone":
+        return None
+    from codevisor.analysis.stored_values import table_columns
+    try:
+        sql = record["app"]["sql"]
+        chosen = record["settings"].get("sql_file", sql["file"] if sql["state"] == "found" else None)
+        data, name, _ = _retained_upload(Path(folder))
+        if not chosen or name.lower().endswith(".php"):
+            return {}
+        return table_columns(read_members(data, wanted=lambda path: path == chosen)[chosen].decode("utf-8", "replace"))
+    except Exception as error:  # without the tables, the scan only does not know the column types
+        log.warning("Could not read the tables of the SQL file (%s)", type(error).__name__)
+        return {}
+
+
 def _wanted(name):
     lower = name.lower()
     return lower.endswith(MEMBER_SUFFIXES) or lower.rsplit("/", 1)[-1] == "style.css"

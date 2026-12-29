@@ -94,8 +94,9 @@ if (uploadForm) initUpload(uploadForm);
 
 for (const form of document.querySelectorAll("form.remove")) {
     form.addEventListener("submit", event => {
-        const name = form.querySelector("button").dataset.name;
-        if (!confirm("Delete " + name + " and its saved notes? This cannot be undone.")) event.preventDefault();
+        const data = form.querySelector("button").dataset;
+        const question = data.confirm || "Delete " + data.name + " and its saved notes? This cannot be undone.";
+        if (!confirm(question)) event.preventDefault();
     });
 }
 

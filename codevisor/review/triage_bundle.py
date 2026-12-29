@@ -163,6 +163,8 @@ class _Builder:
         source = finding.get("source") or {}
         if source.get("path") and source.get("span"):
             add(self.unit_at(source["path"], source["span"]))
+        for point in _stored_places(finding):
+            add(self.unit_at(point["path"], point["span"]))
         for step in finding.get("steps") or []:
             add(self.unit_at(step.get("path"), step.get("span")))
         for entry in entries:
@@ -380,8 +382,7 @@ class _Builder:
         for step in finding.get("steps") or []:
             span = step.get("span") or {}
             add(step.get("path"), span.get("start_line"), min(span.get("end_line") or 0, (span.get("start_line") or 0) + 6) or None)
-        for key in ("source", "sink"):
-            item = finding.get(key) or {}
+        for item in (finding.get("source") or {}, finding.get("sink") or {}, *_stored_places(finding)):
             span = item.get("span") or {}
             add(item.get("path"), span.get("start_line"), span.get("end_line"))
         scope = finding.get("scope") or {}
@@ -430,6 +431,12 @@ class _Builder:
         return None, 0
 
 
+def _stored_places(finding: dict) -> tuple:
+    """A stored finding's database calls: the first write and the read. Empty for other findings."""
+    stored = finding.get("stored")
+    return (stored["writes"][0], stored["read"]) if stored else ()
+
+
 def build_bundle(folder, findings_report: dict, finding_id: str) -> dict:
     return _bundle(folder, findings_report, finding_id, None)
 
@@ -457,13 +464,20 @@ def _bundle(folder, findings_report: dict, finding_id: str, shared) -> dict:
     # entries relevant to this finding
     reached = (finding.get("reachability") or {}).get("entries", [])
     wanted = {item["id"] for item in reached}
-    assumed = {item["id"] for item in reached if item.get("assumed")}
     if finding.get("entry_id"):
         wanted.add(finding["entry_id"])
     pool = builder.entries_report["entries"]
     if not wanted and finding.get("scope"):
         matched, _ = ep._entries_for_scope([e for e in pool if e.get("reach")], finding["scope"])
         wanted = {e["id"] for e in matched}
+    # A stored finding also needs the entries of the page that prints the value.
+    stored = finding.get("stored")
+    if stored:
+        output = (stored.get("output_reachability") or {}).get("entries", [])
+        wanted |= {item["id"] for item in output}
+        reached = [*reached, *output]
+    assumed = ({item["id"] for item in reached if item.get("assumed")}
+               - {item["id"] for item in reached if not item.get("assumed")})
     entries = []
     for entry in pool:
         if entry["id"] in wanted:
@@ -471,7 +485,7 @@ def _bundle(folder, findings_report: dict, finding_id: str, shared) -> dict:
             if entry["id"] in assumed:
                 item["assumed"] = True
             entries.append(item)
-    entries = entries[:8]
+    entries = entries[:16 if stored else 8]
 
     units, scope_unit = builder.select_units(entries)
     if scope_unit is None:
@@ -484,10 +498,16 @@ def _bundle(folder, findings_report: dict, finding_id: str, shared) -> dict:
     if scope_unit is not None and sink.get("span"):
         guards.extend(builder.guards_for(scope_unit, sink["span"]["start_byte"]))
     source = finding.get("source") or {}
-    if source.get("path") and source.get("span"):
-        source_unit = builder.unit_at(source["path"], source["span"])
-        if source_unit is not None and source_unit != scope_unit:
-            guards.extend(builder.guards_for(source_unit, source["span"]["start_byte"]))
+    # Guards before the source and, for a stored finding, before its database calls. The last place of a unit
+    # covers the earlier ones.
+    before: dict = {}
+    for point in (source, *_stored_places(finding)):
+        if point.get("path") and point.get("span"):
+            unit = builder.unit_at(point["path"], point["span"])
+            if unit is not None and unit != scope_unit:
+                before[unit] = max(before.get(unit, 0), point["span"]["start_byte"])
+    for unit, ref_byte in before.items():
+        guards.extend(builder.guards_for(unit, ref_byte))
     guards.sort(key=lambda g: (g["path"], g["line"], g["text"], g["scope"]))
 
     scope_key = builder.keys.get(scope_unit) if scope_unit is not None else None

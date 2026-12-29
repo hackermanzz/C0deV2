@@ -2,8 +2,9 @@ import time
 import unittest
 from unittest.mock import patch
 
-from codevisor.analysis import sql_statements as ss
-from codevisor.analysis.sql_statements import collect_statements, prepare
+from codevisor.analysis import sql_statements as ss, stored_values
+from codevisor.analysis.entry_points import _Project
+from codevisor.analysis.sql_statements import collect_statements, prepare, statement_reader
 
 HOLE = ss.HOLE
 
@@ -153,6 +154,38 @@ mysqli_query($con, "SELECT /*!50000 a */ FROM t " . $x);""")
     def test_unclosed_text(self):
         for text in ("SELECT a FROM t WHERE b='" + HOLE, "SELECT `a", "SELECT (((", "SELECT a FROM t WHERE b=:"):
             prepare(text)  # must not raise
+
+class ReaderTests(unittest.TestCase):
+    CODE = """<?php
+function run($q) { global $c; return mysqli_query($c, $q); }
+$pdo->prepare("UPDATE t SET a=:a, b=? WHERE c='$c'");
+echo "x";
+run("SELECT 1");
+if (false) { mysqli_query($c, "SELECT 2"); }
+"""
+
+    def read(self, at, **options):
+        project = _Project([("p.php", self.CODE.encode())])
+        return statement_reader(project, **options)("p.php", self.CODE.index(at))
+
+    def test_raw_texts_keep_holes_and_placeholders(self):
+        self.assertIs(stored_values.HOLE, HOLE)
+        whole = "UPDATE t SET a=:a, b=? WHERE c='%s'" % HOLE
+        self.assertEqual(self.read("$pdo->", raw=True), [whole])
+        self.assertEqual(self.read("run(\"", raw=True), ["SELECT 1"])
+        self.assertEqual(self.read('mysqli_query($c, "', raw=True), [])
+        self.assertIsNone(self.read("echo", raw=True))
+        self.assertIsNone(self.read("mysqli_query($c, $q", raw=True))
+
+    def test_the_end_names_one_of_the_calls_with_the_same_start(self):
+        code = "<?php Db::get()->query('SELECT 1');"
+        read = statement_reader(_Project([("p.php", code.encode())]), raw=True)
+        start = code.index("Db")
+        self.assertEqual(read("p.php", start, code.index(";")), ["SELECT 1"])
+        self.assertIsNone(read("p.php", start, code.index("->")))
+
+    def test_parts_without_raw(self):
+        self.assertEqual(self.read("$pdo->"), (3, [["UPDATE t SET a=", ", b=", " WHERE c='", "'"]]))
 
 
 if __name__ == "__main__":

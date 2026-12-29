@@ -5,6 +5,7 @@
 import re
 import time
 import secrets
+from datetime import timedelta
 from hashlib import sha256
 from hmac import digest
 from pathlib import Path, PurePosixPath
@@ -40,6 +41,10 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 app.config["REDIS_URL"] = REDIS_URL
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+# The cookie holds the owner ID, the only link from this browser to its saved revisions. Each page renews it.
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=365)
+# Status polls must not send the cookie again: a late reply could replace a newer session.
+app.config["SESSION_REFRESH_EACH_REQUEST"] = False
 app.config["ISOLATED_WORKER"] = os.environ.get("CODEVISOR_ISOLATED_WORKER") == "1"
 LOOPBACK_HOSTS = ["127.0.0.1", "localhost"]
 if app.config["ISOLATED_WORKER"]:
@@ -89,7 +94,7 @@ from codevisor.analysis.input_inventory import HANDLING_LABELS
 from codevisor.review.automatic_review import MAX_INPUTS, account_request, provider_options
 from codevisor.review.connector_protocol import (ACCOUNT_PROVIDERS, ACCOUNTS as CONNECT_ACCOUNTS,
                                 OPERATIONS as CONNECT_OPERATIONS, valid_return_code)
-from codevisor.review.review_protocol import CATEGORIES as INPUT_CATEGORIES, CLAUDE_CODE_PROVIDERS, PROVIDERS
+from codevisor.review.review_protocol import CATEGORIES as INPUT_CATEGORIES, CLAUDE_CODE_PROVIDER, CLAUDE_CODE_PROVIDERS, PROVIDERS
 from codevisor.analysis.review_model import compare_reviews, slice_scope
 from codevisor.pipeline.revision_store import (
     FINDING_EVIDENCE_NAME, NOTEBOOK_NAME, ReviewNoteConflict, ReviewNoteLimitExceeded, RevisionError, RevisionStore, StorageLimitExceeded,
@@ -154,9 +159,18 @@ def owns_project(name):
     return project_directory(name) is not None
 
 
+def session_owner():
+    """The owner ID of this browser. A new ID starts a session that outlives the browser window."""
+    if not session.get("owner"):
+        session["owner"] = secrets.token_hex(32)
+        session.permanent = True
+    return session["owner"]
+
+
 @app.template_global()
 def request_token():
-    session.setdefault("owner", secrets.token_hex(32))
+    session_owner()
+    session.permanent = True
     return session.setdefault("request_token", secrets.token_hex(32))
 
 
@@ -209,7 +223,7 @@ def index():
 
 @app.get("/classic")
 def classic_home():
-    session.setdefault("owner", secrets.token_hex(32))
+    session_owner()
     return render_template("index.html", uploaded_files=visible_projects(), show_html=False)
 
 
@@ -299,19 +313,28 @@ def claude_availability():
     return provider_availability("claude_code")
 
 
-@app.get("/review-models/claude_code_opus")
-def claude_opus_availability():
-    return provider_availability("claude_code_opus")
+def choice_provider(option):
+    """The provider of a review choice, whose id is `provider` or `provider:model`."""
+    return option["id"].partition(":")[0]
+
+
+def provider_models(provider):
+    return [option for option in review_providers() if choice_provider(option) == provider and option["model"]]
 
 
 def provider_availability(provider):
-    model = next((option["model"] for option in review_providers() if option["id"] == provider), None)
-    return {"model": model, "retry": bool(os.getenv("CODEVISOR_CLOUD_SOCKET"))}
+    return {"models": provider_models(provider), "retry": bool(os.getenv("CODEVISOR_CLOUD_SOCKET"))}
+
+
+@app.template_global()
+def review_groups():
+    """The choices of the model picker, one group for each provider."""
+    return [{"provider": provider, "label": PROVIDERS[provider], "models": provider_models(provider)}
+            for provider in dict.fromkeys(choice_provider(option) for option in review_providers())]
 
 
 def account_owner():
-    request_token()
-    return sha256(session["owner"].encode()).hexdigest()
+    return sha256(session_owner().encode()).hexdigest()
 
 
 @app.template_global()
@@ -320,11 +343,9 @@ def connect_overview(snapshot=None):
     managed = bool(os.getenv("CODEVISOR_ACCOUNT_SOCKET"))
     if managed and snapshot is None:
         snapshot = account_request(account_owner())
-    models = {option["id"]: option["model"] for option in review_providers()}
     return {"connector": bool(snapshot), **({"managed": True} if managed else {}),
             "accounts": {account: {**(snapshot or {}).get(account, {"state": "off"}),
-                                   "models": [models[p] for p in ACCOUNT_PROVIDERS[account] if models.get(p)],
-                                   "providers": {p: models.get(p) for p in ACCOUNT_PROVIDERS[account]}}
+                                   "providers": {p: provider_models(p) for p in ACCOUNT_PROVIDERS[account]}}
                          for account in CONNECT_ACCOUNTS}}
 
 
@@ -362,14 +383,17 @@ def upload_file():
     extension = Path(filename).suffix.lower()
     if extension not in app.config["UPLOAD_EXTENSIONS"]:
         abort(400)
-    provider = request.form.get("review_provider")
+    choice = request.form.get("review_provider")
     render_mode = request.form.get("render_mode", "classic")
     if render_mode not in {"studio", "classic"}:
         return {"message": "Choose Studio or classic rendering."}, 422
-    if provider is not None and not any(option["id"] == provider and option["model"] for option in review_providers()):
-        return {"message": "Choose an available review model or static analysis only."}, 422
-    selected_model = next((option["model"] for option in review_providers() if option["id"] == provider), None) if provider else None
-    owner = session.setdefault("owner", secrets.token_hex(32))
+    provider = selected_model = None
+    if choice is not None:
+        selected = next((option for option in review_providers() if option["id"] == choice and option["model"]), None)
+        if selected is None:
+            return {"message": "Choose an available review model or static analysis only."}, 422
+        provider, selected_model = choice_provider(selected), selected["model"]
+    owner = session_owner()
     size = upload.stream.seek(0, os.SEEK_END)
     upload.stream.seek(0)
     if size < 100 * 1024:
@@ -1068,15 +1092,9 @@ def studio_summary(filename):
     if report is None or report.get("state") != "ready":
         abort(409, description="This revision has no usable findings. Run review for this revision first.")
     refuse_during_validator_review(filename)
-    connected = claude_connected()
-    if not connected:
-        abort(409, description="Claude is not connected. Connect Claude Code on the host first.")
-    provider = request.form.get("provider") or connected[0]["id"]
-    chosen = next((item for item in connected if item["id"] == provider), None)
-    if chosen is None:
-        abort(409, description="That Claude model is not connected.")
+    provider, model = chosen_claude_model()
     try:
-        queued = enqueue_summary(folder, session["owner"], provider, chosen["model"], queue=low)
+        queued = enqueue_summary(folder, session["owner"], provider, model, queue=low)
     except RedisError:
         abort(503, description="Could not confirm that the summary was queued.")
     if not queued:
@@ -1092,14 +1110,7 @@ def studio_triage(filename):
     if report is None or report.get("state") != "ready":
         abort(409, description="This revision has no usable findings. Run review for this revision first.")
     refuse_during_validator_review(filename)
-    connected = claude_connected()
-    if not connected:
-        abort(409, description="Claude is not connected. Connect Claude Code on the host first.")
-    provider = request.form.get("provider") or connected[0]["id"]
-    chosen = next((item for item in connected if item["id"] == provider), None)
-    if chosen is None:
-        abort(409, description="That Claude model is not connected.")
-    model = chosen["model"]
+    provider, model = chosen_claude_model()
     scope = request.form.get("scope", "top")
     ids, limit = None, TOP_LIMIT
     if scope == "finding":
@@ -1233,15 +1244,9 @@ def studio_validators_review(filename):
     report = validator_report(folder)
     ids = posted_function_ids(folder, report, saved_reviews(folder))
     refuse_while_busy(filename)
-    connected = claude_connected()
-    if not connected:
-        abort(409, description="Claude is not connected. Connect Claude Code on the host first.")
-    provider = request.form.get("provider") or connected[0]["id"]
-    chosen = next((item for item in connected if item["id"] == provider), None)
-    if chosen is None:
-        abort(409, description="That Claude model is not connected.")
+    provider, model = chosen_claude_model()
     try:
-        queued = enqueue_validator_review(folder, session["owner"], provider, chosen["model"], queue=low,
+        queued = enqueue_validator_review(folder, session["owner"], provider, model, queue=low,
                                           function_ids=ids)
     except RedisError:
         abort(503, description="Could not confirm that the validator review was queued.")
@@ -1338,7 +1343,7 @@ FINDING_ID = re.compile(r"^[A-Za-z0-9]{1,40}$")
 VALIDATOR_REQUEST_LIMIT = 20
 # Filters that apply to suppressed findings. AI review and sandbox filters describe only the listed findings.
 SUPPRESSED_FILTERS = ("class", "severity", "confidence", "exposure")
-FINDING_AT = re.compile(r"^(sink|source|s[0-9]{1,3}|e[0-9]{1,2})$")
+FINDING_AT = re.compile(r"^(sink|source|r|s[0-9]{1,3}|[eiw][0-9]{1,2})$")
 AI_GROUPS = {"real": "likely_true_positive", "human": "needs_human", "skip": "likely_false_positive",
              "untriaged": None}
 AI_ORDER = {"likely_true_positive": 0, "needs_human": 1, None: 2, "likely_false_positive": 3}
@@ -1420,8 +1425,20 @@ def confirm_view(record, active):
 
 
 def claude_connected():
-    """Connected Claude Code models, Sonnet first: [{'id', 'label', 'model'}]."""
-    return [option for option in review_providers() if option["id"] in CLAUDE_CODE_PROVIDERS and option["model"]]
+    """Models of the connected Claude account, Sonnet first: [{'id', 'label', 'model'}]."""
+    return provider_models(CLAUDE_CODE_PROVIDER)
+
+
+def chosen_claude_model():
+    """(provider, model) that the form names, or the first model if it names none."""
+    connected = claude_connected()
+    if not connected:
+        abort(409, description="Claude is not connected. Connect Claude Code on the host first.")
+    choice = request.form.get("provider") or connected[0]["id"]
+    chosen = next((item for item in connected if item["id"] == choice), None)
+    if chosen is None:
+        abort(409, description="That Claude model is not connected.")
+    return choice_provider(chosen), chosen["model"]
 
 
 def finding_matches(item, filters, triage=None, confirmation=None):
@@ -1482,6 +1499,16 @@ def selected_finding(report, folder=None, triage=None):
         return finding, evidence_span(folder, report, finding, triage, int(at[1:]))
     if at in {"sink", "source"}:
         point = finding[at]
+    elif at == "r" or at[0] in "wi":
+        # The places of a stored finding: the call that reads, and each write's database call and input.
+        stored = finding.get("stored")
+        if not stored or (at != "r" and int(at[1:]) >= len(stored["writes"])):
+            abort(404)
+        if at == "r":
+            point = stored["read"]
+        else:
+            write = stored["writes"][int(at[1:])]
+            point = write if at[0] == "w" else write["source"]
     else:
         number = int(at[1:])
         if number >= len(finding["steps"]):
@@ -1502,7 +1529,11 @@ def fix_sources(name):
 
 
 def check_finding_sources(folder, report, finding):
-    for path in {point["path"] for point in (finding["source"], finding["sink"], *finding["steps"])}:
+    points = [finding["source"], finding["sink"], *finding["steps"]]
+    stored = finding.get("stored")
+    if stored:
+        points += [stored["read"], *stored["writes"], *(write["source"] for write in stored["writes"])]
+    for path in {point["path"] for point in points}:
         verified_source_bytes(folder, path, report["sources"].get(path))
 
 
@@ -2479,6 +2510,14 @@ def delete_file(filename):
         abort(403)
     flash("File deleted successfully", "success")
     return redirect(url_for("view_files"))
+
+
+@app.post("/projects/delete-all")
+def delete_all_projects():
+    store = revision_store()
+    for name in visible_projects():
+        store.delete(name, session["owner"])
+    return redirect(url_for("index"))
 
 
 @app.route("/uploads/user_upload/<path:filename>")

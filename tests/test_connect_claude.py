@@ -95,6 +95,46 @@ def flag_values(args, name):
     return values
 
 
+def listing(*entries):
+    """`claude -p` stream output with the reply to an initialize request."""
+    reply = {"type": "control_response", "response": {"subtype": "success", "response": {"models": list(entries)}}}
+    return json.dumps({"type": "system"}) + "\n" + json.dumps(reply) + "\n"
+
+
+class ModelListTests(unittest.TestCase):
+    def test_list_has_each_model_once_with_sonnet_first(self):
+        fake = FakeClaude(self, output=listing(
+            {"value": "default", "resolvedModel": "claude-opus-9", "displayName": "Default (recommended)"},
+            {"value": "opus", "resolvedModel": "claude-opus-9", "displayName": "Opus 9"},
+            {"value": "sonnet", "resolvedModel": "claude-sonnet-9", "displayName": "Sonnet 9"},
+            {"value": "claude-haiku-8", "displayName": "Haiku 8"},
+            {"value": "cc-update-required-1", "displayName": "Opus 10 (disabled)", "disabled": True},
+            {"value": "--bad", "displayName": "Bad"}))
+        self.assertEqual(cc.list_models(fake.cli), [
+            {"id": "claude-sonnet-9", "label": "Sonnet 9"}, {"id": "claude-opus-9", "label": "Opus 9"},
+            {"id": "claude-haiku-8", "label": "Haiku 8"}])
+        call, = fake.calls()
+        self.assertEqual(json.loads(call["stdin"])["request"], {"subtype": "initialize"})  # no prompt, so no model request
+
+    def test_a_list_without_a_usable_model_is_an_error(self):
+        fake = FakeClaude(self, output=listing({"value": "x", "displayName": "X", "disabled": True}))
+        with self.assertRaises(ValueError):
+            cc.list_models(fake.cli)
+
+    def test_access_check_excludes_only_models_outside_the_plan(self):
+        fake = FakeClaude(self)
+        limit = "Mythos 5.2 requires usage credits. Switch to another model."
+        for output, expected in (({"is_error": False, "result": "ok"}, True),
+                                 ({"is_error": True, "api_error_status": 429, "result": limit}, False),
+                                 ({"is_error": True, "api_error_status": 404, "result": "not found"}, False),
+                                 ({"is_error": True, "api_error_status": 429, "result": "Usage limit reached"}, None),
+                                 ({"is_error": True, "api_error_status": 529, "result": "Overloaded"}, None),
+                                 ("not json", None)):
+            fake.set(output=output)
+            self.assertIs(cc.check_access(fake.cli, "claude-x"), expected, output)
+        self.assertEqual(flag(fake.calls()[0]["argv"], "--model"), "claude-x")
+
+
 class LoginAndEnvironmentTests(unittest.TestCase):
     def test_only_the_claude_ai_login_counts(self):
         fake = FakeClaude(self)
@@ -345,15 +385,13 @@ class SummaryTests(unittest.TestCase):
             cc.summarize(fake.cli, "m", DIGEST)
         self.assertEqual(len(fake.calls()), calls)
 
-    def test_dispatch_and_opus_channel(self):
+    def test_dispatch_checks_the_model(self):
         fake = FakeClaude(self, output=envelope(SUMMARY))
         result = cc.handle(fake.cli, "m", {"kind": "summary", "model": "m", "input": DIGEST})
         self.assertEqual(result["summary"], SUMMARY)
         for bad in ({"kind": "summary", "model": "other", "input": DIGEST}, {"kind": "summary", "model": "m"}):
             with self.assertRaises(ValueError):
                 cc.handle(fake.cli, "m", bad)
-        self.assertEqual(cc.OPUS_MODEL, "claude-opus-5-5")
-        self.assertEqual(cc.DEFAULT_MODEL, "claude-sonnet-5-5")
 
 
 CFINDING = {"id": FID, "class": "sqli", "rule": "sqli.wpdb", "title": "SQL injection",
@@ -431,8 +469,9 @@ class SpecTests(unittest.TestCase):
 class HandleTests(unittest.TestCase):
     def test_request_dispatch(self):
         fake = FakeClaude(self, output=envelope(REVIEWS))
-        self.assertEqual(cc.handle(fake.cli, "m", {"kind": "facts", "facts": FACTS}), REVIEWS)
+        self.assertEqual(cc.handle(fake.cli, "m", {"kind": "facts", "model": "m", "facts": FACTS}), REVIEWS)
         for bad in ("status", {"kind": "facts"}, {"kind": "triage", "model": "other", "bundle": BUNDLE},
+                    {"kind": "facts", "model": "other", "facts": FACTS}, {"kind": "facts", "facts": FACTS},
                     {"kind": "x", "facts": FACTS}, None):
             with self.assertRaises(ValueError):
                 cc.handle(fake.cli, "m", bad)

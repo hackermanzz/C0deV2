@@ -304,23 +304,26 @@ $h = getenv(...);
         with patch.dict("os.environ", {"CODEVISOR_CLOUD_SOCKET": "test.sock"}), \
                 patch("codevisor.web.app.provider_options", side_effect=[
                     [{"id": "off", "model": "Static"}, {"id": "codex", "model": None}],
-                    [{"id": "codex", "model": None}], [{"id": "codex", "model": "connected-model"}],
+                    [{"id": "codex", "model": None}], [{"id": "codex:connected-model", "model": "connected-model"}],
                 ]):
             self.assertIn(b'data-codex-status="/review-models/codex"', self.client.get("/").data)
             response = self.client.get("/review-models/codex")
-            self.assertEqual(response.json, {"model": None, "retry": True})
+            self.assertEqual(response.json, {"models": [], "retry": True})
             self.assertEqual(response.headers["Cache-Control"], "no-store")
-            self.assertEqual(self.client.get("/review-models/codex").json, {"model": "connected-model", "retry": True})
+            self.assertEqual(self.client.get("/review-models/codex").json, {
+                "models": [{"id": "codex:connected-model", "model": "connected-model"}], "retry": True})
 
     def test_upload_queues_the_selected_option_and_rejects_unavailable(self):
-        options = [{"id": "off", "model": "Static"}, {"id": "claude", "model": "claude-fixture"}]
+        options = [{"id": "off", "model": "Static"}, {"id": "codex", "model": None},
+                   {"id": "claude_code:claude-a", "model": "claude-a"}, {"id": "claude_code:claude-b", "model": "claude-b"}]
         headers = request_headers(self.client)
         with patch("codevisor.web.app.provider_options", return_value=options), patch("codevisor.web.app.high.enqueue_call") as enqueue:
             enqueue.return_value.get_id.return_value = "queued"
-            for provider, status in (("codex", 422), ("claude", 202)):
+            for provider, status in (("codex", 422), ("claude_code", 422), ("claude_code:other", 422), ("claude_code:claude-b", 202)):
                 response = self.client.post("/upload", data={
                     "file": (BytesIO(SOURCE), "input.php"), "review_provider": provider,
                 }, headers=headers)
                 self.assertEqual(response.status_code, status)
             enqueue.assert_called_once()
-            self.assertEqual(enqueue.call_args.kwargs["kwargs"]["review_provider"], "claude")
+            queued = enqueue.call_args.kwargs["kwargs"]
+            self.assertEqual((queued["review_provider"], queued["review_model"]), ("claude_code", "claude-b"))

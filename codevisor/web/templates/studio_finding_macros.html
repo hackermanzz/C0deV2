@@ -20,3 +20,14 @@ Suppressed because {% for entry in item.suppressed_by %}{{ entry.name }}(){% if 
 {%- set key = view.key if view else none -%}
 {%- if key %} <span class="ai-badge confirm-badge confirm-{{ key }}" data-confirm="{{ key }}" title="Dynamic confirmation in a disposable offline sandbox">{{ (view.schema or {}).label or confirm_labels[key] }}{% if key == 'confirmed' and view.access %}{{ view.access.suffix }}{% endif %}</span>{% endif -%}
 {%- endmacro %}
+{% macro access_chip(reach) -%}
+{%- if reach and reach.exposure == 'unauthenticated' %} <span class="chip warn">no login</span>
+{%- elif reach and reach.exposure == 'authenticated' %} <span class="chip">login needed</span>
+{%- elif reach and reach.exposure.startswith('possibly_') %} <span class="chip" title="The path from the entry point follows a guessed call target">{{ reach.exposure|replace('_', ' ') }}</span>
+{%- endif -%}
+{%- endmacro %}
+{% macro place_link(ident, at, point) -%}
+<a href="{{ url_for(link, view='source', finding=ident, at=at, **navigation) }}">{{ point.path }}:{{ point.span.start_line }}</a>
+{%- endmacro %}
+{% macro write_facts(ident, number, write) %}<dt>Written by</dt><dd>{{ place_link(ident, 'w' ~ number, write) }}{{ access_chip(write.reachability) }}</dd>
+    <dt>Input</dt><dd><a href="{{ url_for(link, view='source', finding=ident, at='i' ~ number, **navigation) }}"><code>{{ write.source.label }}</code></a></dd>{% endmacro %}

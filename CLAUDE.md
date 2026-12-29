@@ -18,13 +18,14 @@ The table below contains the categories, file paths and purpose to all files wit
 | Static analysis | `codevisor/analysis/explorer_index.py` | Read-only navigation index for a revision |
 | Static analysis | `codevisor/analysis/entry_points.py` | Web entry points, request guards, authorization findings, code of a plain page that runs only with a session, and reachability (proven paths, and assumed paths through ambiguous method calls) |
 | Static analysis | `codevisor/analysis/project_type.py` | Project type of an upload (plugin, standalone application, unsupported) with evidence; for an application also the database API, connection settings, SQL file, web root and URL folder |
-| Static analysis | `codevisor/analysis/sql_statements.py` | Collects the SQL statements of an application's database calls, with file and line, for the schema check; reads the statement of one database call for a page test |
+| Static analysis | `codevisor/analysis/sql_statements.py` | Collects the SQL statements of an application's database calls, with file and line, for the schema check; reads the statement of one database call for a page test and for stored XSS |
+| Static analysis | `codevisor/analysis/stored_values.py` | Reads from an SQL text which column a value is written to and which columns a `SELECT` returns; tables and column types of an SQL file (stored XSS) |
 | Static analysis | `codevisor/analysis/page_request.py` | Builds the HTTP request of a page test from a finding and the parsed code of a standalone application: fields, conditions, the SQL statement to look for, the login that it needs, manual steps |
-| Static analysis | `codevisor/analysis/page_conditions.py` | Conditions that lead to a place in a PHP page, also from included files and called functions; which of them need a session, and which session values a guest can get |
+| Static analysis | `codevisor/analysis/page_conditions.py` | Conditions that lead to a place in a PHP page, also from included files and called functions; which of them need a session, which session values a guest can get, and login checks that stop nobody on PHP 8 |
 | Static analysis | `codevisor/analysis/page_login.py` | Finds the registration and login steps of a standalone application for the session values that a page needs |
 | Static analysis | `codevisor/analysis/hook_values.py` | Constant evaluation of WordPress registration arguments |
 | Static analysis | `codevisor/analysis/content_exposure.py` | Protected post content returned by unauthenticated WordPress handlers |
-| Static analysis | `codevisor/analysis/taint_engine.py` | Source-level taint engine over the tree-sitter AST |
+| Static analysis | `codevisor/analysis/taint_engine.py` | Source-level taint engine over the tree-sitter AST; for a standalone application also from a database write to the page that prints the column |
 | Static analysis | `codevisor/analysis/vuln_rules.py` | Declarative vulnerability catalog for the taint engine |
 | Static analysis | `codevisor/analysis/vuln_scan.py` | Vulnerability scan entry point: taint, entry points, authorization, SARIF |
 | Static analysis | `codevisor/analysis/scan.py` | Headless scan CLI for a PHP file, directory or ZIP |
@@ -39,11 +40,11 @@ The table below contains the categories, file paths and purpose to all files wit
 | Pipeline | `codevisor/pipeline/explorer_artifacts.py` | Publishes the explorer index, input map, scan and model review for a revision |
 | Pipeline | `codevisor/pipeline/finding_evidence.py` | Owner QA observations and decisions for each finding |
 | Pipeline | `codevisor/pipeline/rendering.py`, `codevisor/pipeline/dotgraph.py`, `codevisor/pipeline/python_viz.py` | Graph renderer selection, Graphviz output and PyVis output |
-| Connector | `codevisor/review/account_service.py` | Compose `accounts` service: CLI sign-in and model sockets for Codex/Claude |
-| Connector | `codevisor/review/connect_codex.py`, `codevisor/review/connect_claude.py` | Codex and Claude Code CLI calls run by the `accounts` service |
+| Connector | `codevisor/review/account_service.py` | Compose `accounts` service: CLI sign-in, the list of models that each account can use, and model sockets for Codex/Claude |
+| Connector | `codevisor/review/connect_codex.py`, `codevisor/review/connect_claude.py` | Codex and Claude Code CLI calls run by the `accounts` service: model list, access check of a Claude model, reviews |
 | Connector | `codevisor/review/codex_link.py`, `codevisor/review/claude_link.py` | Socket clients from the broker to the account model sockets |
 | Connector | `codevisor/review/review_broker.py` | Broker HTTP: `/confirm/status`, `/confirm/run`, `/confirm/start`, `/confirm/close`, `/confirm/query-log`, `/confirm/state`, `/spec`, plus review, triage, summary and validator requests |
-| Connector | `codevisor/review/review_protocol.py` | Provider names and the tool-free model review protocol |
+| Connector | `codevisor/review/review_protocol.py` | Provider names, the format of a model list, and the tool-free model review protocol |
 | Connector | `codevisor/review/automatic_review.py` | Bounded model review of flow leads and input markers |
 | Connector | `codevisor/review/triage_protocol.py` | Per-finding triage contract: bundle, verdict schema, `TRIAGE_SYSTEM`; `WRITING_STYLE` (ASD-STE100 rule added to every model prompt that writes text for people) |
 | Connector | `codevisor/review/triage_bundle.py` | Per-finding evidence bundle for triage, and the bundle for one function review |
@@ -76,7 +77,7 @@ The table below contains the categories, file paths and purpose to all files wit
 | Studio | `codevisor/web/templates/studio_site.html` | Project type panel above the findings: type choice, connection settings, login steps, Start sandbox, Open site, Query log, End |
 | Studio | `codevisor/web/templates/studio_validators.html`, `codevisor/web/templates/studio_validator_macros.html` | "Reviewed functions" page with the function search, and the review card it shares with the finding panel |
 | Studio | `codevisor/web/templates/connect_accounts.html`, `codevisor/web/static/connect_panel.js` | Connect accounts panel |
-| Studio | `codevisor/web/static/` | Studio and classic CSS/JavaScript, palette and bundled `svg-pan-zoom` |
+| Studio | `codevisor/web/static/` | Studio and classic CSS/JavaScript, palette and bundled `svg-pan-zoom`; `model_picker.js` fills the model list of the upload form |
 | Containers | `Dockerfile` | Single-container development and test image (Flask, Redis, RQ, PHP, VLD, Graphviz) |
 | Containers | `docker/Dockerfile.prod` | Production stages: `web`, `worker`, `redis`, `accounts`, `review-broker`, `sandbox` |
 | Containers | `docker/Dockerfile.review-model` | Optional local `llama.cpp` model server |
@@ -87,7 +88,7 @@ The table below contains the categories, file paths and purpose to all files wit
 | Docs | `docs/taint-traces-lost-findings.md` | Reason for each finding that taint engine version 4 removed on the sample plugins |
 | Docs | `docs/taint-checks-lost-findings.md` | Reason for each finding that taint engine version 5 removed on the sample plugins |
 | Docs | `docs/prompts/taint-gaps.md` | Plan for the known gaps of the taint engine: milestones A (done), B (built, live review open) and C (built) |
-| Docs | `docs/prompts/standalone-sandbox.md` | Plan for dynamic tests of standalone PHP applications: milestones A to D (built), E (not built) with test requirements |
+| Docs | `docs/prompts/standalone-sandbox.md` | Plan for dynamic tests of standalone PHP applications: milestones A to D and part E0 (built), part E1 (not built) with test requirements |
 | Docs | `docs/CLASSIC_INTERFACE.md`, `docs/images/` | Illustrated guide to the classic interface |
 | Samples | `samples/php/` | Historical PHP samples (`examples/`, `test-files/`) |
 | Samples | `samples/wordpress-plugins/` | Public plugin archives with `PROVENANCE.md` |

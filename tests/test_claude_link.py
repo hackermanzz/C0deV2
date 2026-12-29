@@ -1,19 +1,19 @@
-"""Claude Code link and broker routes, through real Unix sockets with a fake host stream."""
+"""Claude Code link and broker routes, through real Unix sockets with a fake accounts service."""
 
 from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
 import socket
+from socketserver import ThreadingUnixStreamServer
 from tempfile import TemporaryDirectory
 from threading import Thread
-import time
 import unittest
 from unittest.mock import patch
 
 from codevisor.review import claude_link
 from codevisor.sandbox.confirm_protocol import SPEC_MAX_RESPONSE
-from codevisor.review.claude_link import ClaudeLink, send_request
+from codevisor.review.claude_link import LinkHandler, send_request
 from codevisor.review.review_broker import ReviewBroker, configured_providers
 from codevisor.review.summary_protocol import SUMMARY_MAX_RESPONSE, build_summary_input
 from codevisor.review.triage_protocol import TRIAGE_MAX_REQUEST, TRIAGE_MAX_RESPONSE
@@ -75,19 +75,30 @@ class UnixHTTP(HTTPConnection):
         self.sock.connect(self.path_)
 
 
+class ModelServer(ThreadingUnixStreamServer):
+    """Stands for the accounts service; tests replace `exchange`."""
+
+    daemon_threads = True
+
+    def __init__(self, address):
+        self.models = [{"id": MODEL, "label": "Test model"}]
+        super().__init__(address, LinkHandler)
+
+    def exchange(self, request, timeout, limit):
+        raise ValueError("Not replaced by the test")
+
+
 class Environment:
-    """A broker plus a Claude link whose host side is replaced by `link.exchange` patches."""
+    """A broker plus a Claude link whose account side is replaced by `link.exchange` patches."""
 
     def __init__(self, test):
         folder = TemporaryDirectory()
         test.addCleanup(folder.cleanup)
         self.path = str(Path(folder.name) / "review.sock")
         self.address = str(Path(folder.name) / "claude.sock")
-        self.link = ClaudeLink(MODEL, self.address)
+        self.link = ModelServer(self.address)
         self.broker = ReviewBroker(self.path)
-        def relay(payload, address=None, **kw):
-            if address == claude_link.ADDRESSES["claude_code_opus"]:
-                raise ConnectionRefusedError  # only the Sonnet-channel helper is connected in this fixture
+        def relay(payload, **kw):
             return send_request(payload, address=self.address, **kw)
         patcher = patch("codevisor.review.review_broker.send_claude_request", relay)
         patcher.start()
@@ -127,10 +138,10 @@ class LinkTests(unittest.TestCase):
         return send_request(payload, address=self.env.address, timeout=5, **kwargs)
 
     def test_status_and_facts_relay(self):
-        self.assertEqual(self.ask("status"), MODEL)
+        self.assertEqual(self.ask("status"), [{"id": MODEL, "label": "Test model"}])
         with patch.object(self.env.link, "exchange", return_value=REVIEWS) as exchange:
             self.assertEqual(self.ask({"kind": "facts", "model": MODEL, "facts": FACTS}), REVIEWS)
-            self.assertEqual(exchange.call_args.args[0], {"kind": "facts", "facts": FACTS})
+            self.assertEqual(exchange.call_args.args[0], {"kind": "facts", "model": MODEL, "facts": FACTS})
             self.assertLessEqual(exchange.call_args.args[1], claude_link.CLAUDE_CODE_TIMEOUT)
             self.assertIsNone(self.ask({"kind": "facts", "model": "other", "facts": FACTS}))
             self.assertIsNone(self.ask({"kind": "facts", "model": MODEL, "facts": [{**FACTS[0], "path": "x"}]}))
@@ -234,41 +245,6 @@ class LinkTests(unittest.TestCase):
             self.assertEqual(self.ask({"kind": "triage", "model": MODEL, "bundle": nearly}), RESULT)
             exchange.assert_called_once()
 
-    def test_exchange_uses_the_stream_and_marks_the_host_disconnected_on_timeout(self):
-        read_fd, write_fd = os.pipe()
-        output = []
-
-        class Stdin:
-            buffer = os.fdopen(read_fd, "rb")
-
-        with patch("codevisor.review.claude_link.sys.stdin", Stdin), patch("codevisor.review.claude_link.print", lambda *a, **k: output.append(a[0]),
-                                                           create=True):
-            os.write(write_fd, json.dumps(REVIEWS).encode() + b"\n")
-            self.assertEqual(self.env.link.exchange({"kind": "facts", "facts": FACTS}, 2, 4096), REVIEWS)
-            self.assertEqual(json.loads(output[0]), {"kind": "facts", "facts": FACTS})
-            os.write(write_fd, b"x" * 100 + b"\n")
-            with self.assertRaises(ValueError):
-                self.env.link.exchange("status", 2, 50)
-            self.assertTrue(self.env.link.disconnected.is_set())
-            with self.assertRaises(ValueError):
-                self.env.link.exchange("status", 1)
-        os.close(write_fd)
-        Stdin.buffer.close()
-
-    def test_silent_host_times_out(self):
-        read_fd, write_fd = os.pipe()
-
-        class Stdin:
-            buffer = os.fdopen(read_fd, "rb")
-
-        with patch("codevisor.review.claude_link.sys.stdin", Stdin), patch("codevisor.review.claude_link.print", lambda *a, **k: None, create=True):
-            started = time.monotonic()
-            with self.assertRaises(ValueError):
-                self.env.link.exchange("status", 0.3)
-            self.assertLess(time.monotonic() - started, 3)
-        os.close(write_fd)
-        Stdin.buffer.close()
-
     def test_limits_are_separate_per_kind(self):
         self.assertGreater(TRIAGE_MAX_REQUEST, 4 * 1024 * 1024)
         self.assertEqual(claude_link.FACTS_LIMITS[1], 24_576)
@@ -276,37 +252,52 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(claude_link.ADDRESS, "\0codevisor-claude")
 
 
-class OpusTests(unittest.TestCase):
-    """A second helper on its own channel serves the Opus choice beside the default Claude model."""
+class SeveralModelsTests(unittest.TestCase):
+    """One account serves every model of its list; each request names the model."""
 
-    def test_two_channels_two_providers(self):
-        folder = TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        addresses = {"claude_code": str(Path(folder.name) / "a.sock"), "claude_code_opus": str(Path(folder.name) / "b.sock")}
-        by_address = {claude_link.ADDRESSES[key]: value for key, value in addresses.items()}
-        links = {"claude_code": ClaudeLink("claude-sonnet-test", addresses["claude_code"]),
-                 "claude_code_opus": ClaudeLink("claude-opus-test", addresses["claude_code_opus"])}
-        for link in links.values():
-            Thread(target=link.serve_forever, daemon=True).start()
-            self.addCleanup(lambda link=link: (link.shutdown(), link.server_close()))
-        relay = lambda payload, address=None, **kw: send_request(payload, address=by_address[address], **kw)
-        no_codex = patch("codevisor.review.review_broker.send_request", side_effect=ConnectionRefusedError)
-        with patch("codevisor.review.review_broker.send_claude_request", relay), no_codex:
-            available = configured_providers()
-            self.assertEqual(available["claude_code"], (None, "claude-sonnet-test"))
-            self.assertEqual(available["claude_code_opus"], (None, "claude-opus-test"))
-            opus_result = {**RESULT, "model": "claude-opus-test"}
-            with patch.object(links["claude_code_opus"], "exchange", return_value=opus_result) as opus, \
-                    patch.object(links["claude_code"], "exchange") as sonnet:
-                from codevisor.review import review_broker
-                self.assertEqual(review_broker.ask_triage("claude_code_opus", "claude-opus-test", BUNDLE), opus_result)
-                opus.assert_called_once()
-                sonnet.assert_not_called()
-                with self.assertRaises(ValueError):  # the Sonnet link refuses the Opus model name
-                    review_broker.ask_triage("claude_code", "claude-opus-test", BUNDLE)
-        self.assertIn("claude_code_opus", __import__("codevisor.review.review_protocol").review.review_protocol.PROVIDERS)
-        self.assertEqual(claude_link.ADDRESSES["claude_code_opus"], "\0codevisor-claude-opus")
-        self.assertNotEqual(claude_link.ADDRESSES["claude_code"], claude_link.ADDRESSES["claude_code_opus"])
+    OTHER = "claude-opus-test[1m]"
+
+    def setUp(self):
+        self.env = Environment(self)
+        self.env.link.models = [{"id": MODEL, "label": "First"}, {"id": self.OTHER, "label": "Second"}]
+
+    def test_every_listed_model_is_offered_and_served(self):
+        self.assertEqual(self.env.request("GET", "/providers"), (200, {"claude_code": self.env.link.models}))
+        with patch.object(self.env.link, "exchange") as exchange:
+            for headers, model in (({"X-Codevisor-Model": self.OTHER}, self.OTHER), ({"X-Codevisor-Model": MODEL}, MODEL),
+                                   ({}, MODEL)):
+                exchange.return_value = {**RESULT, "model": model}
+                self.assertEqual(self.env.request("POST", "/triage/claude_code", {"bundle": BUNDLE}, headers),
+                                 (200, exchange.return_value))
+                self.assertEqual(exchange.call_args.args[0]["model"], model)
+            exchange.return_value = REVIEWS
+            self.assertEqual(self.env.request("POST", "/review/claude_code", FACTS, {"X-Codevisor-Model": self.OTHER})[0], 200)
+            self.assertEqual(exchange.call_args.args[0]["model"], self.OTHER)
+            exchange.return_value = {**RESULT, "model": MODEL}  # an answer from another model than the chosen one
+            self.assertEqual(self.env.request("POST", "/triage/claude_code", {"bundle": BUNDLE},
+                                              {"X-Codevisor-Model": self.OTHER})[0], 502)
+
+    def test_every_request_kind_accepts_a_long_context_name(self):
+        for path, body, result in (("/summary/", {"input": DIGEST}, SUMMARY_RESULT), ("/spec/", {"request": SPEC_REQUEST}, SPEC_RESULT),
+                                   ("/validator/", {"bundle": VBUNDLE}, VRESULT)):
+            with patch.object(self.env.link, "exchange", return_value={**result, "model": self.OTHER}):
+                self.assertEqual(self.env.request("POST", path + "claude_code", body, {"X-Codevisor-Model": self.OTHER})[0],
+                                 200, path)
+
+    def test_jobs_of_older_revisions_use_the_same_account(self):
+        with patch.object(self.env.link, "exchange", return_value={**RESULT, "model": self.OTHER}):
+            self.assertEqual(self.env.request("POST", "/triage/claude_code_opus", {"bundle": BUNDLE},
+                                              {"X-Codevisor-Model": self.OTHER})[0], 200)
+            self.assertEqual(self.env.request("POST", "/triage/claude_code_opus", {"bundle": BUNDLE},
+                                              {"X-Codevisor-Model": "gone"})[0], 409)
+
+    def test_a_malformed_model_list_is_not_offered(self):
+        good = {"id": MODEL, "label": "First"}
+        for bad in ([], MODEL, None, [good, good], [{"id": "--flag", "label": "x"}], [{"id": MODEL, "label": ""}],
+                    [{"id": MODEL, "label": "a\nb"}], [{"id": MODEL}], [{**good, "id": f"m{n}"} for n in range(41)]):
+            self.env.link.models = bad
+            with patch("codevisor.review.review_broker.send_claude_request", return_value=bad):
+                self.assertNotIn("claude_code", configured_providers(), bad)
 
 
 class BrokerRouteTests(unittest.TestCase):
@@ -319,8 +310,8 @@ class BrokerRouteTests(unittest.TestCase):
 
     def test_providers_lists_claude_code_when_the_link_reports_a_model(self):
         status, providers = self.env.request("GET", "/providers")
-        self.assertEqual((status, providers), (200, {"claude_code": MODEL}))
-        self.assertEqual(configured_providers()["claude_code"], (None, MODEL))
+        self.assertEqual((status, providers), (200, {"claude_code": self.env.link.models}))
+        self.assertEqual(configured_providers()["claude_code"], (None, self.env.link.models))
         self.env.link.shutdown()
         self.env.link.server_close()
         with patch("codevisor.review.review_broker.send_claude_request", side_effect=ConnectionRefusedError):
@@ -363,7 +354,7 @@ class BrokerRouteTests(unittest.TestCase):
             self.assertEqual(self.env.request("POST", "/summary/claude_code", body, {"X-Codevisor-Model": "x"})[0], 409)
             self.assertEqual(self.env.request("POST", "/summary/claude_code", {"input": {**DIGEST, "schema": 2}})[0], 400)
             self.assertEqual(self.env.request("POST", "/summary/claude_code", {"input": DIGEST, "x": 1})[0], 400)
-            for path in ("/summary/codex", "/summary/claude", "/summary/", "/summary/claude_code_opus"):
+            for path in ("/summary/codex", "/summary/claude", "/summary/"):
                 self.assertEqual(self.env.request("POST", path, body)[0], 404, path)
             exchange.return_value = {**SUMMARY_RESULT, "model": "different"}
             self.assertEqual(self.env.request("POST", "/summary/claude_code", body)[0], 502)
@@ -379,7 +370,7 @@ class BrokerRouteTests(unittest.TestCase):
             for bad in ({}, {"request": {**SPEC_REQUEST, "bundle": {**BUNDLE, "schema": 2}}}, {"request": SPEC_REQUEST,
                                                                                                 "x": 1}):
                 self.assertEqual(self.env.request("POST", "/spec/claude_code", bad)[0], 400)
-            for path in ("/spec/codex", "/spec/claude", "/spec/", "/spec/claude_code_opus"):
+            for path in ("/spec/codex", "/spec/claude", "/spec/"):
                 self.assertEqual(self.env.request("POST", path, body)[0], 404, path)
             exchange.return_value = {**SPEC_RESULT, "model": "different"}
             self.assertEqual(self.env.request("POST", "/spec/claude_code", body)[0], 502)
@@ -400,7 +391,7 @@ class BrokerRouteTests(unittest.TestCase):
             self.assertEqual(post(headers={"X-Codevisor-Model": "x"})[0], 409)
             for bad in ({}, {"bundle": BUNDLE}, {**body, "x": 1}, VBUNDLE):
                 self.assertEqual(post(bad)[0], 400, str(bad)[:60])
-            for path in ("/validator/codex", "/validator/claude", "/validator/", "/validator/claude_code_opus"):
+            for path in ("/validator/codex", "/validator/claude", "/validator/"):
                 self.assertEqual(post(path=path)[0], 404, path)
             self.assertEqual(exchange.call_count, 1)
             self.assertTrue(self.env.broker.validator.acquire(blocking=False))

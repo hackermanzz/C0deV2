@@ -6,11 +6,10 @@ from functools import partial
 import json
 import os
 from pathlib import Path
-import re
 from socketserver import ThreadingMixIn, UnixStreamServer
 from threading import BoundedSemaphore
 
-from codevisor.review.claude_link import (ADDRESSES as CLAUDE_ADDRESSES, parse_spec_result, send_request as send_claude_request,
+from codevisor.review.claude_link import (parse_spec_result, send_request as send_claude_request,
                          validate_spec_request)
 from codevisor.sandbox.confirm_link import HELPER as CONFIRM_HELPER, send_request as send_confirm_request
 from codevisor.sandbox.confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_TIMEOUT, QUERY_SEARCH_LIMIT, RUN_ID, SPEC_TIMEOUT,
@@ -18,11 +17,11 @@ from codevisor.sandbox.confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_TIM
                               validate_result, validate_run_request, validate_start_request,
                               validate_start_result)
 from codevisor.review.codex_link import send_request
-from codevisor.review.review_protocol import (CLAUDE_CODE_PROVIDERS, CLAUDE_CODE_TIMEOUT, CODEX_TIMEOUT, MAX_BYTES, MODEL_TIMEOUT, SYSTEM, parse_reviews,
-                             response_schema, validate_facts)
+from codevisor.review.review_protocol import (CLAUDE_CODE_OPUS_PROVIDER, CLAUDE_CODE_PROVIDER, CLAUDE_CODE_TIMEOUT, CODEX_TIMEOUT, MAX_BYTES,
+                             MODEL_TIMEOUT, SYSTEM, parse_reviews, response_schema, valid_models, validate_facts)
 from codevisor.review.summary_protocol import (SUMMARY_MAX_REQUEST, SUMMARY_TIMEOUT, parse_summary_result,
                               validate_summary_input)
-from codevisor.review.triage_protocol import TRIAGE_MAX_REQUEST, TRIAGE_TIMEOUT, parse_triage_result, validate_bundle
+from codevisor.review.triage_protocol import MODEL_ID, TRIAGE_MAX_REQUEST, TRIAGE_TIMEOUT, parse_triage_result, validate_bundle
 from codevisor.review.validator_protocol import (VALIDATOR_MAX_REQUEST, VALIDATOR_TIMEOUT, parse_validator_result,
                                 validate_validator_bundle)
 
@@ -31,35 +30,40 @@ SOCKET_PATH = "/run/codevisor-cloud/review.sock"
 # Compose routes model requests to the bundled CLIs. Never switch accounts on an outage.
 if models_dir := os.environ.get("CODEVISOR_ACCOUNT_MODELS"):
     send_request = partial(send_request, address=os.path.join(models_dir, "codex.sock"))
-    CLAUDE_ADDRESSES = {key: os.path.join(models_dir, key + ".sock") for key in CLAUDE_CODE_PROVIDERS}
+    send_claude_request = partial(send_claude_request, address=os.path.join(models_dir, CLAUDE_CODE_PROVIDER + ".sock"))
 
-MODEL_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 CONFIG = {
     "claude": ("ANTHROPIC_API_KEY", "CODEVISOR_CLAUDE_MODEL"),
 }
 
 
 def configured_providers():
+    """Connected providers: {provider: (API key or None, [{"id", "label"}])}."""
     available = {}
-    try:
-        model = send_request("status")
-        if isinstance(model, str) and MODEL_ID.fullmatch(model):
-            available["codex"] = None, model
-    except (OSError, ValueError, RecursionError):
-        pass
-    for provider in CLAUDE_CODE_PROVIDERS:
+    for provider, ask in (("codex", send_request), (CLAUDE_CODE_PROVIDER, send_claude_request)):
         try:
-            model = send_claude_request("status", address=CLAUDE_ADDRESSES[provider])
-            if isinstance(model, str) and MODEL_ID.fullmatch(model):
-                available[provider] = None, model
+            models = ask("status")
+            if valid_models(models):
+                available[provider] = None, models
         except (OSError, ValueError, RecursionError):
             pass
     for provider, (key_var, model_var) in CONFIG.items():
         key = os.getenv(key_var, "").strip()
         model = os.getenv(model_var, "").strip()
         if key and key.isascii() and all(32 < ord(char) < 127 for char in key) and MODEL_ID.fullmatch(model):
-            available[provider] = key, model
+            available[provider] = key, [{"id": model, "label": model}]
     return available
+
+
+def current_provider(name):
+    return CLAUDE_CODE_PROVIDER if name == CLAUDE_CODE_OPUS_PROVIDER else name
+
+
+def requested_model(expected, models):
+    """The model a request names, the default if it names none, or None if the account does not offer it."""
+    if expected is None:
+        return models[0]["id"]
+    return expected if any(item["id"] == expected for item in models) else None
 
 
 def _post(host, path, payload, headers):
@@ -82,9 +86,9 @@ def ask_provider(provider, key, model, facts):
         parsed = send_request({"model": model, "facts": facts}, timeout=CODEX_TIMEOUT - 1)
         parse_reviews(parsed, facts)
         return parsed
-    if provider in CLAUDE_CODE_PROVIDERS:
+    if provider == CLAUDE_CODE_PROVIDER:
         parsed = send_claude_request({"kind": "facts", "model": model, "facts": facts},
-                                     timeout=CLAUDE_CODE_TIMEOUT - 1, address=CLAUDE_ADDRESSES[provider])
+                                     timeout=CLAUDE_CODE_TIMEOUT - 1)
         parse_reviews(parsed, facts)
         return parsed
     prompt = json.dumps(facts, separators=(",", ":"))
@@ -103,27 +107,27 @@ def ask_provider(provider, key, model, facts):
     return parsed
 
 
-def ask_triage(provider, model, bundle):
+def ask_triage(model, bundle):
     result = send_claude_request({"kind": "triage", "model": model, "bundle": bundle},
-                                 timeout=TRIAGE_TIMEOUT + 15, address=CLAUDE_ADDRESSES[provider])
+                                 timeout=TRIAGE_TIMEOUT + 15)
     return parse_triage_result(bundle, result)
 
 
-def ask_summary(provider, model, data):
+def ask_summary(model, data):
     result = send_claude_request({"kind": "summary", "model": model, "input": data},
-                                 timeout=SUMMARY_TIMEOUT + 15, address=CLAUDE_ADDRESSES[provider])
+                                 timeout=SUMMARY_TIMEOUT + 15)
     return parse_summary_result(data, result)
 
 
-def ask_spec(provider, model, request):
+def ask_spec(model, request):
     result = send_claude_request({"kind": "spec", "model": model, "request": request},
-                                 timeout=SPEC_TIMEOUT + 15, address=CLAUDE_ADDRESSES[provider])
+                                 timeout=SPEC_TIMEOUT + 15)
     return parse_spec_result(request, result)
 
 
-def ask_validator(provider, model, bundle):
+def ask_validator(model, bundle):
     result = send_claude_request({"kind": "validator", "model": model, "bundle": bundle},
-                                 timeout=VALIDATOR_TIMEOUT + 15, address=CLAUDE_ADDRESSES[provider])
+                                 timeout=VALIDATOR_TIMEOUT + 15)
     return parse_validator_result(bundle, result)
 
 
@@ -155,7 +159,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/providers":
-            self.reply(200, {key: model for key, (_, model) in configured_providers().items()})
+            self.reply(200, {key: models for key, (_, models) in configured_providers().items()})
         elif self.path == "/confirm/status":
             self.reply(200, {"connected": confirm_connected()})
         else:
@@ -163,13 +167,13 @@ class ReviewHandler(BaseHTTPRequestHandler):
 
     def do_model(self, prefix, key, valid, limit, timeout, slot, ask):
         """One bounded request to a Claude Code model: ``{key: value}`` in, the validated model result out."""
-        provider = self.path.removeprefix(prefix)
+        provider = current_provider(self.path.removeprefix(prefix))
         options = configured_providers()
-        if provider not in CLAUDE_CODE_PROVIDERS or provider not in options:
+        if provider != CLAUDE_CODE_PROVIDER or provider not in options:
             self.reply(404, {})
             return
-        expected = self.headers.get("X-Codevisor-Model")
-        if expected is not None and expected != options[provider][1]:
+        model = requested_model(self.headers.get("X-Codevisor-Model"), options[provider][1])
+        if model is None:
             self.reply(409, {})
             return
         try:
@@ -188,7 +192,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.reply(503, {})
             return
         try:
-            result = ask(provider, options[provider][1], body[key])
+            result = ask(model, body[key])
         except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError, RecursionError):
             self.reply(502, {})
             return
@@ -351,13 +355,14 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.do_model("/validator/", "bundle", validate_validator_bundle, VALIDATOR_MAX_REQUEST,
                           VALIDATOR_TIMEOUT, self.server.validator, ask_validator)
             return
-        provider = self.path.removeprefix("/review/")
+        provider = current_provider(self.path.removeprefix("/review/"))
         options = configured_providers()
-        if self.path != f"/review/{provider}" or provider not in options:
+        if not self.path.startswith("/review/") or provider not in options:
             self.reply(404, {})
             return
-        expected = self.headers.get("X-Codevisor-Model")
-        if expected is not None and expected != options[provider][1]:
+        key, models = options[provider]
+        model = requested_model(self.headers.get("X-Codevisor-Model"), models)
+        if model is None:
             self.reply(409, {})
             return
         try:
@@ -374,7 +379,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.reply(503, {})
             return
         try:
-            result = ask_provider(provider, *options[provider], facts)
+            result = ask_provider(provider, key, model, facts)
         except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError, RecursionError):
             self.reply(502, {})
             return

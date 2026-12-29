@@ -11,7 +11,7 @@ import json
 import re
 import unicodedata
 
-from codevisor.review.triage_protocol import TRIAGE_MAX_REQUEST, WRITING_STYLE, validate_bundle
+from codevisor.review.triage_protocol import MODEL_ID, TRIAGE_MAX_REQUEST, WRITING_STYLE, validate_bundle
 
 SCHEMA = 1
 CONFIRM_NAME = ".findings-confirm.json"
@@ -42,7 +42,6 @@ LOGIN_PASSWORD = re.compile(r"[0-9a-f]{24}")
 APP_LOGIN_NAME = re.compile(r"cvm_[a-z]{1,20}(?:@example\.com)?")  # the account that a page test registers
 SPEC_MAX_RESPONSE = 32 * 1024
 SPEC_FINDING_LIMIT = 32 * 1024
-MODEL_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 
 FINDING_ID = re.compile(r"F[0-9a-f]{16}")
 RUN_ID = re.compile(r"[0-9a-f]{32}")
@@ -231,6 +230,8 @@ def testable_entries(finding, standalone=False):
 
 
 def oracles_for(finding, standalone=False):
+    if "stored" in finding:  # the test needs a second request, which is not built yet
+        return ()
     return (PAGE_ORACLES if standalone else CLASS_ORACLES).get(finding.get("class"), ())
 
 

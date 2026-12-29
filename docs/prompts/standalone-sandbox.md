@@ -1,7 +1,7 @@
 # Plan: dynamic tests for standalone PHP applications
 
-Written on 2026-12-22. Milestone A was built on 2026-12-23, and its known gaps were closed on the same day. Milestones B and C were built on 2026-12-23. Milestone D was built on 2026-12-24. Milestone E is not built.
-[Results of milestones A to D](../TESTING.md#standalone-applications-in-the-sandbox)
+Written on 2026-12-22. Milestone A was built on 2026-12-23, and its known gaps were closed on the same day. Milestones B and C were built on 2026-12-23. Milestone D was built on 2026-12-24. Part E0 of milestone E (the taint engine) was built on 2026-12-24. Part E1 (the dynamic test) is not built.
+[Results of milestones A to D and part E0](../TESTING.md#standalone-applications-in-the-sandbox)
 
 Do one milestone at a time. After each milestone, report the results and wait for the user.
 
@@ -278,7 +278,12 @@ These live tests used an empty `sql_mode` and PHP 7.4.
 
 ## 9. Milestone E: stored XSS
 
-This milestone needs a taint engine that connects a database write to a database read. Plan that engine work separately.
+Part E0 is the taint engine: it connects a database write to a database read. It is built. [Results and known gaps](../TESTING.md#standalone-applications-in-the-sandbox)
+
+Decided for part E1:
+
+- E-8 uses the administrator account that the guide in the portal's archive documents. A test script logs in through `admin/index.php`. It reads the password from the archive and does not print or save it. Studio still refuses real passwords.
+- The fixture is `tests/fixtures/standalone/stored-tests/`.
 
 ### E1. Work
 

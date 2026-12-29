@@ -35,9 +35,12 @@ services:
       <<: *application-environment
       CODEVISOR_CLOUD_SOCKET: /run/codevisor-cloud/review.sock
       CODEVISOR_ACCOUNT_SOCKET: /run/account-control/login.sock
-      SECRET_KEY: ${CODEVISOR_SECRET_KEY:?Set a stable CODEVISOR_SECRET_KEY.}
+      # Optional. Without it, the service makes a key at the first start and keeps it in web-state.
+      SECRET_KEY: ${CODEVISOR_SECRET_KEY:-}
     volumes:
       - revisions:/app/uploads/user_upload
+      # The session key. Only this service can read it; the worker reads untrusted uploads.
+      - web-state:/var/lib/codevisor-web
       - broker-socket:/run/codevisor:ro
       - cloud-review-socket:/run/codevisor-cloud:ro
       - account-control:/run/account-control:ro
@@ -205,5 +208,6 @@ volumes:
   confirm-socket:
   cloud-review-socket:
   revisions:
+  web-state:
   broker-state:
   broker-socket:

@@ -13,10 +13,10 @@ import re
 from codevisor.analysis.entry_points import _Project
 from codevisor.analysis.hook_values import Evaluator, Frame, Unknown, _as_string, _strip, _union
 from codevisor.analysis.project_type import _arguments, _nodes, in_library
+from codevisor.analysis.stored_values import HOLE
 from codevisor.sandbox.confirm_protocol import MAX_STATEMENTS, STATEMENT_LIMIT
 from codevisor.sandbox.schema_check import EXPLAINABLE, TOKEN, tokens_of
 
-HOLE = "\ue000"  # stands for a part of the SQL text that is not constant
 # Position of the SQL text in each database call.
 SQL_FUNCTIONS = {"mysqli_query": 1, "mysqli_prepare": 1, "mysqli_real_query": 1, "mysqli_multi_query": 1,
                  "mysqli_execute_query": 1, "mysqli_stmt_prepare": 1}
@@ -59,22 +59,26 @@ def collect_statements(sources: dict) -> dict:
         if path.lower().endswith(".php") and data is not None and not in_library(path)])).run()
 
 
-def statement_reader(project):
+def statement_reader(project, raw=False):
     """For the page tests: ``read(path, start_byte)`` gives (line, texts) of the database call that starts there.
 
     ``texts`` are the SQL texts that the call can have, each as its constant parts. A hole, or a placeholder of a
     prepared statement, is between two parts. ``read`` returns None when no database call starts there, also for
     a call inside a wrapper function: the callers of the wrapper have the SQL text.
+
+    With ``raw``, ``read`` returns the list of the whole texts instead: holes and placeholders stay in them.
+    In ``Db::get()->query($sql)`` two calls start at the same byte. ``end_byte`` says which one is meant.
     """
     collector = _Collector(project)
     collector.functions.update(OLD_FUNCTIONS)  # the schema check does not read these
     for _ in range(WRAPPER_ROUNDS):
         if not collector._wrappers():
             break
-    calls = {(f.path, node.start_byte): (f, node) for f, node in collector.calls}
+    calls = {(f.path, node.start_byte, end): (f, node)
+             for f, node in collector.calls for end in (None, node.end_byte)}
 
-    def read(path, start_byte):
-        f, node = calls.get((path, start_byte), (None, None))
+    def read(path, start_byte, end_byte=None):
+        f, node = calls.get((path, start_byte, end_byte), (None, None))
         if node is None or (path, start_byte) in collector.wrapped:
             return None
         argument = collector._sql_argument(f, node)[1]
@@ -86,7 +90,7 @@ def statement_reader(project):
             texts = collector._texts(f, node, argument)
         except _TooManySteps:
             texts = []
-        return node.start_point.row + 1, [_parts(text) for text in texts]
+        return texts if raw else (node.start_point.row + 1, [_parts(text) for text in texts])
 
     return read
 

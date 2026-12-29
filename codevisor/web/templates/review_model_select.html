@@ -3,10 +3,15 @@
 <div class="upload-review-choice">
     <label for="{{ picker_id }}">Review model</label>
     <select id="{{ picker_id }}" name="review_provider" aria-describedby="{{ picker_id }}-note">
-        {% for option in options if option.id != 'claude' or option.model %}
-        <option value="{{ option.id }}"{% if not option.model %} disabled{% elif option.id == 'local' or (option.id == 'off' and not local_available) %} selected{% endif %}>
-            {{ option.label }}{% if not option.model %} · Setup required{% elif option.id in ('codex', 'claude', 'claude_code', 'claude_code_opus') %} · {{ option.model }}{% endif %}
-        </option>
+        {% for group in review_groups() if group.provider != 'claude' or group.models %}
+        {% if group.provider in ('local', 'off') %}
+        <option value="{{ group.provider }}"{% if not group.models %} disabled{% elif group.provider == 'local' or not local_available %} selected{% endif %}>{{ group.label }}{% if not group.models %} · Setup required{% endif %}</option>
+        {% else %}
+        <optgroup label="{{ group.label }}" data-provider="{{ group.provider }}">
+            {% for option in group.models %}<option value="{{ option.id }}">{{ option.label }} · {{ option.model }}</option>
+            {% else %}<option value="{{ group.provider }}" disabled>Setup required</option>{% endfor %}
+        </optgroup>
+        {% endif %}
         {% endfor %}
     </select>
     {% if overview is defined and overview.managed %}
@@ -17,33 +22,24 @@
     {% if options|selectattr('id', 'equalto', 'codex')|rejectattr('model')|list %}
     <details data-codex-status="{{ url_for('codex_availability') }}">
         <summary>Waiting for Codex · connection help</summary>
-        <small>Choose <strong>Connect</strong> next to ChatGPT under <a href="{{ url_for('index') }}#connect-accounts">Connect accounts</a>. This choice enables itself when the connection is ready.</small>
+        <small>Choose <strong>Connect</strong> next to ChatGPT under <a href="{{ url_for('index') }}#connect-accounts">Connect accounts</a>. The models of your account appear above when the connection is ready.</small>
     </details>
     {% else %}
-    <small>Codex connected through ChatGPT. Select it above to use it for this revision.</small>
+    <small>Codex connected through ChatGPT. Select one of its models above to use it for this revision.</small>
     {% endif %}
-    {% set opus_options = options|selectattr('id', 'equalto', 'claude_code_opus')|list %}
-    {% if opus_options and not opus_options[0].model %}
-    <details data-claude-opus-status="{{ url_for('claude_opus_availability') }}">
-        <summary>Waiting for Claude Opus · connection help</summary>
-        <small>Choose <strong>Connect</strong> next to Claude under <a href="{{ url_for('index') }}#connect-accounts">Connect accounts</a>. It connects Sonnet and Opus together.</small>
-    </details>
-    {% elif opus_options %}
-    <small>Claude Opus connected through Claude Code. Select it above to use it for this revision.</small>
-    {% endif %}
-    {% set claude_options = options|selectattr('id', 'equalto', 'claude_code')|list %}
-    {% if claude_options %}
+    {% set claude_group = review_groups()|selectattr('provider', 'equalto', 'claude_code')|list %}
+    {% if claude_group %}
     <small class="cloud-disclosure" data-claude-disclosure>Claude reads code from this upload through read-only tools to check findings. What it reads is sent to Anthropic under your Claude plan.</small>
-    {% if not claude_options[0].model %}
+    {% if not claude_group[0].models %}
     <details data-claude-status="{{ url_for('claude_availability') }}">
         <summary>Waiting for Claude · connection help</summary>
-        <small>Choose <strong>Connect</strong> next to Claude under <a href="{{ url_for('index') }}#connect-accounts">Connect accounts</a>. This choice enables itself when the connection is ready.</small>
+        <small>Choose <strong>Connect</strong> next to Claude under <a href="{{ url_for('index') }}#connect-accounts">Connect accounts</a>. The models of your account appear above when the connection is ready.</small>
     </details>
     {% else %}
-    <small>Claude connected through Claude Code. Select it above to use it for this revision.</small>
+    <small>Claude connected through Claude Code. Select one of its models above to use it for this revision.</small>
     {% endif %}
     {% endif %}
-    {% if options|selectattr('id', 'in', ('codex', 'claude_code', 'claude_code_opus'))|rejectattr('model')|list %}
+    {% if options|selectattr('id', 'in', ('codex', 'claude_code'))|rejectattr('model')|list %}
     <script type="module" src="{{ url_for('static', filename='codex_status.js') }}"></script>
     {% endif %}
     {% endif %}

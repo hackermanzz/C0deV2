@@ -6,10 +6,8 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-from codevisor.review.review_protocol import CODEX_TIMEOUT, MAX_BYTES, SYSTEM, parse_reviews, response_schema, validate_facts
-
-
-DEFAULT_MODEL = "gpt-6.3-astra"
+from codevisor.review.review_protocol import (CODEX_TIMEOUT, MAX_BYTES, MAX_MODELS, SYSTEM, parse_reviews, response_schema,
+                             valid_models, validate_facts)
 
 
 def cli_environment():
@@ -21,6 +19,17 @@ def cli_environment():
 def chatgpt_login(cli):
     result = subprocess.run([cli, "login", "status"], capture_output=True, timeout=6, env=cli_environment())
     return result.returncode == 0 and b"Logged in using ChatGPT" in (result.stdout + result.stderr).splitlines()
+
+
+def list_models(cli):
+    """The models OpenAI offers this ChatGPT account, in the CLI's own order. Makes no model request."""
+    result = subprocess.run([cli, "debug", "models"], capture_output=True, timeout=30, env=cli_environment(), check=True)
+    models = [{"id": entry["slug"], "label": entry.get("display_name") or entry["slug"]}
+              for entry in json.loads(result.stdout)["models"] if entry.get("visibility") == "list"]
+    models = [item for item in models if valid_models([item])][:MAX_MODELS]
+    if not valid_models(models):
+        raise ValueError("Codex reported no usable model list")
+    return models
 
 
 def classify(cli, model, facts):

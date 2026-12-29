@@ -1,15 +1,18 @@
 """Shared vocabulary for the tool-free model review protocol."""
 
+from codevisor.review.triage_protocol import MODEL_ID
+
 # claude_code uses the host's signed-in Claude Code through the broker (no API key).
 CLAUDE_CODE_PROVIDER = "claude_code"
 CLAUDE_CODE_LABEL = "Claude (Claude Code)"
-# A second helper may serve a different model (Opus) on its own private channel.
+# Older revisions and queued jobs name this provider. The broker serves it from the same Claude account.
 CLAUDE_CODE_OPUS_PROVIDER = "claude_code_opus"
 CLAUDE_CODE_OPUS_LABEL = "Claude Opus (Claude Code)"
 CLAUDE_CODE_PROVIDERS = (CLAUDE_CODE_PROVIDER, CLAUDE_CODE_OPUS_PROVIDER)
 PROVIDERS = {"local": "Local model", "codex": "Codex (ChatGPT)", "claude": "Claude",
              CLAUDE_CODE_PROVIDER: CLAUDE_CODE_LABEL, CLAUDE_CODE_OPUS_PROVIDER: CLAUDE_CODE_OPUS_LABEL,
              "off": "Static analysis only"}
+MAX_MODELS = 40
 CATEGORIES = {
     "query": "Query parameters", "form": "Form data", "cookies": "Cookies",
     "request": "Combined request", "headers": "HTTP headers", "body": "Raw request body",
@@ -72,6 +75,16 @@ REVIEW_CHOICES = {
     "flow": (("output_context", "input_constraints", "more_context"), ("none",)),
     "input": (("entry_boundary", "more_context"), ("anchor", "syntax")),
 }
+
+
+def valid_models(value):
+    """The models an account can use, first one is the default: [{"id", "label"}]."""
+    return (isinstance(value, list) and 1 <= len(value) <= MAX_MODELS
+            and all(isinstance(item, dict) and item.keys() == {"id", "label"}
+                    and isinstance(item["id"], str) and MODEL_ID.fullmatch(item["id"])
+                    and isinstance(item["label"], str) and 1 <= len(item["label"]) <= 60 and item["label"].isprintable()
+                    for item in value)
+            and len({item["id"] for item in value}) == len(value))
 
 
 def _choices(fact):

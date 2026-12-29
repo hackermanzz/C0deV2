@@ -11,7 +11,7 @@ import json
 import re
 import unicodedata
 
-from codevisor.review.triage_protocol import WRITING_STYLE
+from codevisor.review.triage_protocol import MODEL_ID, WRITING_STYLE
 
 SUMMARY_MAX_FINDINGS = 60
 SUMMARY_MAX_REQUEST = 128 * 1024
@@ -145,7 +145,7 @@ def parse_summary_result(data, result):
     if not isinstance(result, dict) or set(result) != {"summary", "model", "duration_ms"}:
         raise ValueError("Malformed summary result")
     model, duration = result["model"], result["duration_ms"]
-    if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", model):
+    if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
         raise ValueError("Unexpected model")
     if duration is not None and (type(duration) is not int or duration < 0):
         raise ValueError("Unexpected duration")

@@ -324,6 +324,8 @@ def _execute(run, selected, socket_path, provider, model, standalone):
 
 
 def _local_reason(finding, standalone=False):
+    if "stored" in finding:
+        return "no_oracle", "The dynamic test for stored cross-site scripting is not built yet."
     if not testable_entries(finding, standalone):
         return "no_template", "No reachable entry of this finding has a test template."
     if not oracles_for(finding, standalone):

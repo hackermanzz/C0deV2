@@ -13,9 +13,19 @@ docker run --rm --network none -e PYTHONPATH=/app codevisor:local python tests/b
 
 The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The pipeline tests use unittest skips when PHP/VLD is unavailable. Check the skip count before reporting a pass. Archive and VLD wrapper tests use only Python's standard library and can run individually on the host.
 
+## Persistent sessions
+
+2026-12-29.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,703 tests. Two new tests failed because they read `Max-Age`, but Flask sends `Expires`. After the correction of these tests, `test_persistent_session.py` passes (6 tests). The other modules were not run again |
+| Separate Compose stack without a key, live | Upload, `down`, `up`: the same cookie opens the project and its findings. A second browser does not see it. **Delete all projects** removes it |
+| Running stack | `web` was replaced with its earlier key, then without the variable. The key is the same |
+
 ## Standalone applications in the sandbox
 
-2026-12-23. Milestones A to D of the [plan](prompts/standalone-sandbox.md). Milestone A: type detection, override, start, SQL import, **Open site** and **End**.
+2026-12-23. Milestones A to D and part E0 of the [plan](prompts/standalone-sandbox.md). Milestone A: type detection, override, start, SQL import, **Open site** and **End**.
 
 | Check | Result |
 |---|---|
@@ -33,7 +43,7 @@ The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The p
 
 **Browser.** Checked at 1024 and 375 pixels with a standalone application, a plugin, a revision without a saved type, and an application with unknown settings. No page scrolls sideways. This used a separate test stack, not the installed services.
 
-Repeat the unit tests with `python -m unittest tests.test_project_type tests.test_site_sandbox tests.test_confirm_standalone tests.test_site_studio tests.test_standalone_protocol tests.test_sql_statements tests.test_schema_check tests.test_page_request tests.test_page_confirmation tests.test_finding_confirm tests.test_confirm_link`.
+Repeat the unit tests with `python -m unittest tests.test_stored_values tests.test_stored_xss tests.test_stored_scan tests.test_stored_studio tests.test_project_type tests.test_site_sandbox tests.test_confirm_standalone tests.test_site_studio tests.test_standalone_protocol tests.test_sql_statements tests.test_schema_check tests.test_page_request tests.test_page_confirmation tests.test_finding_confirm tests.test_confirm_link`.
 
 **Fixes of the known gaps, 2026-12-23.** Seven gaps of milestone A were closed.
 
@@ -131,6 +141,40 @@ The first portal run gave a wrong result for `signup.php` line 13. The neutral r
 | Not testable, no login | 67 admin pages. The application has no registration for an administrator, and no page sets the session value `aid` that 34 of these findings need |
 | Not testable, no request | 12, which use `$_FILES` |
 
+**Milestone E, part E0: stored XSS in the taint engine, 2026-12-24.** Static analysis only. The dynamic test (part E1) is not built.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,669 tests OK, 0 skips. 1,540 before. Four expected values changed: the engine version is 6 |
+| Findings on 41 sample plugins and the portal, without the project type | 1,361 before and after, identical |
+| Portal as a standalone application | The 244 findings are identical. 88 stored XSS findings are new |
+| Scan time, old and new code side by side on the 8 slowest plugins | 164.5 s and 167.5 s of processor time |
+| Comparison with a separate text search that does not use the engine | 190 pairs of a write and an output are in both lists. 32 are only in the search and 20 only in the engine. Each difference was read by hand |
+| `admin/manage-users.php` of the portal (E-8, static) | No finding. With `htmlentities` removed in a temporary copy, 11 findings |
+| Deliberate faults | 40 in the SQL reader, 40 in the engine, 19 in the wiring and 22 in Studio, plus 31 more in the main check. Each one makes a test fail, except one in Studio that changes no behaviour |
+| Fixture `stored-tests` | 8 findings. No safe copy is reported |
+| WordPress fixtures, `page-tests` and `login-tests`, live | Same results as before, case by case: 25 cases and 13 safe pages. Nothing stays after the runs |
+| Browser, 1024 and 375 pixels, separate test stack | The section **Stored value**, its links, the list and the hint for the dynamic test. An old revision and a plugin show no change. **Run review** adds the 88 findings to an old portal revision |
+
+**Hand review of the 88 portal findings**
+
+| Result | Findings |
+|---|---|
+| Correct: raw text goes from the write to the output | 71. For 20 of them the table `addresses` is missing in the supplied SQL file |
+| False: number column | 14. They have low confidence and show the column type |
+| False: `orders.productId` | 3. `array_combine` in `my-cart.php` takes these keys from the session. The engine mixes keys and values of this function |
+
+- `products.productImage1` (3 of the 71) is correct only for the writes in `insert-product.php` and `update-image1.php`. The other two store four characters of the file name.
+- Many values are visible only to the user who wrote them, for example the billing address. The scan does not decide this.
+
+Known gaps of stored XSS:
+
+- `my-cart.php` updates the row of the session user, but the statement also runs without a login. The write then shows **no login**, although a guest has no row.
+- Two real outputs of `products.productName` are missed (`includes/main-header.php` line 95 and `my-cart.php` line 226). A loop and `substr` build the SQL text.
+- Not followed: a value that is read and written again, `INSERT ... SELECT`, `ON DUPLICATE KEY UPDATE`, `UNION`, derived tables, SQL expressions around a value, `sprintf` texts, `$_SESSION`, and variables that an included file prints.
+- Not followed: `bind_param` before the variable gets its value, `mysqli_stmt_prepare`, and `$row[1]` after `SELECT *`.
+- The scan does not check that the write and the output use the same row.
+
 Known gaps of the tests with a login:
 
 - A login that sets the session in a function or a class is not found. The owner can enter the steps in Studio.
@@ -163,6 +207,46 @@ Known gaps of milestone A:
 - Files next to a web root that has a URL folder can be opened in the browser of the sandbox, as on a usual local server.
 - If the sandbox service does not answer, Studio shows a stopped sandbox as open.
 - If someone starts the stopped containers again, Studio shows the sandbox as open, but its data is gone, because it was in memory.
+
+## Login checks that stop nobody on PHP 8
+
+2026-12-29. `if (strlen($_SESSION['alogin']) == "")` stops a visitor on PHP 7 and stops nobody on PHP 8. Before this change the scan already showed the code behind such a check as open, but it did not report the check.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,690 tests OK, 0 skips. 1,669 before. No older test changed |
+| Fixture `session-checks` | 4 findings: `==` and `!=`, both quote types, both operand orders, and a check in an included file. The 4 safe pages give none |
+| Student Result Management System 2.0 (not in the repository) | 18 new findings, one for each of the 18 pages with the check. The SQL injection finding is unchanged |
+| 41 sample plugins and 10 PHP applications, old and new code | All 1,937 old findings are identical. New findings only in Student Result Management System 2.0 |
+| Processor time for these 51 archives | 316 s before, 337 s after, one run each |
+| Deliberate faults | 19 in the new code. 18 make a test fail. The other one only removes a filter that saves time |
+
+Known gaps:
+
+- The scan does not read the PHP version of the server. The limitation of each finding tells that the check works on PHP 7.
+- Not reported: a check in a class method, a check that only hides a part of a page without a redirect, and code after the check in the same function.
+- No dynamic test can check this finding on a standalone application. **Run dynamic test** is not available for it.
+
+Repeat with `python -m unittest tests.test_session_checks tests.test_session_guards tests.test_entry_points tests.test_vuln_scan`.
+
+## Model lists of the connected accounts
+
+2026-12-29. Acceptance: the model lists offer each model that the connected subscription can use. A model outside the plan is not offered and is refused.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,697 tests OK |
+| Queue smoke test (`tests/smoke_queue.py`) | Passed |
+| Codex list, live, ChatGPT account | 11 models. Three of them answered a request |
+| Claude list, live, Pro account, Claude Code 2.1.358 | 16 models listed, 11 offered. Fable 5, 5.1, 5.2 and Mythos 5.1, 5.2 need usage credits and are not offered |
+| Upload with `gpt-6-luna`, live | Review complete |
+| Upload with `claude-haiku-5-5`, live | Review, summary and triage complete. The saved model is `claude-haiku-5-5` |
+| Upload with `claude-mythos-5-2`, live | Refused with 422 |
+| Restart of the `accounts` service, live | Both lists return in about 2 seconds. No model is checked again |
+
+Not run live: a new sign-in, the hourly refresh, and an account of another plan.
+
+Repeat the unit tests with `python -m unittest tests.test_account_service tests.test_connect_claude tests.test_claude_link tests.test_review_broker tests.test_connect_panel tests.test_input_map tests.test_findings_integration`.
 
 ## Studio workspace and notebook
 

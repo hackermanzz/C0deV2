@@ -9,7 +9,11 @@ from collections import Counter
 from urllib.parse import quote
 
 from codevisor.analysis.content_exposure import LIMITATIONS as CONTENT_LIMITATIONS, content_findings
-from codevisor.analysis.entry_points import annotate_findings, authorization_findings, discover_entry_points
+from codevisor.analysis.entry_points import (_project_for, annotate_findings, authorization_findings,
+                                             discover_entry_points, session_check_findings)
+from codevisor.analysis.page_conditions import php8_open_checks
+from codevisor.analysis.sql_statements import statement_reader
+from codevisor.analysis.stored_values import Database
 from codevisor.analysis.taint_engine import scan_project
 
 SCHEMA = 1
@@ -24,16 +28,21 @@ CLASS_LABELS = {"missing_authorization": "Missing authorization", "csrf": "Missi
 MAX_DIAGNOSTICS = 300
 
 
-def run_scan(sources, *, max_findings=2000, reviews=None):
+def run_scan(sources, *, max_findings=2000, reviews=None, tables=None):
     """Return the merged, prioritized report for ``sources``.
 
     With ``reviews`` (also an empty list) the report has ``suppressed`` findings and ``validators`` candidates.
+    ``tables`` is None unless the sources are a standalone application. Then it holds the tables of its SQL file
+    (also none), and the scan connects database writes with output (stored cross-site scripting).
     """
     started = time.monotonic()
     sources = list(sources)
-    taint = scan_project(sources, max_findings=max_findings, reviews=reviews)
-    entries = discover_entry_points(sources)
-    authorization = authorization_findings(sources, entries)
+    database = None if tables is None else Database(statement_reader(_project_for(sources), raw=True), tables)
+    taint = scan_project(sources, max_findings=max_findings, reviews=reviews, database=database)
+    outputs = {item["sink"]["path"] for item in all_findings(taint) if "stored" in item}
+    checks = php8_open_checks(_project_for(sources))
+    entries = discover_entry_points(sources, outputs | set(checks))
+    authorization = [*authorization_findings(sources, entries), *session_check_findings(sources, entries, checks)]
     content = content_findings(sources, entries)
     merged, seen = [], set()
     for item in (*taint["findings"], *authorization, *content):
@@ -142,6 +151,13 @@ def to_sarif(report, *, tool_version, triage=None, confirmation=None):
             "properties": {"confidence": finding["confidence"], "priority": finding.get("priority", 0),
                            "exposure": reach.get("exposure", "unknown")},
         }
+        stored = finding.get("stored")
+        if stored:
+            column = f"{stored['table']}.{stored['column']}"
+            write = stored["writes"][0]
+            result["relatedLocations"].append({"id": 1, **_location(write["path"], write["span"],
+                                                                    f"Stored in {column}")})
+            result["properties"]["storedIn"] = column
         record = (triage or {}).get(finding["id"])
         if record and record.get("verdict"):
             result["properties"]["aiTriage"] = ai_summary(record)

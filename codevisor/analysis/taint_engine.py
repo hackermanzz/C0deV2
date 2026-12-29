@@ -2,10 +2,13 @@
 
 Pure static analysis: bytes are parsed and walked, nothing is executed.  The
 vulnerability catalog lives in ``vuln_rules``.  Public entry point:
-``scan_project(sources, max_findings=2000, reviews=None)``.
+``scan_project(sources, max_findings=2000, reviews=None, database=None)``.
 
 ``reviews`` lists project validators that a person or a model reviewed. A review never removes a trace. A
 finding whose traces all pass a reviewed validator of its class moves to the ``suppressed`` list.
+
+``database`` (a ``stored_values.Database``) is given for a standalone application only. The engine then also follows
+a value that a page writes to a database column to the page that reads the column and prints it (stored XSS).
 """
 
 import hashlib
@@ -16,10 +19,11 @@ from collections import deque, namedtuple
 
 from tree_sitter import Parser
 
+from codevisor.analysis import stored_values as sv
 from codevisor.analysis import vuln_rules as vr
 from codevisor.analysis.php_symbols import PHP
 
-ENGINE_VERSION = 5
+ENGINE_VERSION = 6
 TIME_BUDGET_SECONDS = 60.0
 NODE_BUDGET = 400_000
 SCOPE_WORK_BUDGET = 1_500_000
@@ -37,6 +41,9 @@ MAX_ANALYSES = 6
 MAX_CANDIDATES = 3  # an ambiguous call with more candidates is not followed
 MAX_DIAGNOSTICS = 200
 RECURSION_LIMIT = 9000
+MAX_COLUMN_FACTS = 32    # write flows that are kept for one database column
+MAX_WRITES = 20          # writes that one stored finding lists
+MAX_SQL_TEXT = 65536     # a longer SQL text counts as unknown
 
 Origin = namedtuple("Origin", "path span kind label conf param upload")
 # One trace. ``assumed`` names the call targets that it takes for granted (empty: the flow is proven).
@@ -46,8 +53,12 @@ Origin = namedtuple("Origin", "path span kind label conf param upload")
 # ``read``: for a parameter fact, the key path of the parameter that is used.
 # ``reviewed``: {(function id, classes)}: reviewed validators that make the value safe for these classes.
 # ``rewritten``: for a parameter fact, a function changed the text, so a review of the argument no longer holds.
-Fact = namedtuple("Fact", "origin steps neut weak sans inter assumed reviewed rewritten at minus when read",
-                  defaults=(frozenset(), frozenset(), False, (), frozenset(), frozenset(), ()))
+# ``column``: (table, column): the value stands at this column in an SQL text that the code builds.
+# ``stored``: a ``Stored``: the value was written to a database column (and then read from it).
+Fact = namedtuple("Fact", "origin steps neut weak sans inter assumed reviewed rewritten column stored at minus "
+                  "when read", defaults=(frozenset(), frozenset(), False, (), (), (), frozenset(), frozenset(), ()))
+# The database call that writes, with its scope, and the database call that reads (None until a read).
+Stored = namedtuple("Stored", "table column path span scope read_path read_span")
 SinkInfo = namedtuple("SinkInfo", "rule cls path span name argument label base_conf scope notes")
 Effect = namedtuple("Effect", "target fact")  # target: SinkInfo, (class key, property) or None for a return
 Param = namedtuple("Param", "name variadic default")
@@ -62,6 +73,10 @@ LEAFY = frozenset({
     "namespace_name", "php_tag", "text_interpolation", "string_content",
     "relative_name",
 })
+# Expressions that pass the SQL text before them on to their parts.
+TEXT_NODES = frozenset({"binary_expression", "encapsed_string", "heredoc", "parenthesized_expression"})
+TABLE_KEY = "\0table:"   # + table: the class key under which the written values of a table are kept
+OTHER_CLASSES = ALL - {"xss"}  # a value from the database is followed for cross-site scripting only
 CLASS_LIKE = frozenset({
     "class_declaration", "interface_declaration", "trait_declaration",
     "enum_declaration", "anonymous_class",
@@ -392,7 +407,8 @@ def follow(f, used, bind):
 
 # --------------------------------------------------------------------- fact sets
 def shape(f):
-    return (f.read, f.at, f.minus, f.when, f.reviewed, f.rewritten)
+    # The scope of a write is a dict: only the table, the column and the place of the write count.
+    return (f.read, f.at, f.minus, f.when, f.reviewed, f.rewritten, f.column, f.stored[:4])
 
 
 def part_limit(f, limit):
@@ -417,6 +433,8 @@ def covers(f, g):
         return False
     if not (f.reviewed <= g.reviewed and f.rewritten >= g.rewritten):
         return False
+    if f.column != g.column or f.stored[:4] != g.stored[:4]:
+        return False
     if not f.when <= g.when or len(f.read) != len(g.read) or len(f.at) > len(g.at) or \
             not covers_path(f.read, g.read) or not covers_path(f.at, g.at):
         return False
@@ -440,9 +458,10 @@ def bounded(facts):
     parts = {}  # review state -> number of groups; reviewed traces never crowd out other traces
     for f in facts:
         review = f.reviewed, f.rewritten
-        if shape(f) not in groups and parts.get(review, 0) >= MAX_PARTS:
+        # A stored value keeps its row key: any key would mix the columns. MAX_COLUMN_FACTS limits these facts.
+        if shape(f) not in groups and parts.get(review, 0) >= MAX_PARTS and not f.stored:
             f = widen(f)
-        if shape(f) not in groups:
+        if shape(f) not in groups and not f.stored:
             parts[review] = parts.get(review, 0) + 1
         group = groups.setdefault(shape(f), [])
         if not any(g.origin == f.origin and covers(g, f) for g in group):
@@ -568,8 +587,8 @@ UNSURE = (Fact(Origin("", (0, 0, 0, 0), "unsure", "", "high", None, False), (), 
 
 
 def is_marker(f):
-    """True for the internal facts above, which are never findings."""
-    return f.origin.kind in ("outside", "unsure")
+    """True for the internal facts, which are never findings: the two above and a prepared write statement."""
+    return f.origin.kind in ("outside", "unsure", "statement")
 
 
 def initial(key):
@@ -634,7 +653,7 @@ class Summary:
     def add(self, kind, target, f):
         f = export(f)
         shapes = self.effects.setdefault((kind, f.origin.param, f.reviewed, f.rewritten), {})
-        if shape(f) not in shapes and len(shapes) >= MAX_PARTS:
+        if shape(f) not in shapes and len(shapes) >= MAX_PARTS and not f.stored:
             f = widen(f)
         name = (target.rule, target.path, target.span[0], target.argument) if kind == "hit" else target
         put(shapes.setdefault(shape(f), {}), (name, f.origin, f.neut, f.weak), Effect(target, f),
@@ -681,8 +700,14 @@ def new_imports():
 
 
 class Engine:
-    def __init__(self, sources, max_findings, reviews=None):
+    def __init__(self, sources, max_findings, reviews=None, database=None):
         self.sources = sources
+        self.database = database      # None: no stored XSS
+        self.declared = {}            # table -> {column in lower case: (column, type)} of the SQL file
+        self.written = {}             # table -> {column in lower case: column} of the writes
+        self.statements = {}          # (path, start byte, end byte) -> (SQL texts, columns of their SELECTs) or None
+        self.main_reads = set()       # (table key, column or "*") that the top level of a file read
+        self.reread = False           # a column that was already read has new values
         self.max_findings = max_findings
         self.recording = reviews is not None   # collect the review candidates
         self.given_reviews = list(reviews or ())
@@ -744,6 +769,11 @@ class Engine:
         self.queue = deque()
         self.queued = set()
         self.counts = {}
+        if database is not None:
+            self.declared = {table: {name.lower(): (name, kind) for name, kind in columns}
+                             for table, columns in database.tables.items()}
+            for text in vr.STORED_LIMITATIONS:
+                self.limit(text)
 
     def enqueue(self, did):
         if did not in self.queued:
@@ -758,11 +788,36 @@ class Engine:
 
     def add_prop_facts(self, key, facts):
         old = self.props.get(key, ())
+        table = key[0].startswith(TABLE_KEY)
+        if table and len(old) >= MAX_COLUMN_FACTS:
+            if not {fact_key(f) for f in facts} <= {fact_key(f) for f in old}:
+                self.limit("A database column has more than %d write flows. The others were not followed."
+                           % MAX_COLUMN_FACTS)
+            return
         new = t_join(old, facts)
         if new is not old and {fact_key(f) for f in new} != {fact_key(f) for f in old}:
             self.props[key] = new
-            for rid in sorted(self.prop_readers.get(key, ())):
+            readers = self.prop_readers.get(key, set())
+            if table:
+                any_column = key[0], "*"
+                readers = readers | self.prop_readers.get(any_column, set())
+                self.reread = self.reread or key in self.main_reads or any_column in self.main_reads
+            for rid in sorted(readers):
                 self.enqueue(rid)
+
+    def sql_of(self, path, node):
+        """(SQL texts, columns that their SELECTs return) of a database call, or None."""
+        site = path, node.start_byte, node.end_byte
+        if site not in self.statements:
+            texts = self.database.read(*site)
+            self.statements[site] = None if texts is None else (
+                texts, [item for text in texts for item in sv.selected_columns(text) or ()])
+        return self.statements[site]
+
+    def column_name(self, table, column):
+        """The spelling of a column: from the SQL file, else from a write."""
+        declared = self.declared.get(table, {}).get(column)
+        return declared[0] if declared else self.written[table][column]
 
     def class_chain(self, class_key):
         out = []
@@ -1249,9 +1304,10 @@ class Engine:
             self.enqueue(d.id)
         for _ in range(4):
             self.drain()
+            self.reread = False
             self.analyze_mains()
             self.release_uncalled()
-            if not self.queue:
+            if not self.queue and not self.reread:
                 break
         self.drain()
         self.release_uncalled()
@@ -1347,32 +1403,30 @@ class Engine:
             scope.ex_seq(body.children, st)
 
     # --------------------------------------------------------------- findings
-    def emit(self, f, sink):
-        cls = sink.cls
-        o = f.origin
+    def confidence(self, f, sink):
         conf = sink.base_conf
-        if vr.CONFIDENCE_RANK[o.conf] > vr.CONFIDENCE_RANK[conf]:
-            conf = o.conf
-        if cls in f.weak or cls == "header_injection":
+        if vr.CONFIDENCE_RANK[f.origin.conf] > vr.CONFIDENCE_RANK[conf]:
+            conf = f.origin.conf
+        if sink.cls in f.weak or sink.cls == "header_injection":
             conf = "low"
         if f.inter:
             conf = CONF_NAMES[min(2, CONF_NAMES.index(conf) + 1)]
+        return "low" if f.assumed else conf
+
+    def emit(self, f, sink):
+        if f.stored:
+            self.emit_stored(f, sink)
+            return
+        cls = sink.cls
+        o = f.origin
+        conf = self.confidence(f, sink)
         assumed = bool(f.assumed)
-        if assumed:
-            conf = "low"
         rule = sink.rule
         if sink.name == "move_uploaded_file" and o.upload:
             rule = "php.upload.move_uploaded_file"
         fid = "F" + hashlib.sha256(("%s|%s|%d|%s|%d" % (
             rule, sink.path, sink.span[0], o.path, o.span[0])).encode("utf-8")).hexdigest()[:16]
-        names = {name for name, classes in f.reviewed if cls in classes}
-        if names:
-            found, assumed_ids = self.suppressed, self.suppressed_assumed
-            self.suppressed_by.setdefault(fid, set()).update(names)
-        else:
-            found, assumed_ids = self.findings, self.assumed_ids
-            if self.reviews:
-                self.unreviewed_ids.add(fid)
+        names, found, assumed_ids = self.bucket(f, sink, fid)
         existing = found.get(fid)
         if existing is not None:
             was_assumed = fid in assumed_ids
@@ -1381,20 +1435,43 @@ class Engine:
             if assumed == was_assumed and \
                     vr.CONFIDENCE_RANK[existing["confidence"]] <= vr.CONFIDENCE_RANK[conf]:
                 return
-        elif len(found) >= self.max_findings * 3:
-            if names:
-                self.suppressed_capped = True
-            else:
-                self.capped = True
-            if assumed or not assumed_ids:
-                return
-            dropped = max(assumed_ids)  # a proven finding takes the place of an assumed one
-            assumed_ids.remove(dropped)
-            del found[dropped]
+        elif not self.make_room(found, assumed_ids, assumed, names):
+            return
         if assumed:
             assumed_ids.add(fid)
         else:
             assumed_ids.discard(fid)
+        found[fid] = self.finding(fid, rule, f, sink, conf,
+                                  "%s: %s reaches %s" % (vr.CLASS_INFO[cls]["title"], o.label, sink.name))
+
+    def bucket(self, f, sink, fid):
+        """(reviewed validators of the trace, the findings and the assumed ids that it belongs to)."""
+        names = {name for name, classes in f.reviewed if sink.cls in classes}
+        if names:
+            self.suppressed_by.setdefault(fid, set()).update(names)
+            return names, self.suppressed, self.suppressed_assumed
+        if self.reviews:
+            self.unreviewed_ids.add(fid)
+        return names, self.findings, self.assumed_ids
+
+    def make_room(self, found, assumed_ids, assumed, names):
+        """True if a new finding can be added to ``found``."""
+        if len(found) < self.max_findings * 3:
+            return True
+        if names:
+            self.suppressed_capped = True
+        else:
+            self.capped = True
+        if assumed or not assumed_ids:
+            return False
+        dropped = max(assumed_ids)  # a proven finding takes the place of an assumed one
+        assumed_ids.remove(dropped)
+        del found[dropped]
+        return True
+
+    def finding(self, fid, rule, f, sink, conf, title):
+        cls = sink.cls
+        o = f.origin
         steps = cap_steps(f.steps + ((sink.path, sink.span, "reaches " + sink.label),))
         sanitizers = []
         for name, spath, sspan, neut, weak in f.sans:
@@ -1406,10 +1483,10 @@ class Engine:
                 continue
             sanitizers.append({"name": name, "path": spath, "span": span_dict(sspan), "effect": effect})
         limitations = list(sink.notes)
-        if f.inter:
+        if f.inter and not f.stored:
             limitations.append("Flow crosses a function boundary through call summaries; "
                                "reachability of the call site is not evaluated.")
-        if assumed:
+        if f.assumed:
             limitations.append(assumption_text(f.assumed))
         if o.kind == "wp_hook_param":
             limitations.append("Source is a WordPress hook argument; the hook is assumed "
@@ -1420,12 +1497,12 @@ class Engine:
             if s["effect"] == "weak":
                 limitations.append("%s only weakly neutralizes %s." % (s["name"], cls))
         info = vr.CLASS_INFO[cls]
-        found[fid] = {
+        return {
             "id": fid,
             "rule": rule,
             "class": cls,
             "cwe": info["cwe"],
-            "title": "%s: %s reaches %s" % (info["title"], o.label, sink.name),
+            "title": title,
             "severity": info["severity"],
             "confidence": conf,
             "source": {"path": o.path, "span": span_dict(o.span), "kind": o.kind, "label": o.label},
@@ -1437,6 +1514,59 @@ class Engine:
             "interprocedural": bool(f.inter),
             "limitations": limitations,
         }
+
+    def emit_stored(self, f, sink):
+        """One finding for each output and column. It collects the writes that reach the output."""
+        table, column, path, span, scope, read_path, read_span = f.stored
+        low = column.lower()
+        name = "%s.%s" % (table, self.column_name(table, low))
+        kind = self.declared.get(table, {}).get(low, (None, None))[1]
+        conf = self.confidence(f, sink)  # medium at most: a stored value is always ``inter``
+        text = kind is None or sv.holds_text(kind)
+        if not text:
+            conf = "low"
+        fid = "F" + hashlib.sha256(("php.xss.stored|%s|%d|%s.%s" % (
+            sink.path, sink.span[0], table, low)).encode("utf-8")).hexdigest()[:16]
+        names, found, assumed_ids = self.bucket(f, sink, fid)
+        entry = self.finding(fid, "php.xss.stored", f, sink, conf,
+                             "Stored cross-site scripting: %s saved in %s reaches %s"
+                             % (f.origin.label, name, sink.name))
+        entry["limitations"].append("One page stores the value and another request prints it. The scan does not "
+                                    "check that both use the same row.")
+        if not text:
+            entry["limitations"].append("The SQL file declares %s as %s. A column of this type cannot store HTML."
+                                        % (name, kind))
+        assumed = bool(f.assumed)
+        finding = found.get(fid)
+        if finding is None:
+            if not self.make_room(found, assumed_ids, assumed, names):
+                return
+            finding = found[fid] = dict(entry, stored={"table": table, "column": name.partition(".")[2],
+                                                       "type": kind, "writes": {}})
+            if assumed:
+                assumed_ids.add(fid)
+        if not assumed:
+            assumed_ids.discard(fid)
+        writes = finding["stored"]["writes"]
+        key = path, span[0], f.origin.path, f.origin.span[0]
+        old = writes.get(key)
+        if old is None or vr.CONFIDENCE_RANK[conf] < vr.CONFIDENCE_RANK[old["confidence"]]:
+            writes[key] = {
+                "path": path, "span": span_dict(span), "scope": scope,
+                "read": {"path": read_path, "span": span_dict(read_span)},
+                **{field: entry[field] for field in (
+                    "source", "steps", "sanitizers", "confidence", "interprocedural", "limitations", "title")}}
+
+    @staticmethod
+    def finish_stored(finding):
+        """Sort the writes of a stored finding. The best write gives the finding its source and its flow."""
+        stored = finding["stored"]
+        writes = sorted(stored["writes"].values(), key=lambda w: (
+            vr.CONFIDENCE_RANK[w["confidence"]], w["path"], w["span"]["start_byte"], w["source"]["span"]["start_byte"]))
+        reads = [w.pop("read") for w in writes]
+        for field in ("source", "steps", "sanitizers", "confidence", "interprocedural", "limitations", "title"):
+            finding[field] = writes[0][field]
+        stored.update(read=reads[0], writes=writes[:MAX_WRITES], writes_omitted=max(0, len(writes) - MAX_WRITES))
 
     # ------------------------------------------------------------------- run
     def run(self):
@@ -1533,6 +1663,9 @@ class Engine:
         }
 
     def result(self):
+        for finding in (*self.findings.values(), *self.suppressed.values()):
+            if "stored" in finding:
+                self.finish_stored(finding)
         ordered, cut = self.ordered(self.findings.values(), self.assumed_ids, self.capped, "Finding")
         truncated = self.truncated or cut
         extra = {}
@@ -1575,7 +1708,7 @@ class Engine:
                 "unknown_calls": len(self.unknown),
                 "project_calls_resolved": len(self.resolved),
                 "forked_calls": len(self.forked),
-                "property_flows": sum(1 for v in self.props.values() if v),
+                "property_flows": sum(1 for k, v in self.props.items() if v and not k[0].startswith(TABLE_KEY)),
             },
             "diagnostics": self.diagnostics[:MAX_DIAGNOSTICS],
             "limitations": list(self.limitations),
@@ -1603,6 +1736,8 @@ class Scope:
         self.closure_seen = closure_seen if closure_seen is not None else {}  # signature -> result
         self.returned = ()            # facts that the `return` statements of a closure give
         self.types = {}               # variable -> classes from `new`; None after any other write
+        self.texts = {}               # variable -> SQL text of its last plain assignment, sv.HOLE for unknown parts
+        self.sql_prefix = ""          # the SQL text before the expression that is evaluated
         self.param_keys = {}          # parameter -> key symbol
         self.loop_keys = {}           # variable of a loop over a fixed list -> literal key in this round
         self.loop_rounds = 1          # product of the rounds of these loops
@@ -2518,6 +2653,7 @@ class Scope:
         if ty == "variable_name":
             name = self.vname(target)
             self.types[name] = None
+            self.texts.pop(name, None)
             self.set_facts(st, name, t_step(
                 t, (self.path, span_of(step_node or target), "assigned to $" + name)))
         elif ty == "list_literal":
@@ -2635,6 +2771,12 @@ class Scope:
     def ev(self, node, st):
         if node is None:
             return ()
+        if self.sql_prefix and node.type not in TEXT_NODES:  # for example call arguments start a new text
+            outer, self.sql_prefix = self.sql_prefix, ""
+            try:
+                return self.ev(node, st)
+            finally:
+                self.sql_prefix = outer
         self.tick()
         h = _EV.get(node.type)
         if h is None:
@@ -2739,7 +2881,10 @@ class Scope:
         t = self.ev(right, st)
         created = self.new_class(right) if left is not None and left.type == "variable_name" else None
         known = self.types.get(self.vname(left), NONE) if created else None
+        text = self.holed(right) if self.eng.database is not None else None
         self.assign(left, t, st, node)
+        if text is not None and left is not None and left.type == "variable_name":
+            self.texts[self.vname(left)] = text
         if known is not None:
             self.types[self.vname(left)] = known | {created}
         return t
@@ -2754,11 +2899,22 @@ class Scope:
 
     def ev_augmented(self, node, st):
         left = node.child_by_field_name("left")
-        t = self.ev(node.child_by_field_name("right"), st)
+        right = node.child_by_field_name("right")
         op = self.op_of(node)
+        name = before = None
+        if op == ".=" and self.eng.database is not None and left is not None and left.type == "variable_name":
+            name = self.vname(left)
+            before = self.texts.get(name, sv.HOLE)
+            self.sql_prefix = before
+        t = self.ev(right, st)
+        if name is not None:
+            self.sql_prefix = ""
+            t = self.mark_column(t, before)
         if op in (".=", "??="):
             new = t_join(self.ev(left, st), t)
             self.assign(left, new, st, node)
+            if name is not None:
+                self.texts[name] = self.capped_text(before + self.holed(right))
             return new
         if op != "+=" or left is None or left.type != "subscript_expression":  # `+=` can join two arrays
             self.assign(left, (), st)
@@ -2770,17 +2926,31 @@ class Scope:
         while n is not None and n.type == "binary_expression":
             chain.append((self.op_of(n), n.child_by_field_name("right")))
             n = n.child_by_field_name("left")
+        columns = self.eng.database is not None
+        outer = self.sql_prefix
         acc = self.ev(n, st)
         sql_before = self.sql_text(n) or ""
+        if columns:
+            text = outer + self.holed(n)
+            if chain[-1][0] == ".":
+                acc = self.mark_column(acc, outer)
         for op, right in reversed(chain):
+            if columns:
+                self.sql_prefix = text if op == "." else ""
             value = self.ev(right, st)
             if op == ".":
                 acc = t_text(acc)
                 value = mark_sql_position(t_text(value), sql_before)
                 sql_before += self.sql_text(right) or ""
+                if columns:
+                    value = self.mark_column(value, text)
+                    text = self.capped_text(text + self.holed(right))
             else:
                 sql_before = ""
+                if columns:
+                    text = sv.HOLE
             acc = t_join(acc, value) if op in KEEP_OPS else ()
+        self.sql_prefix = outer
         return acc
 
     def ev_conditional(self, node, st):
@@ -2859,28 +3029,38 @@ class Scope:
                 t = t_join(t, self.ev(arm.child_by_field_name("return_expression"), st))
         return t
 
-    def interpolated(self, node, st, sql_before=None):
+    def interpolated(self, node, st, sql_before=None, holed=None):
         t = ()
         if sql_before is None:
             sql_before = []
+        columns = self.eng.database is not None
+        if holed is None:
+            holed = [self.sql_prefix] if columns else []
         for c in node.named_children:
             ty = c.type
             if ty == "string_content":
                 sql_before.append(self.text(c))
+                holed.append(sql_before[-1])
                 continue
             if ty == "escape_sequence":
                 sql_before.append(self.decode_double(self.text(c)))
+                holed.append(sql_before[-1])
                 continue
             if ty in ("comment", "heredoc_start", "heredoc_end"):
                 continue
             if ty == "heredoc_body":
-                t = t_join(t, self.interpolated(c, st, sql_before))
+                t = t_join(t, self.interpolated(c, st, sql_before, holed))
             elif ty == "dynamic_variable_name":
                 inner = self.first_named(c)
                 if inner is not None and inner.type == "name":
                     t = t_join(t, t_text(st.get(self.text(inner), ())))
+                holed.append(sv.HOLE)
             else:
-                t = t_join(t, mark_sql_position(t_text(self.ev(c, st)), "".join(sql_before)))
+                value = mark_sql_position(t_text(self.ev(c, st)), "".join(sql_before))
+                if columns:
+                    value = self.mark_column(value, self.capped_text("".join(holed)))
+                    holed.append(self.holed(c))
+                t = t_join(t, value)
         return t
 
     def ev_encapsed(self, node, st):
@@ -2985,7 +3165,11 @@ class Scope:
         if fn is None:
             return ()
         if fn.type in ("name", "qualified_name", "relative_name"):
-            return self.call_named(node, self.text(fn), args, ats, st)
+            result = self.call_named(node, self.text(fn), args, ats, st)
+            if self.eng.database is None:
+                return result
+            name = self.text(fn).rpartition("\\")[2].lower()
+            return self.database_call(node, name, ats[0] if ats else (), args, ats, st, result)
         ft = tuple(f for f in self.ev(fn, st) if not is_marker(f))
         if ft:
             self.report(self.mk_sink("code_injection", "dynamic_call", node, None,
@@ -3262,6 +3446,181 @@ class Scope:
                 return
         self.report(self.mk_sink("header_injection", "header", node, 0, "header() argument 1"), ats[0])
 
+    # ----------------------------------------------------------- stored values
+    def capped_text(self, text):
+        return text if len(text) <= MAX_SQL_TEXT else sv.HOLE
+
+    def holed(self, node, depth=0):
+        """The SQL text of an expression, with sv.HOLE for each part that is not constant."""
+        while node is not None and node.type == "parenthesized_expression":
+            node = self.first_named(node)
+        if node is None or depth > 12:
+            return sv.HOLE
+        ty = node.type
+        if ty == "string":
+            return self.capped_text(self.sql_text(node))
+        if ty == "variable_name":
+            return self.texts.get(self.vname(node), sv.HOLE)
+        parts = []
+        if ty in ("encapsed_string", "heredoc", "heredoc_body"):
+            for c in node.named_children:
+                if c.type == "string_content":
+                    parts.append(self.text(c))
+                elif c.type == "escape_sequence":
+                    parts.append(self.decode_double(self.text(c)))
+                elif c.type not in ("comment", "heredoc_start", "heredoc_end"):
+                    parts.append(self.holed(c, depth + 1))
+        elif ty == "binary_expression" and self.op_of(node) == ".":
+            while node.type == "binary_expression" and self.op_of(node) == ".":
+                parts.append(self.holed(node.child_by_field_name("right"), depth + 1))
+                node = node.child_by_field_name("left")
+            parts.append(self.holed(node, depth + 1))
+            parts.reverse()
+        else:
+            return sv.HOLE
+        return self.capped_text("".join(parts))
+
+    def mark_column(self, t, sql_before):
+        """Record the column of each value that stands in quotes (or that is quoted) in the text of a write."""
+        if not t or not sql_before:
+            return t
+        quoted = open_quote(sql_before) is not None
+        wanted = [not f.column and not is_marker(f) and (quoted or "sqli" in f.neut) for f in t]
+        column = sv.written_column(sql_before, self.eng.database.tables) if any(wanted) else None
+        if column is None:
+            return t
+        return tuple(f._replace(column=column) if mark else f for f, mark in zip(t, wanted))
+
+    def write_column(self, column, t, path, span):
+        """Keep the values that the database call at ``path`` and ``span`` writes to a column."""
+        table, name = column
+        low = name.lower()
+        for f in t:
+            # An escaped value is safe. A value from the database is not written again: no chains.
+            if is_marker(f) or f.stored or "xss" in f.neut:
+                continue
+            self.eng.written.setdefault(table, {}).setdefault(low, name)
+            step = (path, span, "written to %s.%s" % (table, name))
+            self.put_prop(TABLE_KEY + table, low, f._replace(
+                at=(), minus=NONE, column=(), stored=Stored(table, name, path, span, self.info, None, None),
+                steps=cap_steps(f.steps + (step,))))
+
+    def select_rows(self, node, selected):
+        """The result set of a SELECT: rows at any key, with the written values of each column under its row keys."""
+        eng = self.eng
+        out = []
+        for item in selected:
+            tables = item.tables
+            if item.column is not None:
+                low = item.column.lower()
+                tables = [t for t in tables if low in eng.declared.get(t, ())] or tables
+            for table in tables:
+                key = TABLE_KEY + table, "*" if item.column is None else low
+                if self.owner is not None:
+                    eng.prop_readers.setdefault(key, set()).add(self.owner.id)
+                else:
+                    eng.main_reads.add(key)
+                for column in sorted(eng.written.get(table, ())) if item.column is None else (low,):
+                    for f in eng.props.get((key[0], column), ()):
+                        name = eng.column_name(table, column)
+                        neut = f.neut | OTHER_CLASSES
+                        if neut >= ALL:
+                            continue
+                        step = (self.path, span_of(node), "read from %s.%s" % (table, name))
+                        f = f._replace(neut=neut, inter=True, steps=cap_steps(f.steps + (step,)),
+                                       stored=f.stored._replace(read_path=self.path, read_span=span_of(node)))
+                        out.extend(f._replace(at=(ANY, row_key))
+                                   for row_key in ((name,) if item.column is None else item.keys))
+        return bounded(out)
+
+    def database_call(self, node, name, receiver, args, ats, st, result):
+        """What a call does with the database, in addition to ``result``.
+
+        ``receiver``: facts of the object of a method call, or of the first argument of a function call.
+        """
+        sql = self.eng.sql_of(self.path, node)
+        if sql is None:
+            return self.use_statement(node, name, receiver, args, ats, st, result)
+        texts, selected = sql
+        tables = self.eng.database.tables
+        for t in ats:
+            for f in t:
+                if f.column:
+                    self.write_column(f.column, (f,), self.path, span_of(node))
+        if name in ("mysqli_execute_query", "execute_query"):
+            position = 2 if name == "mysqli_execute_query" else 1
+            if len(ats) > position:
+                for text in texts:
+                    self.write_values(sv.placeholder_columns(text, tables), ats[position], self.path, span_of(node))
+        if name in ("prepare", "mysqli_prepare"):
+            for text in texts:
+                positions, names = sv.placeholder_columns(text, tables)
+                if any(positions) or any(names.values()):  # only a write has columns for its placeholders
+                    origin = Origin(self.path, span_of(node), "statement", text, "high", None, False)
+                    result = t_join(result, (Fact(origin, (), NONE, NONE, (), False),))
+        return t_join(result, self.select_rows(node, selected)) if selected else result
+
+    def write_values(self, placeholders, values, path, span):
+        """Write the elements of the array that fills the placeholders of a statement."""
+        positions, names = placeholders
+        for index, column in enumerate(positions):
+            if column:
+                self.write_column(column, t_map(values, select, str(index)), path, span)
+        for name, columns in names.items():
+            value = t_join(t_map(values, select, name), t_map(values, select, ":" + name))
+            for column in filter(None, columns):
+                self.write_column(column, value, path, span)
+
+    def use_statement(self, node, name, receiver, args, ats, st, result):
+        """Values that are bound to a prepared write, and rows that are fetched from a result."""
+        function = node.type == "function_call_expression"
+        if function and not name.startswith("mysqli_"):
+            return result
+        first = 1 if function else 0  # position of the first argument after the statement
+        for f in receiver:
+            if f.origin.kind == "statement":
+                self.bind_values(f.origin, name, first, args, ats)
+        if not any(f.stored for f in receiver):
+            return result
+        row = t_map(receiver, select, ANY)
+        given = args[first].node if len(args) > first else None
+        if name in vr.ROW_FETCHES:
+            return row
+        if name in vr.ALL_ROW_FETCHES:
+            if given is not None and self.text(given).lower().endswith("fetch_column"):
+                return t_place(t_map(row, select, "0"), (ANY,))
+            return receiver
+        if name in vr.COLUMN_FETCHES:
+            key = "0" if given is None else literal_key(self.data, given)
+            return t_map(row, select, ANY if key is None else key)
+        if name in vr.RESULT_BINDS:
+            for index, a in enumerate(args[first:]):
+                self.assign(a.node, t_map(row, select, str(index)), st, node)
+        return result
+
+    def bind_values(self, statement, name, first, args, ats):
+        """``bind_param``, ``execute``, ``bindValue`` or ``bindParam`` of a prepared write."""
+        placeholders = sv.placeholder_columns(statement.label, self.eng.database.tables)
+        positions, names = placeholders
+        path, span = statement.path, statement.span  # the call with the SQL text
+        if name in ("bind_param", "mysqli_stmt_bind_param") and len(args) > first:
+            types = self.lit(args[first].node) or ""
+            for index, column in enumerate(positions[:len(args) - first - 1]):
+                if column and types[index:index + 1] not in ("i", "d"):  # the database gets a number
+                    self.write_column(column, ats[first + 1 + index], path, span)
+        elif name in ("execute", "mysqli_stmt_execute") and len(args) > first:
+            self.write_values(placeholders, ats[first], path, span)
+        elif name in ("bindvalue", "bindparam") and len(args) > 1:
+            key = literal_key(self.data, args[0].node)
+            if key is None:
+                return
+            if INT_KEY.match(key):
+                columns = positions[int(key) - 1:int(key)] if int(key) > 0 else []
+            else:
+                columns = names.get(key.lstrip(":"), [])
+            for column in filter(None, columns):
+                self.write_column(column, ats[1], path, span)
+
     # ---------------------------------------------------------- project calls
     def fork(self, decls, node, args, ats):
         """Follow every candidate of an ambiguous call and mark the results as assumed."""
@@ -3436,6 +3795,8 @@ class Scope:
                     neut = f.neut | used.neut
                     if neut >= ALL or kind == "hit" and neutralized(effect.target.cls, neut):
                         continue
+                    if kind == "property" and effect.target[0].startswith(TABLE_KEY) and (f.stored or "xss" in neut):
+                        continue  # no chain of writes, and an escaped value is safe
                     path = follow(f, used, bind)
                     if path is None:
                         continue
@@ -3444,7 +3805,8 @@ class Scope:
                     new = Fact(
                         f.origin, cap_steps(steps), neut, f.weak | used.weak, (f.sans + used.sans)[:MAX_SANITIZERS],
                         True, f.assumed | used.assumed | assumed, **path, reviewed=base | used.reviewed,
-                        rewritten=f.origin.param is not None and (f.rewritten or used.rewritten))
+                        rewritten=f.origin.param is not None and (f.rewritten or used.rewritten),
+                        column=used.column or f.column, stored=used.stored or f.stored)
                     if kind == "return":
                         if mark and param == self.eng.reviews[decl.id][2]:
                             new, = t_reviewed((new,), mark)
@@ -3466,12 +3828,18 @@ class Scope:
         obj = node.child_by_field_name("object")
         nm = node.child_by_field_name("name")
         args = self.args_of(node.child_by_field_name("arguments"))
-        self.ev(obj, st)
+        receiver = self.ev(obj, st)
         ats = self.ev_args(args, st)
         if nm is None or nm.type != "name":
             return ()
         mname = self.text(nm).lower()
         self.changes_arguments(mname, args, st)
+        result = self.member_call(node, obj, nm, mname, args, ats)
+        if self.eng.database is None:
+            return result
+        return self.database_call(node, mname, receiver, args, ats, st, result)
+
+    def member_call(self, node, obj, nm, mname, args, ats):
         n = len(args)
         if mname in vr.WP_REQUEST_METHODS:
             return self.source(node, "wp_request_param", self.text(node), "medium")
@@ -3576,9 +3944,10 @@ class Scope:
             return self.call_receiver(scope, mname, node, args, ats)
         class_key = self.scope_class(scope)
         decl = self.eng.find_method(class_key, mname) if class_key else None
-        if decl is not None:
-            return self.call_project(decl, node, args, ats)
-        return self.unknown_method(node, ats)
+        result = self.call_project(decl, node, args, ats) if decl is not None else self.unknown_method(node, ats)
+        if self.eng.database is None:
+            return result
+        return self.database_call(node, mname, (), args, ats, st, result)
 
     def scope_class(self, scope):
         """Class key of `self`, `static`, `parent` or a class name before `::`, or None."""
@@ -3701,9 +4070,9 @@ _EX = {
 }
 
 
-def scan_project(sources, *, max_findings=2000, reviews=None):
-    """Scan (path, bytes) PHP sources and return the taint report."""
-    return Engine(list(sources), max_findings, reviews).run()
+def scan_project(sources, *, max_findings=2000, reviews=None, database=None):
+    """Scan (path, bytes) PHP sources and return the taint report. ``database``: see the module text."""
+    return Engine(list(sources), max_findings, reviews, database).run()
 
 
 def describe_functions(sources, ids):

@@ -1,4 +1,6 @@
 // The provider CLIs perform authentication. Never persist prompts or codes in browser storage.
+import {setModels} from "./model_picker.js";
+
 const panel = document.getElementById("connect-accounts");
 const setup = panel?.querySelector("[data-connect-setup]");
 const rows = panel ? Array.from(panel.querySelectorAll("[data-account]")) : [];
@@ -7,6 +9,7 @@ const error = panel?.querySelector("[data-connect-error]");
 let version = 0;
 let fast = 0;
 
+// `models` is the number of models that the connected account can use.
 function show(row, state, models, connector, login) {
     const label = row.querySelector(".connect-state");
     const button = row.querySelector("[data-connect-action]");
@@ -14,13 +17,13 @@ function show(row, state, models, connector, login) {
     let text = "Not connected", action = "Connect", disabled = !connector, hint = "";
     // The broker keeps advertising a model for a few seconds after its stream closes.
     const leaving = Number(row.dataset.leaving || 0);
-    if (leaving && (!models.length || state !== "off" || Date.now() > leaving)) delete row.dataset.leaving;
-    if (row.dataset.leaving && models.length) {
+    if (leaving && (!models || state !== "off" || Date.now() > leaving)) delete row.dataset.leaving;
+    if (row.dataset.leaving && models) {
         text = "Disconnecting\u2026";
         action = "Disconnecting\u2026";
         disabled = true;
-    } else if (models.length) {
-        text = "Connected \u00b7 " + models.join(", ");
+    } else if (models) {
+        text = "Connected \u00b7 " + models + (models === 1 ? " model" : " models");
         action = "Disconnect";
         disabled = !connector;
     } else if (state === "on") {
@@ -44,16 +47,20 @@ function show(row, state, models, connector, login) {
         text = "Sign-in not completed";
         action = "Try again";
         hint = "The sign-in failed or expired. Start again to get a new link.";
+    } else if (state === "no_models") {
+        text = "No models available";
+        action = "Try again";
+        hint = row.dataset.cli + " is signed in, but it reported no model that this account can use.";
     } else if (state === "needs_cli") {
         text = "Not installed";
         action = "Try again";
         hint = row.dataset.cli + " isn't installed on this computer yet. Install it once, then choose Try again.";
     }
     label.textContent = text;
-    label.dataset.state = models.length ? "connected" : "waiting";
+    label.dataset.state = models ? "connected" : "waiting";
     button.textContent = action;
     button.disabled = disabled;
-    button.dataset.op = models.length || state === "on" || action === "Cancel" ? "disconnect" : "connect";
+    button.dataset.op = models || state === "on" || action === "Cancel" ? "disconnect" : "connect";
     const box = row.querySelector("[data-login]");
     if (box) {
         const link = box.querySelector("[data-login-link]");
@@ -70,7 +77,7 @@ function show(row, state, models, connector, login) {
     }
     help.hidden = !hint;
     help.replaceChildren(hint);
-    if (state === "needs_cli" && !models.length) {
+    if (state === "needs_cli" && !models) {
         const link = document.createElement("a");
         link.href = row.dataset.install;
         link.target = "_blank";
@@ -81,26 +88,14 @@ function show(row, state, models, connector, login) {
     row.dataset.state = state;
 }
 
-// Keep the upload form's model choices in step. The option a user has selected is left alone;
-// the server still rejects a model that is no longer available.
-function syncPicker(providers) {
-    for (const [provider, model] of Object.entries(providers || {})) {
-        for (const option of document.querySelectorAll('select[name="review_provider"] option[value="' + provider + '"]')) {
-            if (option.selected) continue;
-            option.dataset.label ||= option.textContent.split(" \u00b7 ")[0].trim();
-            option.disabled = !model;
-            option.textContent = option.dataset.label + " \u00b7 " + (model || "Setup required");
-        }
-    }
-}
-
 function render(overview) {
     panel.dataset.connector = overview.connector ? "ready" : "missing";
     setup.hidden = overview.connector;
     for (const row of rows) {
-        const account = overview.accounts?.[row.dataset.account] || {state: "off", models: []};
-        show(row, account.state, account.models || [], overview.connector, account.login);
-        syncPicker(account.providers);
+        const account = overview.accounts?.[row.dataset.account] || {state: "off", providers: {}};
+        const providers = Object.entries(account.providers);
+        show(row, account.state, providers.reduce((sum, [, models]) => sum + models.length, 0), overview.connector, account.login);
+        for (const [provider, models] of providers) setModels(provider, models);
     }
 }
 
@@ -139,9 +134,9 @@ async function act(row, button, fields) {
         // Show the request at once; the connector's own state replaces it within a few seconds.
         if (op === "disconnect") {
             row.dataset.leaving = String(Date.now() + 20000);
-            show(row, "off", (row.querySelector(".connect-state").dataset.state === "connected") ? ["\u2026"] : [], true);
+            show(row, "off", (row.querySelector(".connect-state").dataset.state === "connected") ? 1 : 0, true);
         } else {
-            show(row, "starting", [], true);
+            show(row, "starting", 0, true);
         }
     } catch {
         button.disabled = false;
@@ -173,8 +168,7 @@ if (panel) {
             await act(row, submit, {code, attempt: form.parentElement.dataset.attempt});
             submit.disabled = false;
         });
-        const models = row.dataset.models ? row.dataset.models.split(", ") : [];
-        show(row, row.dataset.state, models, panel.dataset.connector === "ready");
+        show(row, row.dataset.state, Number(row.dataset.models), panel.dataset.connector === "ready");
     }
     document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
     refresh().then(schedule);

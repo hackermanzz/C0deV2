@@ -21,7 +21,7 @@ findings use proven paths only.
 A plain PHP page is open. Its entry records in ``session_spans`` the code that runs
 only with a session (see page_conditions). A finding with its sink there has the
 exposure ``authenticated`` for that page. A key that a visitor gets without a login,
-for example a cart, does not count.
+for example a cart, does not count. ``session_check_findings`` reports a login check that stops nobody on PHP 8.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ from collections import Counter, defaultdict, deque
 from tree_sitter import Node, Parser
 
 from codevisor.analysis.hook_values import Evaluator, Unknown
-from codevisor.analysis.page_conditions import guest_keys, session_regions
+from codevisor.analysis.page_conditions import INCLUDES, guest_keys, included, session_regions
 from codevisor.analysis.php_symbols import PHP, inspect_source, php_fold
 from codevisor.analysis.taint_engine import MAX_CANDIDATES
 
@@ -87,6 +87,14 @@ EXPOSURE_POINTS = {"unauthenticated": 25, "authenticated": 10,
                    "possibly_unauthenticated": 8, "possibly_authenticated": 4, "unknown": 0}
 CAPABILITY_PENALTY = 10
 
+SESSION_CHECK_RULE = "php.authz.session_check"
+SESSION_CHECK_REASON = ('Without a login, this check compares 0 with an empty string. On PHP 8, 0 == "" is false, so the '
+                        "check does not stop the visitor and the code behind it runs")
+SESSION_CHECK_LIMITATIONS = [
+    'On PHP 7, 0 == "" is true and this check works. The scan does not know the PHP version of the server.',
+    "The scan does not decide what the code behind the check shows or changes.",
+]
+
 LIMITATIONS = [
     "Hook names, shortcode tags and callbacks are resolved from literals, and from bounded constant evaluation "
     "through variables, parameters filled by project callers, foreach over literal arrays, class constants, "
@@ -101,6 +109,8 @@ LIMITATIONS = [
     "Inheritance, imports and dynamic dispatch beyond the rules above are not resolved; $this->$name() with "
     "$name read from the request is expanded to the class's public methods, and $this->prop->m() resolves "
     "through a single $this->prop = new C() assignment.",
+    "A login check that compares 0 with an empty string is reported only if its other branch stops the page or "
+    "redirects. Checks in class methods are not followed.",
     "Files with parse errors contribute registrations on a best-effort basis but no call graph.",
 ]
 
@@ -671,8 +681,11 @@ def _label(f: _File, node: Node, arg_nodes: list[Node], keep: int) -> str:
     return f"{base}({shown}, …)" if shown else f"{base}(…)"
 
 
-def _script_entry(f: _File):
-    """Return the first top-level request read when the file is a directly reachable script."""
+def _script_entry(f: _File, needs_read: bool = True):
+    """Return the first top-level request read when the file is a directly reachable script.
+
+    Without ``needs_read``, the first statement is enough when nothing reads the request.
+    """
     statements = []
     for child in f.root.named_children:
         if child.type == "namespace_definition":
@@ -680,10 +693,11 @@ def _script_entry(f: _File):
             statements.extend(body.named_children if body is not None else [])
         else:
             statements.append(child)
-    guarded = False
+    guarded, first = False, None
     for statement in statements:
         if statement.type in SKIP_FOR_SCRIPT or statement.type in {"php_tag", "text", "comment", "text_interpolation"}:
             continue
+        first = first or statement
         read = None
         stack = [statement]
         while stack and read is None:
@@ -699,7 +713,7 @@ def _script_entry(f: _File):
         chunk = f.data[statement.start_byte:statement.end_byte]
         if len(chunk) <= 400 and DIRECT_ACCESS.search(chunk) and EXIT_WORD.search(chunk):
             guarded = True
-    return None
+    return None if needs_read or guarded else first
 
 
 def _wrapper_guard_names(project: _Project, method: str) -> set[str]:
@@ -807,7 +821,9 @@ def _session_spans(project: _Project, page_unit: tuple[str, int], reach: dict, g
     return sorted(spans, key=lambda item: (item["path"], item["span"]["start_byte"], item["span"]["end_byte"]))
 
 
-def discover_entry_points(sources: list[tuple[str, bytes]]) -> dict:
+def discover_entry_points(sources: list[tuple[str, bytes]], outputs=()) -> dict:
+    """``outputs``: files that print a stored value or have an open login check. The result then has ``output_pages``:
+    entries for those of them that a browser can open although they read no request value."""
     project = _Project(sources)
     entries: list[dict] = []
     unresolved = 0
@@ -852,6 +868,32 @@ def discover_entry_points(sources: list[tuple[str, bytes]]) -> dict:
 
     uses_session = any(b"_SESSION" in f.data for f in project.files.values())
     guest = guest_keys(project) if uses_session else frozenset()
+
+    def script(path, f, read):
+        """The entry of a page whose code starts to work at the node ``read``."""
+        file_span = f.decls[0].span if f.decls else {"start_byte": 0, "end_byte": len(f.data),
+                                                     "start_line": 1, "end_line": 1}
+        unit = (path, 0) if f.valid else None
+        reach = project.reach(unit) if unit else {}
+        handler = {"spelling": "{main}", "path": path, "span": dict(file_span), "name": "{main}"}
+        reach_items = sorted(({"path": u[0], "span": dict(project.unit_span(u)), "hops": hops,
+                               **({"main_only": True} if u[1] == 0 else {})}
+                              for u, (hops, _, _) in reach.items()),
+                             key=lambda item: (item["hops"], item["path"], item["span"]["start_byte"]))
+        if not reach_items:
+            reach_items = [{"path": path, "span": dict(file_span), "hops": 0, "main_only": True}]
+        registration = _span(read)
+        session = _session_spans(project, unit, reach, guest) if unit and uses_session else []
+        return {
+            "id": _stable_id("E", 12, "script", path, registration["start_byte"], "", "", "{main}", ""),
+            "kind": "script", "hook": None, "route": None, "methods": None,
+            "unauthenticated": True, "permission_callback": None,
+            "registration": {"path": path, "span": registration},
+            "handler": handler, "guards": _collect_guards(project, reach), "reach": reach_items,
+            "assumed_reach": project.assumed_reach(unit) if unit is not None else [],
+            **({"session_spans": session} if session else {}),
+        }
+
     for path, f in project.files.items():
         for node in _walk(f.root):
             if node.type in {"function_call_expression", "member_call_expression"}:
@@ -864,32 +906,19 @@ def discover_entry_points(sources: list[tuple[str, bytes]]) -> dict:
 
         read = _script_entry(f)
         if read is not None:
-            file_span = f.decls[0].span if f.decls else {"start_byte": 0, "end_byte": len(f.data),
-                                                         "start_line": 1, "end_line": 1}
-            unit = (path, 0) if f.valid else None
-            reach = project.reach(unit) if unit else {}
-            handler = {"spelling": "{main}", "path": path, "span": dict(file_span), "name": "{main}"}
-            reach_items = sorted(({"path": u[0], "span": dict(project.unit_span(u)), "hops": hops,
-                                   **({"main_only": True} if u[1] == 0 else {})}
-                                  for u, (hops, _, _) in reach.items()),
-                                 key=lambda item: (item["hops"], item["path"], item["span"]["start_byte"]))
-            if not reach_items:
-                reach_items = [{"path": path, "span": dict(file_span), "hops": 0, "main_only": True}]
-            registration = _span(read)
-            session = _session_spans(project, unit, reach, guest) if unit and uses_session else []
-            entries.append({
-                "id": _stable_id("E", 12, "script", path, registration["start_byte"], "", "", "{main}", ""),
-                "kind": "script", "hook": None, "route": None, "methods": None,
-                "unauthenticated": True, "permission_callback": None,
-                "registration": {"path": path, "span": registration},
-                "handler": handler, "guards": _collect_guards(project, reach), "reach": reach_items,
-                "assumed_reach": project.assumed_reach(unit) if unit is not None else [],
-                **({"session_spans": session} if session else {}),
-            })
+            entries.append(script(path, f, read))
 
     entries.sort(key=lambda e: (e["registration"]["path"], e["registration"]["span"]["start_byte"], e["id"]))
-    return {"schema": SCHEMA, "entries": entries, "handlers_unresolved": unresolved,
-            "diagnostics": list(project.diagnostics), "limitations": list(LIMITATIONS)}
+    result = {"schema": SCHEMA, "entries": entries, "handlers_unresolved": unresolved,
+              "diagnostics": list(project.diagnostics), "limitations": list(LIMITATIONS)}
+    if outputs:
+        known = {entry["registration"]["path"] for entry in entries if entry["kind"] == "script"}
+        parts = {included(project, f, node, f.path) for f in project.files.values() for node in _walk(f.root)
+                 if node.type in INCLUDES}
+        pages = [(path, project.files[path]) for path in sorted(set(outputs) - known - parts) if path in project.files]
+        starts = [(path, f, _script_entry(f, needs_read=False)) for path, f in pages]
+        result["output_pages"] = [script(path, f, start) for path, f, start in starts if start is not None]
+    return result
 
 
 def _route_part(project: _Project, f: _File, node: Node) -> str | None:
@@ -1319,6 +1348,33 @@ def _authz_finding(project, entry, rule_class, scope, label, target, call, name,
     return finding
 
 
+def session_check_findings(sources: list[tuple[str, bytes]], entries: dict, checks: dict) -> list[dict]:
+    """One finding for each page and login check that stops nobody on PHP 8. ``checks``: see php8_open_checks."""
+    project = _project_for(sources)
+    findings = []
+    for entry in (*entries["entries"], *entries.get("output_pages", ())):
+        page = entry["registration"]
+        for f, condition, keys in checks.get(page["path"], ()) if entry["kind"] == "script" else ():
+            names = ", ".join(f"$_SESSION['{key}']" for key in keys)
+            sink = {"path": f.path, "span": _span(condition)}
+            findings.append({
+                "id": _stable_id("F", 16, SESSION_CHECK_RULE, f.path, condition.start_byte, page["path"]),
+                "rule": SESSION_CHECK_RULE, "class": "missing_authorization", "cwe": "CWE-862",
+                "title": f"Login check of {_clip(names, 80)} does not stop a visitor on PHP 8",
+                "severity": "high", "confidence": "high",
+                "source": {"path": page["path"], "span": dict(page["span"]), "kind": "entry_registration",
+                           "label": "page opened without a login"},
+                "sink": {**sink, "name": "login check", "argument": None, "label": _clip(f.text(condition))},
+                "scope": _scope_of(entry, project),
+                "steps": [{"path": page["path"], "span": dict(page["span"]),
+                           "reason": "A visitor opens the page without a login"},
+                          {**sink, "reason": SESSION_CHECK_REASON}],
+                "sanitizers": [], "interprocedural": f.path != page["path"],
+                "limitations": list(SESSION_CHECK_LIMITATIONS), "entry_id": entry["id"],
+            })
+    return findings
+
+
 # -- annotation -------------------------------------------------------------
 
 def priority_score(finding: dict, reachability: dict) -> int:
@@ -1388,24 +1444,60 @@ def _for_sink(entry: dict, sink: dict | None) -> dict:
     return {**entry, "unauthenticated": False, "guards": {**entry["guards"], "logged_in": [True]}}
 
 
+def _reach(index: list[dict], scope: dict | None, sink: dict | None, source: dict | None) -> tuple[dict, str | None]:
+    """Reachability of one place, and the limitation to add when only an assumed path reaches it."""
+    matched, nearest = _entries_for_scope(index, scope, source)
+    assumed = not matched
+    if assumed:
+        matched, nearest = _entries_for_scope(index, scope, source, "assumed_reach")
+    matched = [_for_sink(entry, sink) for entry in matched]
+    reachability = _reachability(matched, {ident: item["hops"] for ident, item in nearest.items()}, assumed)
+    if not (assumed and matched):
+        return reachability, None
+    first = nearest[reachability["entries"][0]["id"]]
+    return reachability, ("No proven call path from an entry point reaches this code. The nearest path assumes that "
+                          + " and that ".join(first["guesses"]) + ".")
+
+
+def _annotate_stored(index: list[dict], finding: dict) -> None:
+    """A stored finding: the attacker enters at a write, and the value leaves at the sink.
+
+    The finding takes its flow and reachability from the write that is easiest to reach.
+    """
+    stored = finding["stored"]
+    for write in stored["writes"]:
+        write["reachability"], note = _reach(index, write["scope"], write, write["source"])
+        if note:
+            write["limitations"] = [*write["limitations"], note]
+    stored["writes"].sort(key=lambda write: (
+        -CONFIDENCE_POINTS[write["confidence"]], -EXPOSURE_POINTS[write["reachability"]["exposure"]],
+        write["path"], write["span"]["start_byte"]))
+    first = stored["writes"][0]
+    for key in ("source", "steps", "sanitizers", "confidence", "interprocedural", "limitations", "title"):
+        finding[key] = first[key]
+    finding["reachability"] = first["reachability"]
+    # The source belongs to the writing request, so it must not add entries to the output.
+    stored["output_reachability"] = _reach(index, finding.get("scope"), finding.get("sink"), None)[0]
+    for write in stored["writes"]:
+        for key in ("scope", "sanitizers", "limitations", "title", "interprocedural"):
+            del write[key]
+
+
 def annotate_findings(report: dict, entries: dict) -> dict:
     result = copy.deepcopy(report)
     index = [e for e in entries.get("entries", []) if e.get("reach")]
+    pages = [*index, *entries.get("output_pages", [])]
     findings = result.get("findings", [])
     for finding in findings:
-        matched, nearest = _entries_for_scope(index, finding.get("scope"), finding.get("source"))
-        assumed = not matched
-        if assumed:
-            matched, nearest = _entries_for_scope(index, finding.get("scope"), finding.get("source"),
-                                                  "assumed_reach")
-        matched = [_for_sink(entry, finding.get("sink")) for entry in matched]
-        reachability = _reachability(matched, {ident: item["hops"] for ident, item in nearest.items()}, assumed)
-        if assumed and matched:
-            first = nearest[reachability["entries"][0]["id"]]
-            finding.setdefault("limitations", []).append(
-                "No proven call path from an entry point reaches this code. The nearest path assumes that "
-                + " and that ".join(first["guesses"]) + ".")
-        finding["reachability"] = reachability
+        if "stored" in finding:
+            _annotate_stored(pages, finding)
+            reachability = finding["reachability"]
+        else:
+            reachability, note = _reach(pages if finding.get("rule") == SESSION_CHECK_RULE else index,
+                                        finding.get("scope"), finding.get("sink"), finding.get("source"))
+            if note:
+                finding.setdefault("limitations", []).append(note)
+            finding["reachability"] = reachability
         finding["priority"] = priority_score(finding, reachability)
     findings.sort(key=lambda item: (-item["priority"], item.get("id", "")))
     result["findings"] = findings

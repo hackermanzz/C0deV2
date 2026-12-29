@@ -84,7 +84,7 @@ class FindingsIntegrationTests(TestCase):
                 publish.assert_called_once()
                 report = self.report(folder)
                 self.assertEqual((report["schema"], report["state"]), (1, "ready"))
-                self.assertEqual(report["engines"], {"taint": 5, "entry_points": 2})
+                self.assertEqual(report["engines"], {"taint": 6, "entry_points": 2})
                 self.assertIn("sqli", report["counts"]["by_class"])
                 finding = self.sqli(folder)
                 self.assertEqual(finding["sink"]["path"], "source/plugin.php")
@@ -525,14 +525,14 @@ class TriageViewTests(TestCase):
             self.assertEqual(response.status_code, 303)
             self.assertIn("view=findings", response.headers["Location"])
             self.assertEqual(queue.call_args.args[2:4], ("claude_code", "claude-test"))
-            self.assertEqual(self.client.post(url, data={"request_token": TOKEN, "provider": "claude_code_opus"}).status_code, 409)
+            self.assertEqual(self.client.post(url, data={"request_token": TOKEN, "provider": "claude_code:claude-opus-test"}).status_code, 409)
             queue.return_value = False
             self.assertEqual(self.client.post(url, data={"request_token": TOKEN}).status_code, 409)
-        opus = CONNECTED + [{"id": "claude_code_opus", "label": "Claude Opus (Claude Code)", "model": "claude-opus-test"}]
+        opus = CONNECTED + [{"id": "claude_code:claude-opus-test", "label": "Opus", "model": "claude-opus-test"}]
         queue = MagicMock(return_value=True)
         with patch("codevisor.web.app.claude_connected", return_value=opus), patch("codevisor.web.app.enqueue_summary", queue):
-            self.client.post(url, data={"request_token": TOKEN, "provider": "claude_code_opus"})
-            self.assertEqual(queue.call_args.args[2:4], ("claude_code_opus", "claude-opus-test"))
+            self.client.post(url, data={"request_token": TOKEN, "provider": "claude_code:claude-opus-test"})
+            self.assertEqual(queue.call_args.args[2:4], ("claude_code", "claude-opus-test"))
             page = self.page("/studio/wp?view=findings")
             self.assertEqual(len(page.xpath("//form[@class='summary-actions']//select/option")), 2)
             self.assertEqual(len(page.xpath("//form[@class='triage-actions']//select/option")), 2)
@@ -541,13 +541,13 @@ class TriageViewTests(TestCase):
             self.assertEqual(self.session("someone-else").get(url + "/status").status_code, 403)
             self.assertEqual(app.test_client().get(url + "/status").status_code, 403)
 
-    def test_triage_post_accepts_the_opus_choice(self):
+    def test_triage_post_uses_the_chosen_model(self):
         url = "/studio/wp/triage"
-        opus = CONNECTED + [{"id": "claude_code_opus", "label": "Claude Opus (Claude Code)", "model": "claude-opus-test"}]
+        opus = CONNECTED + [{"id": "claude_code:claude-opus-test", "label": "Opus", "model": "claude-opus-test"}]
         queue = MagicMock(return_value=True)
         with patch("codevisor.web.app.claude_connected", return_value=opus), patch("codevisor.web.app.enqueue_triage", queue):
-            self.client.post(url, data={"scope": "top", "provider": "claude_code_opus", "request_token": TOKEN})
-            self.assertEqual(queue.call_args.args[2:4], ("claude_code_opus", "claude-opus-test"))
+            self.client.post(url, data={"scope": "top", "provider": "claude_code:claude-opus-test", "request_token": TOKEN})
+            self.assertEqual(queue.call_args.args[2:4], ("claude_code", "claude-opus-test"))
             self.assertEqual(self.client.post(url, data={"scope": "top", "provider": "bogus", "request_token": TOKEN}).status_code, 409)
 
     def test_exports_include_triage(self):
@@ -578,12 +578,12 @@ class TriageViewTests(TestCase):
             self.assertIn("sent to Anthropic", page.xpath("string(//small[@data-claude-disclosure])"))
             self.assertEqual(page.xpath("//details[@data-claude-status]/@data-claude-status")[0],
                              "/review-models/claude_code")
-        connected = [{"id": "claude_code", "label": "Claude (Claude Code)", "model": "claude-test"}]
+        connected = [{"id": "claude_code:claude-test", "label": "Test", "model": "claude-test"}]
         with patch("codevisor.web.app.provider_options", return_value=connected), patch.dict("os.environ", {"CODEVISOR_CLOUD_SOCKET": "x"}):
             page = html.fromstring(self.client.get("/").data)
-            option = page.xpath("//option[@value='claude_code']")[0]
+            option = page.xpath("//option[@value='claude_code:claude-test']")[0]
             self.assertNotIn("disabled", option.attrib)
             self.assertIn("claude-test", option.text_content())
-            self.assertFalse(page.xpath("//option[@value='claude_code' and @selected]"))
-            self.assertEqual(self.client.get("/review-models/claude_code").json, {"model": "claude-test", "retry": True})
+            self.assertFalse(page.xpath("//option[@value='claude_code:claude-test' and @selected]"))
+            self.assertEqual(self.client.get("/review-models/claude_code").json, {"models": connected, "retry": True})
 

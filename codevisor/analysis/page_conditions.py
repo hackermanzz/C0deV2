@@ -2,7 +2,8 @@
 
 A guard is an earlier ``if`` that stops the page. It can be in the same block, in the top level of an included
 file, or in the top level of a called project function. ``session_keys`` tells which conditions need a session.
-``guest_keys`` tells which keys a visitor gets without a login.
+``guest_keys`` tells which keys a visitor gets without a login. ``php8_open_checks`` finds the login checks that
+work on PHP 7 and stop nobody on PHP 8.
 """
 
 from __future__ import annotations
@@ -218,34 +219,36 @@ def case(block, current):
 # -- session ------------------------------------------------------------------
 
 _UNKNOWN = object()  # a value that depends on data
+_SCRIPT_REDIRECT = re.compile(r"\blocation(\.href)?\s*=|\blocation\.(replace|assign)\(")
 
 
-def session_keys(project, conditions, guest=frozenset()):
+def session_keys(project, conditions, guest=frozenset(), php7=False):
     """The ``$_SESSION`` keys that must be set for the code to run. Empty when it can run without a session.
 
     Each condition is evaluated with ``$_SESSION`` empty and each other value unknown. A condition needs a
     session when its result is then certainly not the wanted truth. A key in ``guest`` has an unknown value.
+    ``php7``: use the comparison rule of PHP 7 (see ``_compare``).
     """
     needed = set()
     for f, condition, want, values in conditions:
         if b"_SESSION" not in f.data:
             continue
-        value, keys = _value(project, f, condition, guest=guest)
+        value, keys = _value(project, f, condition, guest=guest, php7=php7)
         if value is _UNKNOWN or not keys:
             continue
         if values is None:
             holds = _truthy(value)
         else:
-            cases = [_value(project, f, item, guest=guest)[0] for item in values]
+            cases = [_value(project, f, item, guest=guest, php7=php7)[0] for item in values]
             if any(item is _UNKNOWN for item in cases):
                 continue
-            holds = any(_compare(value, "==", item) for item in cases)
+            holds = any(_compare(value, "==", item, php7) for item in cases)
         if holds != want:
             needed |= keys
     return sorted(needed)
 
 
-def guest_keys(project):
+def guest_keys(project, php7=False):
     """The ``$_SESSION`` keys that a visitor gets without a login.
 
     Page code (not a function) gives such a key a value that is not an empty constant, and that code needs no
@@ -271,7 +274,8 @@ def guest_keys(project):
             writes += [(key, conditions(project, f, node)) for key, node in found]
     guest = set()
     while True:  # a page can set a key behind a guest key
-        new = {key for key, needed in writes if key not in guest and not session_keys(project, needed, guest)}
+        new = {key for key, needed in writes if key not in guest
+               and not session_keys(project, needed, guest, php7)}
         if not new:
             return frozenset(guest)
         guest |= new
@@ -337,6 +341,71 @@ def session_regions(project, f, scope, page, guest=frozenset()):
     return found, includes
 
 
+def php8_open_checks(project):
+    """{page path: [(file, condition node, keys)]} of the login checks that stop nobody on PHP 8.
+
+    Such a check compares 0 with an empty string, for example ``strlen($_SESSION['id']) == ""``. PHP 7 says that
+    they are equal and PHP 8 says that they are not. The check can be in an included file or a called function.
+    A check that only selects what a page shows is not listed, and neither is one with a working check behind it.
+    """
+    files = [f for f in project.files.values() if f.valid]
+    if not any(b"_SESSION" in f.data for f in files):
+        return {}
+    guest = guest_keys(project, php7=True)  # a page behind such a check does not make its keys guest keys
+    broken = {}
+    for f in files:
+        for node in _walk(f.root) if b"_SESSION" in f.data else ():
+            if node.type not in ("if_statement", "else_if_clause"):
+                continue
+            condition = node.child_by_field_name("condition")
+            for want in (True, False):
+                needs = [(f, condition, want, None)]
+                keys = session_keys(project, needs, guest, php7=True)
+                if keys and not session_keys(project, needs, guest) and _turns_away(node, want):
+                    broken[f.path, condition.start_byte, want] = keys
+    pages = {}
+    for f in files if broken else ():
+        found = {}  # the outermost code behind a check decides
+        for node in _walk(f.root, FUNCTION_NODES | DECLARATIONS):
+            if node.type in BLOCKS and _named(node):
+                node = _named(node)[-1]
+            elif node.parent is None or node.parent.type not in ("if_statement", "else_if_clause", "else_clause") \
+                    or node != node.parent.child_by_field_name("body"):
+                continue
+            known = conditions(project, f, node)
+            checks = [(g, condition, broken[g.path, condition.start_byte, want]) for g, condition, want, _ in known
+                      if (g.path, condition.start_byte, want) in broken]
+            if checks:
+                stopped = session_keys(project, known, guest)
+                for check in checks:
+                    found.setdefault((check[0].path, check[1].start_byte), None if stopped else check)
+        if any(found.values()):
+            pages[f.path] = [check for check in found.values() if check]
+    return pages
+
+
+def _walk(root, skip=frozenset()):
+    """The nodes below ``root`` in source order, without the nodes of the types in ``skip``."""
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        yield node
+        stack.extend(child for child in reversed(node.named_children) if child.type not in skip)
+
+
+def _turns_away(branch, want):
+    """True when the code for a condition that is not ``want`` stops the page or sends the browser to another page."""
+    if want:
+        statement = branch if branch.type == "if_statement" else branch.parent
+        others = [c for c in statement.named_children if c.type in ("else_clause", "else_if_clause")
+                  and c.start_byte > branch.start_byte]
+    else:
+        others = [branch]
+    bodies = [body for body in (c.child_by_field_name("body") for c in others) if body is not None]
+    return any(stops(body) or _SCRIPT_REDIRECT.search(_text(body)) or any(_function(n) == "header" for n in _walk(body))
+               for body in bodies)
+
+
 def _value_node(node):
     """For a variable, the right side of its last assignment when that one always runs. Else the node."""
     while True:
@@ -400,16 +469,16 @@ def _sets_session_key(project, f, node, key):
     return False
 
 
-def _value(project, f, node, depth=0, guest=frozenset()):
+def _value(project, f, node, depth=0, guest=frozenset(), php7=False):
     """(PHP value or ``_UNKNOWN``, the session keys that decide it), with ``$_SESSION`` empty.
 
-    A key in ``guest`` has an unknown value.
+    A key in ``guest`` has an unknown value. ``php7``: use the comparison rule of PHP 7.
     """
     unknown = _UNKNOWN, set()
     if depth > MAX_VALUE_DEPTH:
         return unknown
     node = _value_node(node)
-    value = lambda item: _value(project, f, item, depth + 1, guest)
+    value = lambda item: _value(project, f, item, depth + 1, guest, php7)
     kind = node.type
     if kind in ("string", "encapsed_string"):
         text = project.string_value(f, node)
@@ -456,7 +525,7 @@ def _value(project, f, node, depth=0, guest=frozenset()):
             return not decides, left_keys | right_keys
         if left is _UNKNOWN or right is _UNKNOWN or operator not in ("==", "!=", "===", "!==", "<", ">", "<=", ">="):
             return unknown
-        return _compare(left, operator, right), left_keys | right_keys
+        return _compare(left, operator, right, php7), left_keys | right_keys
     name = _function(node)
     if name in ("isset", "empty", "array_key_exists", "strlen", "trim", "intval", "strtolower", "strtoupper",
                 "count", "sizeof", "boolval", "strval"):
@@ -480,7 +549,8 @@ def _value(project, f, node, depth=0, guest=frozenset()):
         if name == "empty":
             return not _truthy(inner), keys
         if name in ("count", "sizeof"):
-            return (0, keys) if inner is None else unknown
+            # count(null) is a fatal error on PHP 8, so such a check does not open there: no PHP 7 value.
+            return (0, keys) if inner is None and not php7 else unknown
         return _apply((name,), inner), keys
     return unknown
 
@@ -506,7 +576,8 @@ def _string(value):
     return "1" if value is True else str(value)
 
 
-def _compare(left, operator, right):
+def _compare(left, operator, right, php7=False):
+    """The result on PHP 8. ``php7``: a number and an empty string compare as numbers, so ``0 == ""`` is true."""
     if operator in ("===", "!=="):
         same = type(left) is type(right) and left == right
         return same if operator == "===" else not same
@@ -517,6 +588,8 @@ def _compare(left, operator, right):
         a, b = _string(left), _string(right)
     elif _number(left) is not None and _number(right) is not None:
         a, b = _number(left), _number(right)
+    elif php7 and (left == "" and isinstance(right, (int, float)) or right == "" and isinstance(left, (int, float))):
+        a, b = _number(left) or 0, _number(right) or 0
     else:
         a, b = _string(left), _string(right)
     if operator in ("==", "!="):

@@ -5,9 +5,9 @@ import json
 import os
 import socket
 from codevisor.analysis.input_inventory import verify_inputs
-from codevisor.review.review_protocol import (CLAUDE_CODE_PROVIDERS, CLAUDE_CODE_TIMEOUT, CODEX_TIMEOUT, CONTROL_OPERATIONS, CONTROL_SHAPES, FOLLOWUPS, MAX_BYTES,
+from codevisor.review.review_protocol import (CLAUDE_CODE_OPUS_PROVIDER, CLAUDE_CODE_PROVIDERS, CLAUDE_CODE_TIMEOUT, CODEX_TIMEOUT, CONTROL_OPERATIONS, CONTROL_SHAPES, FOLLOWUPS, MAX_BYTES,
                              MAX_FACTS, MODEL_TIMEOUT, OPERATIONS, PROVIDERS,
-                             REVIEW_GUIDANCE, SYSTEM, parse_reviews, response_schema, validate_facts)
+                             REVIEW_GUIDANCE, SYSTEM, parse_reviews, response_schema, valid_models, validate_facts)
 
 MAX_LEADS = 8
 MAX_INPUTS = 8
@@ -47,6 +47,8 @@ def _unix_json(path, endpoint, data=None, timeout=MODEL_TIMEOUT, expected_model=
 
 
 def provider_options():
+    """Every review choice: [{"id", "label", "model"}]. The id is `provider:model` for each model of a connected
+    account. A provider with no model gives one entry with model None."""
     options = {"local": "Local" if os.getenv("CODEVISOR_REVIEW_SOCKET") else None, "off": "Static"}
     path = os.getenv("CODEVISOR_CLOUD_SOCKET")
     if path:
@@ -56,10 +58,16 @@ def provider_options():
             available = {}
     else:
         available = {}
-    for name in ("codex", "claude", *CLAUDE_CODE_PROVIDERS):
-        model = available.get(name) if isinstance(available, dict) else None
-        options[name] = model if isinstance(model, str) else None
-    return [{"id": key, "label": label, "model": options[key]} for key, label in PROVIDERS.items()]
+    choices = []
+    for key, label in PROVIDERS.items():
+        models = available.get(key) if isinstance(available, dict) else None
+        if key in options:
+            choices.append({"id": key, "label": label, "model": options[key]})
+        elif valid_models(models):
+            choices += [{"id": f"{key}:{item['id']}", "label": item["label"], "model": item["id"]} for item in models]
+        elif key != CLAUDE_CODE_OPUS_PROVIDER:
+            choices.append({"id": key, "label": label, "model": None})
+    return choices
 
 
 def account_request(owner, op="status", **fields):

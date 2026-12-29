@@ -351,6 +351,23 @@ CALLBACK_ARGUMENTS = {
 # Array keys that hold a callback in the options of register_rest_route().
 CALLBACK_KEYS = frozenset({"callback", "permission_callback", "validate_callback", "sanitize_callback"})
 
+# Stored values. Calls on the result of a SELECT: one row, all rows, one column of a row, and variables that
+# get the columns of each row.
+ROW_FETCHES = frozenset(
+    "mysqli_fetch_array mysqli_fetch_assoc mysqli_fetch_row mysqli_fetch_object fetch fetch_array fetch_assoc "
+    "fetch_row fetch_object fetchobject".split())
+ALL_ROW_FETCHES = frozenset("mysqli_fetch_all mysqli_stmt_get_result fetch_all fetchall get_result".split())
+COLUMN_FETCHES = frozenset("mysqli_fetch_column fetch_column fetchcolumn".split())
+RESULT_BINDS = frozenset("mysqli_stmt_bind_result bind_result".split())
+
+STORED_LIMITATIONS = (
+    "Stored cross-site scripting is followed from one write to one read of a database column. A value that is read "
+    "from the database and written again, or that goes through $_SESSION, a file or an included file, is not "
+    "followed.",
+    "An SQL text is read only from string parts and variables of one function: INSERT ... SELECT, UNION, sprintf() "
+    "texts and SQL expressions around a value are not followed.",
+)
+
 LIMITATIONS = (
     "Taint is tracked per array key. Literal strings, literal integers and class constants are exact "
     "keys, up to 3 levels deep. A loop variable over a fixed list of at most 16 literals is exact too. "

@@ -767,9 +767,10 @@ def extract_files(file_handle, *, review_provider="local"):
     review = build_review_model(model, control_flow)
     with open(os.path.join(destination_folder, "review.json"), "w", encoding="utf-8") as output:
         json.dump(review, output, separators=(",", ":"))
-    write_explorer_artifacts(destination_folder, model, control_flow, review, review_provider)
+    # Before the scan, which reads the project type and the SQL file of the upload.
     _record_upload(file_handle)
     record_project(destination_folder, file_handle)
+    write_explorer_artifacts(destination_folder, model, control_flow, review, review_provider)
     return destination_folder
 
 

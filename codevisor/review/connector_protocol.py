@@ -9,7 +9,7 @@ import re
 ACCOUNTS = ("codex", "claude")
 OPERATIONS = ("connect", "disconnect")
 # Review provider ids each account serves once connected.
-ACCOUNT_PROVIDERS = {"codex": ("codex",), "claude": ("claude_code", "claude_code_opus")}
+ACCOUNT_PROVIDERS = {"codex": ("codex",), "claude": ("claude_code",)}
 
 
 def valid_return_code(value):

@@ -42,6 +42,8 @@ The upload root contains a private `.revision-store/` directory with a SQLite li
 
 ## Shared-workstation profile
 
+Each browser has a random owner ID in a signed session cookie. The cookie is valid for one year, and each page renews it. Status polls do not send the cookie, because a late reply could replace a newer session. `docker/start-web.sh` keeps the signing key in the `web-state` volume and makes a key if none exists. A supplied `CODEVISOR_SECRET_KEY` replaces the saved key. Only the web service mounts this volume, because the worker reads untrusted uploads.
+
 Only the web service publishes a port, bound to the host loopback address. The worker and Redis have no network interface beyond loopback. The web and worker use Redis through a private Unix socket, and Redis persists its queue in a named volume. The web image excludes the PHP and Graphviz executables. It serves previously rendered graphs and review artifacts. New native processing runs in the worker. If a saved graph is missing, the web service shows the aggregate budget diagnostic when applicable and asks for resubmission for other missing graphs. Development Graphviz supports authenticated POST regeneration and the heuristic legacy tracer.
 
 The services run as UID 10001 with dropped capabilities, read-only root filesystems, and `no-new-privileges`. Compose bounds processes and memory and supplies bounded scratch mounts where needed. Native Graphviz worker invocations have a per-command timeout, and the worker has a per-file size limit. The application validates session request tokens on state-changing routes and checks project ownership again before opening artifacts. PyVis frames allow scripts in an opaque origin with an offline policy and no same-origin privilege. Uploaded file contents are served as downloads.
@@ -237,7 +239,7 @@ Acceptance requires navigation and a visible review lead on an owned multi-file 
 
 ### Vulnerability findings
 
-Data flow. `backend.extract_files` calls `explorer_artifacts.write_explorer_artifacts` before the owner marker is published. After the review leads it calls `write_findings`, which reads each source in `instructions["sources"]` through `input_inventory.source_bytes` (digest verified; a mismatch is skipped and counted) and runs `vuln_scan.run_scan`. That calls `taint_engine.scan_project`, `entry_points.discover_entry_points`, `authorization_findings` and `annotate_findings`, then merges, counts and returns one report. `.findings.json` also records the scanned path-to-digest map, so Studio opens source through the same owner and digest check as other views. `prepare_explorer` with a refresh writes the file into its stage directory and installs it with `.review-leads.json` and the index under the revision-store lock and quota check. A scan exception is logged by exception type only and recorded as `"state":"failed"` with a limitation; the revision still publishes. Findings are not sent to any model provider.
+Data flow. `backend.extract_files` calls `explorer_artifacts.write_explorer_artifacts` before the owner marker is published. After the review leads it calls `write_findings`, which reads each source in `instructions["sources"]` through `input_inventory.source_bytes` (digest verified; a mismatch is skipped and counted) and runs `vuln_scan.run_scan`. That calls `taint_engine.scan_project`, `entry_points.discover_entry_points`, `authorization_findings`, `session_check_findings` and `annotate_findings`, then merges, counts and returns one report. `.findings.json` also records the scanned path-to-digest map, so Studio opens source through the same owner and digest check as other views. `prepare_explorer` with a refresh writes the file into its stage directory and installs it with `.review-leads.json` and the index under the revision-store lock and quota check. A scan exception is logged by exception type only and recorded as `"state":"failed"` with a limitation; the revision still publishes. Findings are not sent to any model provider.
 
 Why AST taint beside VLD evidence. VLD opcodes anchor operations to lines but do not keep operand expressions or argument positions. The input map and flow leads therefore stop at selected request reads and resolved calls. The taint engine parses source with the pinned tree-sitter grammar to follow variables through assignments, concatenation, array writes, calls into project functions and sanitizers to a catalog of sinks. The VLD listing remains the compile-only check and the source of scope anchors.
 
@@ -249,6 +251,24 @@ Assumed exposure (entry-point schema 2). `_Project.reach` follows only calls wit
 - Guards, authorization findings, content findings and the request-read check use `reach`. An assumed path cannot change them.
 - `confirm_protocol.testable_entries` skips assumed entries, so they do not start a dynamic test.
 - A call that names a class outside the project, `parent::` and `$wpdb` are not followed.
+
+Login checks that stop nobody on PHP 8 (`page_conditions.php8_open_checks`, rule `php.authz.session_check`). A check such as `if (strlen($_SESSION['alogin']) == "")` compares 0 with an empty string for a visitor without a login. PHP 7 says that they are equal. PHP 8 says that they are not, so the page is open.
+
+1. The scan evaluates each condition with an empty session, one time with the rule of PHP 7 and one time with the rule of PHP 8. The check is open if only PHP 7 needs a session.
+2. The other branch of the check must stop the page or redirect. A check that only selects a menu is not reported.
+3. The scan follows the check from an included file or a called function to the page. It reports nothing if a second check that works protects the same code.
+4. There is one finding for each page and check: class `missing_authorization`, CWE-862, severity and confidence high. The source is the page and the sink is the check. A page counts also when it reads no request value (`output_pages`).
+5. Exposure uses the rule of PHP 8 for all pages. Thus an open check never gives **login needed**.
+
+Stored values (engine version 6). They are followed only for a standalone application. The worker saves the project type before the scan and gives the scan the tables of the SQL file (`site_sandbox.declared_tables`). Without them, the engine does nothing new.
+
+1. While the code builds an SQL text, each value gets the column where it stands (`analysis/stored_values.py` reads the text before the value). For a prepared statement, the engine uses the place of the placeholder.
+2. At the database call, the value goes to a store with the table and the column as its key. This is the same method as for class properties, so it also works through functions.
+3. A `SELECT` gives rows with these values under the column name or the alias. Pages are analyzed again when a column that they read gets a new value.
+4. A value from the database is followed only for XSS. It is not written a second time.
+5. There is one finding for each output and column (rule `php.xss.stored`). `stored.writes` lists the writes. The first one gives the source and the steps.
+
+The confidence is medium at most, and low if the column cannot hold text. `reachability` and the priority belong to the page that writes, because the attacker enters there. `stored.output_reachability` belongs to the page that prints. For this value, a page counts also when it reads no request value and no file includes it (`output_pages`).
 
 Exports. `/studio/<filename>/findings.json` and `/studio/<filename>/findings.sarif` use the owner-only revision folder lookup. SARIF 2.1.0 carries rule IDs, CWE and class tags, sink region with byte offset and length, source as a related location, steps as a code flow and the finding ID as `codeVisualizer/v1`. It contains labels, never source lines.
 
@@ -303,6 +323,19 @@ Reads and protections. A read is a `$wpdb` `get_results`/`get_row`/`get_col`/`ge
 Setting-selected reads. `_path_default` checks each call on the chain from handler to read, and the read itself, for a controlling condition (`_guard_of`). It evaluates the condition with `_Defaults`. Every call site from the parent to the child is considered (`_Graph.call_sites`). A step is off by default only when all of them are guarded off and no other reached unit calls the child. `_Defaults` also resolves `$this->m('k')`, `self::m('k')` and `static::m('k')` when `m` returns an element indexed by its first parameter, and it prefers key sites in that class. Any off-by-default step makes the finding low/low with `read_path: disabled`. Otherwise `read_path` is `enabled` or `unknown`, and severity follows the password filter as before.
 
 Conditional filters. When the only protection is a SQL filter inside `if`/`else`/ternary, the controlling condition is evaluated from literal defaults by `_Defaults`. Array keys are indexed across the project from `$x['k'] = expr` assignments and `'k' => expr` array pairs. Computed assignments win over literal pairs, because a settings mapping overrides a query's literal defaults. All candidates must agree. Supported: literals, `!`, `empty()`, `==`/`!=`/`===`/`!==` and key lookups, up to 4 levels. The finding records the condition and every default it used as steps. Results: filter skipped by default → medium/medium; applied by default → low/low, since only an administrator setting exposes content; unknown → medium/low; no filter at all → medium, with low confidence for property reads. The key index is name-based. An unrelated array with the same key in another file usually makes the default unknown, because disagreeing values become unknown. If that unrelated array is the only literal for the key, it is taken as the default, and the finding's steps show which line was used.
+
+### Model lists of the connected accounts
+
+Acceptance: the model lists offer each model that the connected subscription can use, and no fixed model names. A model outside the plan is not offered.
+
+- **Source of the list.** Codex: `codex debug models`, entries with visibility `list`. OpenAI selects these for the account. Claude: the reply of Claude Code to an `initialize` control request. Neither makes a model request.
+- **Access check.** Claude Code also lists models that need usage credits. `connect_claude.check_access` sends one minimal request for each model. Only "requires usage credits", 403 and 404 remove a model. A usage limit or an outage does not.
+- **Saved results.** The results are in the account's marker file (`~/.studio-claude`). A restart does not repeat them. **Disconnect** deletes them, so **Connect** checks again, for example after a plan change.
+- **Refresh.** The `accounts` service reads the lists again each hour and checks only new models. A failure keeps the last list.
+- **Protocol.** One socket serves each account. `status` returns `[{"id", "label"}]`, and the broker's `/providers` returns that list for each provider. Each request names its model. The broker answers 409 for a model that is not in the list.
+- **Choice.** The value in a form is `provider:model`. Revisions save the provider and the model separately. The first model, the current Sonnet, is the default for Claude.
+- **Old revisions.** The broker accepts the former provider name `claude_code_opus` and serves it from the same account.
+- **CLI version.** Claude Code hides a model that needs a newer CLI. Update the pinned version in `docker/Dockerfile.prod` to get it.
 
 ### Claude Code provider and AI finding triage
 

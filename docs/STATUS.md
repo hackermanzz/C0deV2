@@ -1,5 +1,13 @@
 # Engineering status
 
+## 2026-12-29 · Saved projects stay available
+
+Projects stay available after a browser close, a Docker restart and `docker compose down`. Before, the owner ID was in a cookie that the browser deleted when it closed. `CODEVISOR_SECRET_KEY` is now optional. The Projects page has **Delete all projects**. See [Testing](TESTING.md#persistent-sessions).
+
+## 2026-12-29 · Model lists from the connected accounts
+
+The model lists no longer hold fixed models. They show each model that the connected ChatGPT or Claude subscription can use. Claude Code is updated to 2.1.358, because 2.1.352 hides Opus 5.6 and Sonnet 5.6. The unused host stream classes in `claude_link.py` and `codex_link.py` are removed. [Design](ARCHITECTURE.md#model-lists-of-the-connected-accounts) · [Tests](TESTING.md#model-lists-of-the-connected-accounts)
+
 ## 2026-12-21 · Repository restructure
 
 The Python modules moved from the repository root into the `codevisor` package: `analysis/`, `pipeline/`, `review/`, `sandbox/` and `web/`. Templates and static files moved to `codevisor/web/`. `Backend.py` is now `codevisor/pipeline/backend.py`.

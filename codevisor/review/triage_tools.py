@@ -183,6 +183,12 @@ def tool_get_finding(bundle, arguments):
     view["steps"] = [{"at": _loc(s), "reason": s.get("reason")} for s in f.get("steps") or []]
     view["sanitizers"] = f.get("sanitizers") or []
     view["reachability"] = f.get("reachability")
+    stored = f.get("stored")
+    if stored:
+        # One write only: the other writes of the column would fill the result.
+        view["stored"] = {"table": stored["table"], "column": stored["column"], "type": stored.get("type"),
+                          "write_at": _loc(stored["writes"][0]), "read_at": _loc(stored["read"]),
+                          "output_reachability": stored.get("output_reachability")}
     view["limitations"] = f.get("limitations") or []
     view["bundle_limitations"] = bundle.data.get("limitations") or []
     view["bundle_truncated"] = bool(bundle.data.get("truncated"))

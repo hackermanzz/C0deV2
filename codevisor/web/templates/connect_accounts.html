@@ -1,7 +1,7 @@
 {% set accounts = [
     {'id': 'codex', 'name': 'ChatGPT', 'detail': 'Codex · uses your ChatGPT plan', 'cli': 'The Codex CLI',
      'install': 'https://developers.openai.com/codex/cli'},
-    {'id': 'claude', 'name': 'Claude', 'detail': 'Claude Code · Sonnet and Opus · uses your Claude plan', 'cli': 'Claude Code',
+    {'id': 'claude', 'name': 'Claude', 'detail': 'Claude Code · uses your Claude plan. Connect sends one short request per model to find the models in your plan', 'cli': 'Claude Code',
      'install': 'https://code.claude.com/docs/en/setup'},
 ] %}
 <section class="paper connect" id="connect-accounts" aria-labelledby="connect-title"
@@ -17,14 +17,15 @@
     </div>
     {% for account in accounts %}
     {% set info = overview.accounts[account.id] %}
-    <div class="connect-row" data-account="{{ account.id }}" data-state="{{ info.state }}" data-models="{{ info.models|join(', ') }}"
+    {% set count = info.providers.values()|map('length')|sum %}
+    <div class="connect-row" data-account="{{ account.id }}" data-state="{{ info.state }}" data-models="{{ count }}"
          data-cli="{{ account.cli }}" data-install="{{ account.install }}">
         <div class="connect-label">
             <span class="connect-name">{{ account.name }}</span>
             <small>{{ account.detail }}</small>
         </div>
-        <span class="connect-state" role="status" data-state="{{ 'connected' if info.models else 'waiting' }}">{{ 'Connected · ' ~ info.models|join(', ') if info.models else 'Not connected' }}</span>
-        <button type="button" class="connect-action" data-connect-action{% if not overview.connector %} disabled{% endif %}>{{ 'Disconnect' if info.models else 'Connect' }}</button>
+        <span class="connect-state" role="status" data-state="{{ 'connected' if count else 'waiting' }}">{{ 'Connected · ' ~ count ~ (' model' if count == 1 else ' models') if count else 'Not connected' }}</span>
+        <button type="button" class="connect-action" data-connect-action{% if not overview.connector %} disabled{% endif %}>{{ 'Disconnect' if count else 'Connect' }}</button>
         <small class="connect-help" data-connect-help hidden></small>
         {% if overview.managed %}
         <div class="connect-login" data-login hidden>

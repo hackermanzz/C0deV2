@@ -833,7 +833,7 @@ class Q {
 
     def test_engine_version_and_limitations(self):
         report, _ = scan("<?php\n")
-        self.assertEqual(report["engine_version"], 5)
+        self.assertEqual(report["engine_version"], 6)
         self.assertEqual(report["coverage"]["property_flows"], 0)
         self.assertFalse(any("only followed inside one method" in x for x in report["limitations"]))
 

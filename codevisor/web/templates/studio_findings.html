@@ -21,7 +21,8 @@
         <small class="row-path" title="{{ reach.exposure|replace('_', ' ') }} · source {{ item.source.path }}:{{ item.source.span.start_line }} · sink {{ item.sink.path }}:{{ item.sink.span.start_line }}">
             <a href="{{ url_for(link, view='source', finding=item.id, at='source', **navigation) }}">{% if entry and (entry.hook or entry.route) %}<code>{{ entry.hook or entry.route }}</code>{% else %}{{ item.source.path.rsplit('/',1)[-1] }}:{{ item.source.span.start_line }}{% endif %}</a>
             <span aria-label="reaches">&rarr;</span>
-            <a href="{{ url_for(link, view='source', finding=item.id, at='sink', **navigation) }}"><code>{{ item.sink.name or 'sink' }}</code> {{ item.sink.path.rsplit('/',1)[-1] }}:{{ item.sink.span.start_line }}</a>
+            <a href="{{ url_for(link, view='source', finding=item.id, at='sink', **navigation) }}"><code>{{ item.sink.name or 'sink' }}</code> {{ item.sink.path.rsplit('/',1)[-1] }}:{{ item.sink.span.start_line }}</a>{% if item.stored %}
+            <span class="chip" title="Stored in this database column">{{ item.stored.table }}.{{ item.stored.column }}</span>{% endif %}
             {% if reach.exposure == 'unauthenticated' %}<span class="chip warn">no login</span>
             {% elif standalone and reach.exposure == 'authenticated' %}<span class="chip">login needed</span>
             {% elif reach.exposure.startswith('possibly_') %}<span class="chip" title="The path from the entry point follows a guessed call target">{{ reach.exposure|replace('_', ' ') }}</span>{% endif %}</small>

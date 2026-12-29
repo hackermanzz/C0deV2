@@ -3,13 +3,14 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from socketserver import ThreadingUnixStreamServer
 from threading import Thread
 from unittest import TestCase
 from unittest.mock import patch
 
 from codevisor.review.automatic_review import _unix_json, provider_options
 from codevisor.review.review_broker import ReviewBroker, configured_providers
-from codevisor.review.codex_link import CodexLink, send_request
+from codevisor.review.codex_link import LinkHandler, send_request
 
 
 FACTS = [{"id": 1, "kind": "input", "category": "headers", "rule": "server_header"},
@@ -27,19 +28,22 @@ class ReviewBrokerTests(TestCase):
             def request(payload, **kwargs):
                 return send_request(payload, address=address, **kwargs)
 
-            with CodexLink("codex-fixture", address) as host, patch("codevisor.review.review_broker.send_request", request), \
+            with ThreadingUnixStreamServer(address, LinkHandler) as host, patch("codevisor.review.review_broker.send_request", request), \
                     ReviewBroker(path) as broker, patch.dict("os.environ", {
                 "CODEVISOR_CLOUD_SOCKET": path,
                 "ANTHROPIC_API_KEY": "fixture-anthropic", "CODEVISOR_CLAUDE_MODEL": "claude-fixture",
             }):
+                host.models = [{"id": "codex-fixture", "label": "Fixture"}, {"id": "codex-second", "label": "Second"}]
+                host.exchange = None  # replaced below
                 link = Thread(target=host.serve_forever, daemon=True)
                 link.start()
                 runner = Thread(target=broker.serve_forever, daemon=True)
                 runner.start()
                 try:
                     options = {option["id"]: option["model"] for option in provider_options()}
-                    self.assertEqual(options["codex"], "codex-fixture")
-                    self.assertEqual(options["claude"], "claude-fixture")
+                    self.assertEqual(options, {"local": None, "codex:codex-fixture": "codex-fixture",
+                                               "codex:codex-second": "codex-second", "claude:claude-fixture": "claude-fixture",
+                                               "claude_code": None, "off": "Static"})
                     output = json.dumps(RESPONSE)
                     claude = {"content": [{"type": "text", "text": output}]}
                     with patch.object(host, "exchange", return_value=RESPONSE) as exchange, \
@@ -50,7 +54,9 @@ class ReviewBrokerTests(TestCase):
                             _unix_json(path, "/review/codex", [{**FACTS[0], "path": "private.php"}])
                         with self.assertRaises(ValueError):
                             _unix_json(path, "/review/codex", FACTS, expected_model="different-model")
-                        exchange.assert_called_once_with(FACTS)
+                        exchange.assert_called_once_with({"model": "codex-fixture", "facts": FACTS})
+                        self.assertEqual(_unix_json(path, "/review/codex", FACTS, expected_model="codex-second"), RESPONSE)
+                        exchange.assert_called_with({"model": "codex-second", "facts": FACTS})
                         exchange.return_value = {"record_9": RESPONSE["record_1"]}
                         with self.assertRaises(ValueError):
                             _unix_json(path, "/review/codex", FACTS)
