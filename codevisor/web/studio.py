@@ -456,7 +456,7 @@ def _count(number, word):
 
 
 def site_schema_view(report):
-    """The schema report for the project panel: a summary sentence and the additions grouped by table."""
+    """The schema report for the project panel: a summary, the number of issues and the additions by table."""
     if report is None:
         return None
     tables = {}
@@ -479,7 +479,8 @@ def site_schema_view(report):
         summary = "The database has every table and column that the checked statements use."
     else:
         summary = "The check found no statement to compare with the database."
-    return {**report, "summary": summary, "tables": list(tables.values())}
+    return {**report, "summary": summary, "tables": list(tables.values()),
+            "issues": len(report["additions"]) + len(report["broken"])}
 
 
 def site_view(record, kind, plan, problems, site, active, connected, closed, running=True):
@@ -512,7 +513,7 @@ def site_view(record, kind, plan, problems, site, active, connected, closed, run
         url_path = app.get("url_path")
         facts.append(("Page folder", folder + (", at the URL folder /%s/" % url_path if url_path else "")))
     state = site_state(site, active)
-    reason = "Solve the listed problems first." if problems else \
+    reason = "Solve the problems listed under Issues first." if problems else \
         "A start is already queued or running." if active else \
         "Waiting for the sandbox. Check that the Docker sandbox service is running." if not connected else ""
     # A queued, running or failed start keeps the earlier sandbox until the service removes it.

@@ -304,7 +304,7 @@ class KeepStudio(TestCase):
 
         section = attempt(schema=schema)
         self.assertIn("Confirmed after schema repair", section.xpath("./h5")[0].text_content())
-        self.assertEqual(section.xpath("./ul[@class='schema-additions']/li/code/text()"), ["orders.note"])
+        self.assertEqual(section.xpath("./details/ul[@class='schema-additions']/li/code/text()"), ["orders.note"])
         self.assertTrue(section.xpath("./p[@class='schema-guess']"))
         for extra in ({}, {"schema": {"database": "repaired"}}):
             section = attempt(**extra)

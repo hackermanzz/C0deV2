@@ -3,61 +3,11 @@
 <p class="notice" role="status">The project type is not known: the retained upload is missing or changed.</p>
 {% else %}
 {% set standalone = project.type == 'standalone' %}
-<details class="filters site-details"{% if standalone or project.state == 'open' %} open{% endif %}>
-    <summary>Project type: {{ project.type_label }}{% if project.choice != 'automatic' %} (chosen by you){% endif %}</summary>
-    {% if project.reason %}<p>{{ project.reason }}</p>{% endif %}
-    {% if project.evidence %}<ul class="site-evidence">{% for item in project.evidence %}<li><code>{{ item.path }}{% if item.line %}:{{ item.line }}{% endif %}</code> {{ item.text }}</li>{% endfor %}</ul>{% endif %}
-    <form method="post" action="{{ url_for('studio_project', filename=filename, **finding_filters) }}" class="site-form">
-        <input type="hidden" name="request_token" value="{{ request_token() }}">
-        <label>Project type
-            <select name="choice">
-                <option value="automatic"{% if project.choice == 'automatic' %} selected{% endif %}>Automatic</option>
-                <option value="wordpress_plugin"{% if project.choice == 'wordpress_plugin' %} selected{% endif %}{% if not project.plugin %} disabled{% endif %}>WordPress plugin</option>
-                <option value="standalone"{% if project.choice == 'standalone' %} selected{% endif %}>Standalone app</option>
-            </select>
-        </label>
-        {% if standalone %}
-        <h3>What the sandbox will use</h3>
-        {% if project.facts %}<dl class="confirm-env">{% for label, value in project.facts %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}
-        {% if project.problems %}<ul class="site-problems notice">{% for text in project.problems %}<li>{{ text }}</li>{% endfor %}</ul>{% endif %}
-        {% if project.database %}
-        {% if project.sql_reason %}<p><small>{{ project.sql_reason }}</small></p>{% endif %}
-        <details class="site-settings"{% if project.ask %} open{% endif %}>
-            <summary>Connection settings</summary>
-            <label>Database host <input name="db_host" value="{{ project.fields.host }}" maxlength="120" autocomplete="off" spellcheck="false"></label>
-            <label>Database port <input name="db_port" value="{{ project.fields.port }}" maxlength="5" inputmode="numeric" autocomplete="off"></label>
-            <label>Database user <input name="db_user" value="{{ project.fields.user }}" maxlength="80" autocomplete="off" spellcheck="false"></label>
-            <label>Database password <input type="password" name="db_password" maxlength="128" autocomplete="new-password"></label>
-            <small>{% if project.password_set %}A password is known. Leave the field empty to keep it.{% else %}No password is known.{% endif %}</small>
-            <label class="site-check"><input type="checkbox" name="db_password_empty" value="1"> Use an empty password</label>
-            <label>Database name <input name="db_name" value="{{ project.fields.name }}" maxlength="64" autocomplete="off" spellcheck="false"></label>
-            <label>SQL file
-                <select name="sql_file">
-                    {% if project.sql_file is none %}<option value="" selected disabled>Choose an SQL file</option>{% endif %}
-                    {% for item in project.sql_candidates %}<option value="{{ item.path }}"{% if item.path == project.sql_file %} selected{% endif %}>{{ item.path }} ({{ item.tables }} {{ 'table' if item.tables == 1 else 'tables' }})</option>{% endfor %}
-                    <option value=""{% if project.sql_file == '' %} selected{% endif %}>Start with an empty database</option>
-                </select>
-            </label>
-        </details>
-        {% endif %}
-        <details class="site-settings"{% if finding and confirmation and (confirmation.findings.get(finding.id) or {}).get('reason') in ['login_unknown', 'login_failed'] %} open{% endif %}>
-            <summary>Login steps</summary>
-            <p id="login-steps"><small>Tests register and log in by themselves. Enter steps only when a test says so. Enter each page relative to the start page of the application, for example login.php or admin/index.php. For each step, the sandbox opens the page, takes the hidden fields of its form and sends the step. <strong>Do not enter a real password.</strong> Use these placeholders for the test account:</small></p>
-            <ul class="site-evidence">{% for name, meaning in project.login_placeholders %}<li><code>{{ name }}</code> {{ meaning }}</li>{% endfor %}</ul>
-            {% for step in project.login %}
-            <fieldset class="site-login-step">
-                <legend>Step {{ loop.index }}</legend>
-                <label>Method <select name="login_method_{{ loop.index0 }}">{% for method in ['GET', 'POST'] %}<option{% if method == step.method %} selected{% endif %}>{{ method }}</option>{% endfor %}</select></label>
-                <label>Page <input name="login_path_{{ loop.index0 }}" value="{{ step.path }}" maxlength="401" placeholder="login.php" autocomplete="off" spellcheck="false"></label>
-                <label>Fields, one on each line as name=value <textarea name="login_fields_{{ loop.index0 }}" rows="3" autocomplete="off" spellcheck="false">{{ step.fields }}</textarea></label>
-            </fieldset>
-            {% endfor %}
-            <p><small>A step with an empty page is not saved. To remove all steps, clear each page and save.</small></p>
-        </details>
-        {% endif %}
-        <button class="tool">Save</button>
-    </form>
-    <div id="site-state">
+<div class="site-head">
+    <span>Project type: <strong>{{ project.type_label }}</strong>{% if project.choice != 'automatic' %} (chosen by you){% endif %}</span>
+    <button type="button" class="tool" data-site-settings aria-haspopup="dialog">{{ icon('settings') }}<span>Project settings</span></button>
+</div>
+<div id="site-state">
     {% if standalone %}
     <form method="post" action="{{ url_for('studio_site_start', filename=filename, **finding_filters) }}" class="site-start">
         <input type="hidden" name="request_token" value="{{ request_token() }}">
@@ -84,12 +34,7 @@
     <p role="status" data-confirm-status="{{ url_for('studio_site_status', filename=filename) }}" data-signature="{{ project.signature }}" data-error="Could not refresh the sandbox start. Reload to see its result." data-refresh="{{ url_for(link, view='findings', finding=finding.id if finding else none, **dict(navigation, **finding_filters)) }}">
         {% if project.state == 'queued' %}The sandbox start is queued.{% else %}The sandbox is starting. The first start of a PHP version can take some minutes.{% endif %}</p>
     {% elif project.state == 'interrupted' %}<p class="notice" role="status">The start was interrupted. Start the sandbox again.</p>
-    {% elif project.state == 'failed' %}
-    <div class="notice" role="status">
-        <p>{{ project.start_text or 'The sandbox did not start.' }}</p>
-        {% if project.detail %}<p><small>Detail: {{ project.detail }}</small></p>{% endif %}
-    </div>
-    {% if project.setup_log %}<details><summary>Sandbox setup log</summary><pre class="transcript-code">{{ project.setup_log }}</pre></details>{% endif %}
+    {% elif project.state == 'failed' %}<p class="notice" role="status">{{ project.start_text or 'The sandbox did not start.' }}</p>
     {% elif project.state == 'ended' %}<p><small>The sandbox was ended and removed.</small></p>
     {% endif %}
     {% if project.opened %}
@@ -115,23 +60,42 @@
         </form>
     </div>
     {% endif %}
-    {% if project.schema and (project.state in ['open', 'ended', 'failed'] or project.opened) %}
-    {% set report = project.schema %}
-    <details class="site-schema"{% if report.additions %} open{% endif %}>
-        <summary>Database check</summary>
-        <p>{{ report.summary }}</p>
-        {% if report.tables %}<ul class="site-evidence">{% for table in report.tables %}
-            <li>{% if table.new %}Missing table <code>{{ table.name }}</code>, with an <code>id</code> key <small>{% for place in table.places %}<code>{{ place }}</code> {% endfor %}</small>{% else %}Missing columns in table <code>{{ table.name }}</code>{% endif %}
-                {% if table.columns %}<ul>{% for column in table.columns %}<li>Column <code>{{ column.name }}</code> <small>{% for place in column.places %}<code>{{ place }}</code> {% endfor %}</small></li>{% endfor %}</ul>{% endif %}</li>{% endfor %}</ul>{% endif %}
-        <p><small>Statements checked: {{ report.checked }}. Statements not checked: {{ report.not_checked }}.</small></p>
-        {% if not report.complete %}<p class="notice">The check is not complete: {{ report.reason }}</p>{% endif %}
-        {% if report.broken %}<p class="notice">These statements worked on the supplied database and do not work after the repair:</p>
-        <ul class="site-evidence site-broken">{% for item in report.broken %}<li><code>{{ item.path }}:{{ item.line }}</code></li>{% endfor %}</ul>{% endif %}
-        {% if report.problems %}<details class="site-schema-problems"><summary>Statements that the check could not settle ({{ report.problems|length }})</summary>
-            <ul class="site-evidence">{% for item in report.problems %}<li><code>{{ item.path }}:{{ item.line }}</code> {{ item.reason }}</li>{% endfor %}</ul></details>{% endif %}
+    {% set report = project.schema if project.state in ['open', 'ended', 'failed'] or project.opened else none %}
+    {% set failed = project.state == 'failed' %}
+    {% set issues = (project.problems|length if standalone else 0) + (1 if failed else 0) + (report.issues if report else 0) %}
+    {% if issues or report %}
+    <details class="site-issues">
+        <summary>{% if issues %}Issues <span class="chip warn">{{ issues }}</span>{% else %}Database check <span class="chip">{{ 'no issues found' if report.complete and report.checked else 'not complete' if not report.complete else 'nothing to check' }}</span>{% endif %}</summary>
+        <div class="site-issues-body">
+        {% if standalone and project.problems %}<h4>Before the sandbox can start</h4>
+        <ul class="site-problems">{% for text in project.problems %}<li>{{ text }}</li>{% endfor %}</ul>{% endif %}
+        {% if failed %}<h4>Sandbox start</h4>
+        <p>{{ project.start_text or 'The sandbox did not start.' }}</p>
+        {% if project.detail %}<p><small>Detail: {{ project.detail }}</small></p>{% endif %}
+        {% if project.setup_log %}<details><summary>Sandbox setup log</summary><pre class="transcript-code">{{ project.setup_log }}</pre></details>{% endif %}
+        {% endif %}
+        {% if report %}
+        <section class="site-schema">
+            <h4>Database check</h4>
+            <p>{{ report.summary }}</p>
+            {% if not report.complete %}<p class="notice">The check is not complete: {{ report.reason }}</p>{% endif %}
+            {% for table in report.tables %}<details class="site-table">
+                <summary>{% if table.new %}Missing table <code>{{ table.name }}</code>{% else %}Missing columns in table <code>{{ table.name }}</code>{% endif %}{% if table.columns %} <span class="count">{{ table.columns|length }} {{ 'column' if table.columns|length == 1 else 'columns' }}</span>{% endif %}</summary>
+                <ul class="site-evidence">
+                    {% if table.new %}<li>Table with an <code>id</code> key <small>{% for place in table.places %}<code>{{ place }}</code> {% endfor %}</small></li>{% endif %}
+                    {% for column in table.columns %}<li>Column <code>{{ column.name }}</code> <small>{% for place in column.places %}<code>{{ place }}</code> {% endfor %}</small></li>{% endfor %}
+                </ul></details>{% endfor %}
+            {% if report.broken %}<details class="site-broken"><summary>Statements that the repair broke <span class="count">{{ report.broken|length }}</span></summary>
+                <p>These statements worked on the supplied database and do not work after the repair:</p>
+                <ul class="site-evidence">{% for item in report.broken %}<li><code>{{ item.path }}:{{ item.line }}</code></li>{% endfor %}</ul></details>{% endif %}
+            {% if report.problems %}<details class="site-schema-problems"><summary>Statements that the check could not settle <span class="count">{{ report.problems|length }}</span></summary>
+                <ul class="site-evidence">{% for item in report.problems %}<li><code>{{ item.path }}:{{ item.line }}</code> {{ item.reason }}</li>{% endfor %}</ul></details>{% endif %}
+            <p><small>Statements checked: {{ report.checked }}. Statements not checked: {{ report.not_checked }}.</small></p>
+        </section>
+        {% endif %}
+        </div>
     </details>
     {% endif %}
-    </div>
-</details>
+</div>
 {% endif %}
 </div>

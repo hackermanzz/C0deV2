@@ -424,17 +424,41 @@ a.block:hover,.call-card:hover { border-color:var(--teal); text-decoration:none 
 .tool-select { max-width:12rem; padding:5px; border:1px solid var(--line); border-radius:7px; font-size:12px; background:var(--paper); color:var(--ink) }
 .tool-hint { flex-basis:100%; color:var(--muted); font-size:12px; margin:0 }
 .sandbox-query-log { display:flex; gap:6px; align-items:center; margin:8px 0 }
-/* Project type and the standalone sandbox, above the findings. */
-.site-evidence, .site-problems { padding-left:18px; margin:6px 0; font-size:13px; overflow-wrap:anywhere }
-.site-form label, .site-start label { display:flex; flex-wrap:wrap; gap:4px 8px; align-items:center; margin:8px 0; font-size:13px; font-weight:600 }
-.site-form :is(input:not([type=checkbox]),select,textarea) { flex:1 1 12rem; min-width:0; max-width:100%; padding:6px 8px; font-weight:400; color:var(--ink); background:var(--paper); border:1px solid var(--line); border-radius:6px }
-.site-form .site-settings summary { font-size:13px }
-.site-form > button { margin:4px 0 8px }
-.site-form textarea { font-family:var(--mono); resize:vertical }
-.site-login-step { min-width:0; margin:8px 0; border:1px solid var(--line); border-radius:6px }
-.site-start { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:8px 0 }
+/* Project type, sandbox and issues, above the findings. */
+.site-panel { margin:14px 0; padding:12px 16px; border:1px solid var(--line); border-radius:8px }
+.site-head { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; font-size:14px }
+.site-start { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; margin-top:10px }
+.site-start label { display:flex; gap:8px; align-items:center; font-size:13px; font-weight:600 }
 .site-panel .sandbox-query-log { flex-wrap:wrap }
 .site-panel pre { max-width:100% }
+.site-panel summary { cursor:pointer; font-size:13px; padding:4px 0 }
+.site-issues { margin-top:10px }
+.site-issues > summary { font-weight:600 }
+.site-issues-body { max-height:50vh; overflow:auto; padding:0 12px 8px; margin-top:4px; border:1px solid var(--line); border-radius:6px }
+.site-issues h4 { margin:12px 0 4px; font-size:13px }
+.site-issues p { font-size:13px; margin:6px 0 }
+.site-evidence, .site-problems { padding-left:18px; margin:6px 0; font-size:13px; overflow-wrap:anywhere }
+.schema-needs summary { cursor:pointer }
+
+/* Project settings: a side sheet with fixed title and Save, and scrolling fields. */
+.site-form { display:flex; flex-direction:column; height:100% }
+.site-form > header, .site-form > footer { display:flex; align-items:center; justify-content:space-between; padding:14px 20px }
+.site-form > header { border-bottom:1px solid var(--line) }
+.site-form > footer { justify-content:flex-end; border-top:1px solid var(--line) }
+.site-fields { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; padding:0 20px; font-size:13px }
+.site-fields > section { padding:16px 0 }
+.site-fields > section + section { border-top:1px solid var(--line) }
+.site-fields h3 { margin-bottom:8px }
+.site-fields p, .site-fields small, .site-fields details { margin:8px 0; font-size:13px }
+.site-fields label { display:block; margin:10px 0; font-weight:600 }
+.site-fields :is(input:not([type=checkbox]),select,textarea) { display:block; width:100%; margin-top:4px; padding:7px 9px; font-weight:400; color:var(--ink); background:var(--paper); border:1px solid var(--line); border-radius:6px }
+.site-fields textarea { font:13px/1.5 var(--mono); resize:vertical }
+.site-fields .site-check { display:flex; gap:8px; align-items:center; font-weight:400 }
+.site-pair { display:grid; grid-template-columns:minmax(0,1fr) 7rem; gap:12px }
+.site-pair > label { margin:0 }
+.site-pair-method { grid-template-columns:6rem minmax(0,1fr) }
+.site-login-step { min-width:0; margin:12px 0; padding:8px 12px 4px; border:1px solid var(--line); border-radius:6px }
+.site-login-step legend { padding:0 4px; font-weight:600 }
 .findings-note { color:var(--muted) }
 .findings-note .ai-note { font-weight:600 }
 .filters { margin:12px 0 4px; border:1px solid var(--line); border-radius:8px; padding:4px 12px }

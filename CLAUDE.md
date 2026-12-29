@@ -74,7 +74,8 @@ The table below contains the categories, file paths and purpose to all files wit
 | Studio | `codevisor/web/studio.py` | View helpers: `confirm_sandbox_view` (links, logins), `confirm_attempts_view` (transcript, screenshots), `confirm_manual_view` (manual steps with run values) |
 | Studio | `codevisor/web/templates/` | Jinja pages: Studio (`studio_*.html`), classic pages, explorer and review pages |
 | Studio | `codevisor/web/templates/studio_finding_detail.html` | Finding panel: Run dynamic test, sandbox links, Query log, End, "How to verify by hand", screenshots, "What the test used" |
-| Studio | `codevisor/web/templates/studio_site.html` | Project type panel above the findings: type choice, connection settings, login steps, Start sandbox, Open site, Query log, End |
+| Studio | `codevisor/web/templates/studio_site.html` | Project panel above the findings: Start sandbox, Open site, Query log, End, and a collapsed Issues section with a count (start problems, database check) |
+| Studio | `codevisor/web/templates/studio_site_settings.html` | Project settings side sheet: type choice, connection settings, login steps |
 | Studio | `codevisor/web/templates/studio_validators.html`, `codevisor/web/templates/studio_validator_macros.html` | "Reviewed functions" page with the function search, and the review card it shares with the finding panel |
 | Studio | `codevisor/web/templates/connect_accounts.html`, `codevisor/web/static/connect_panel.js` | Connect accounts panel |
 | Studio | `codevisor/web/static/` | Studio and classic CSS/JavaScript, palette and bundled `svg-pan-zoom`; `model_picker.js` fills the model list of the upload form |

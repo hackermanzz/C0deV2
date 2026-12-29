@@ -114,6 +114,9 @@ class SiteStudioTests(TestCase):
     def panel(self, name):
         return self.page(name).xpath("//*[@id='site-sandbox']")[0]
 
+    def settings(self, name):
+        return self.page(name).xpath("//dialog[@id='site-settings']")[0]
+
     def text(self, element):
         return " ".join(element.text_content().split())
 
@@ -129,27 +132,34 @@ class SiteStudioTests(TestCase):
     def saved(self, folder):
         return (folder / PROJECT_NAME).read_bytes()
 
-    def test_plugin_revision_has_one_closed_line_and_no_start_button(self):
+    def test_plugin_revision_has_one_line_and_no_start_button(self):
         self.plugin()
         panel = self.panel("plug")
-        details = panel.xpath("./details")[0]
-        self.assertIsNone(details.get("open"))
-        self.assertIn("Project type: WordPress plugin", self.text(details.xpath("./summary")[0]))
+        self.assertEqual(self.text(panel), "Project type: WordPress plugin Project settings")
+        settings = self.settings("plug")
+        self.assertIsNone(settings.get("open"))
         self.assertNotIn("chosen by you", self.text(panel))
         self.assertIsNone(self.start_button("plug"))
-        self.assertFalse(panel.xpath(".//input[@name='db_host']"))
-        self.assertIsNone(panel.xpath(".//option[@value='wordpress_plugin']")[0].get("disabled"))
+        self.assertFalse(settings.xpath(".//input[@name='db_host']"))
+        self.assertIsNone(settings.xpath(".//option[@value='wordpress_plugin']")[0].get("disabled"))
 
     def test_standalone_revision_shows_the_plan_and_a_start_button(self):
         self.shop()
         panel = self.panel("shop")
-        self.assertEqual(panel.xpath("./details")[0].get("open"), "")
-        text = self.text(panel)
-        for expected in ("Project type: Standalone app", "shop/index.php", "Database name", "shopuser",
-                         "password: from the source", "shop/database.sql", "Start sandbox"):
+        settings = self.settings("shop")
+        for expected in ("Project type: Standalone app", "Start sandbox"):
+            self.assertIn(expected, self.text(panel))
+        self.assertFalse(panel.xpath(".//details"))
+        self.assertFalse(panel.xpath(".//input[@name='db_host']"))
+        self.assertIsNone(settings.get("open"))
+        text = self.text(settings)
+        for expected in ("shop/index.php", "Database name", "shopuser", "password: from the source",
+                         "shop/database.sql", "Connection settings", "Login steps"):
             self.assertIn(expected, text)
-        self.assertEqual(panel.xpath(".//option[@value='wordpress_plugin']")[0].get("disabled"), "disabled")
-        field = panel.xpath(".//input[@name='db_password']")[0]
+        # The forms stay apart: one saves the settings, one starts the sandbox.
+        self.assertEqual(len(settings.xpath(".//form")), 1)
+        self.assertEqual(settings.xpath(".//option[@value='wordpress_plugin']")[0].get("disabled"), "disabled")
+        field = settings.xpath(".//input[@name='db_password']")[0]
         self.assertEqual((field.get("type"), field.get("value")), ("password", None))
         self.assertNotIn("disabled", self.start_button("shop").attrib)
         versions = panel.xpath(".//form[@class='site-start']//option/@value")
@@ -168,7 +178,8 @@ class SiteStudioTests(TestCase):
             self.assertIn("disabled", self.start_button("shop").attrib)
             panel = self.panel("shop")
             self.assertEqual(panel.xpath(".//ul[contains(@class,'site-problems')]/li/text()"), ["Choose the SQL file."])
-            self.assertIn("Solve the listed problems", self.text(panel))
+            self.assertIn("Solve the problems listed under Issues first.", self.text(panel))
+            self.assertEqual(self.issue_count(panel), "1")
 
     def test_only_a_valid_choice_of_the_owner_is_saved(self):
         folder = self.plugin()
@@ -205,8 +216,8 @@ class SiteStudioTests(TestCase):
         self.assertEqual(settings["database"], {"host": "localhost", "port": 3306, "user": "other",
                                                 "password": PASSWORD, "name": "shop"})
         self.assertEqual(settings["sql_file"], "")
-        self.assertIn("password: from the source", self.text(self.panel("shop")))
-        self.assertIn("none, an empty database", self.text(self.panel("shop")))
+        self.assertIn("password: from the source", self.text(self.settings("shop")))
+        self.assertIn("none, an empty database", self.text(self.settings("shop")))
         self.post(url, **{**fields, "db_password": "Another-Secret-9"})
         self.assertEqual(read_record(folder)["settings"]["database"]["password"], "Another-Secret-9")
         page = self.client.get("/studio/shop?view=findings").data
@@ -464,8 +475,17 @@ class SiteStudioTests(TestCase):
         return dict(zip(box.xpath(".//dt/text()"), box.xpath(".//dd/text()")))
 
     def schema_box(self, panel):
-        found = panel.xpath(".//details[@class='site-schema']")
+        found = panel.xpath(".//details[@class='site-issues']//section[@class='site-schema']")
         return found[0] if found else None
+
+    def issues(self, panel):
+        """The issue section. It and every part of it are closed when the page opens."""
+        box = panel.xpath(".//details[@class='site-issues']")[0]
+        self.assertFalse(box.xpath("descendant-or-self::details[@open]"))
+        return box
+
+    def issue_count(self, panel):
+        return self.text(self.issues(panel).xpath("./summary/span")[0])
 
     def repair_options(self, panel):
         return panel.xpath(".//form[@class='site-start']//select[@name='repair']/option/@value")
@@ -473,7 +493,7 @@ class SiteStudioTests(TestCase):
     def test_complete_schema_without_differences(self):
         panel = self.schema_panel(report())
         box = self.schema_box(panel)
-        self.assertIsNone(box.get("open"))
+        self.assertEqual(self.text(self.issues(panel).xpath("./summary")[0]), "Database check no issues found")
         text = self.text(box)
         self.assertIn("The database has every table and column that the checked statements use.", text)
         self.assertIn("Statements checked: 7. Statements not checked: 2.", text)
@@ -486,13 +506,13 @@ class SiteStudioTests(TestCase):
     def test_additions_are_grouped_by_table(self):
         panel = self.schema_panel(report(additions=ADDITIONS))
         box = self.schema_box(panel)
-        self.assertEqual(box.get("open"), "")
+        self.assertEqual(self.issue_count(panel), "4")
         self.assertIn("Database as supplied. The code uses 1 table and 3 columns that the database does not have.",
                       self.text(box))
-        orders, items = box.xpath("./ul/li")
-        self.assertIn("Missing table orders, with an id key shop/index.php:10", self.text(orders))
+        orders, items = box.xpath("./details[@class='site-table']")
+        self.assertEqual(self.text(orders.xpath("./summary")[0]), "Missing table orders 2 columns")
         self.assertEqual([self.text(li) for li in orders.xpath("./ul/li")],
-                         ["Column total shop/index.php:11", "Column note shop/index.php:14"])
+                         ["Table with an id key shop/index.php:10", "Column total shop/index.php:11", "Column note shop/index.php:14"])
         self.assertIn("Missing columns in table items", self.text(items))
         self.assertNotIn("Missing table", self.text(items))
         self.assertEqual([self.text(li) for li in items.xpath("./ul/li")],
@@ -513,12 +533,15 @@ class SiteStudioTests(TestCase):
     def test_incomplete_check_shows_the_reason_and_claims_nothing(self):
         panel = self.schema_panel(report(complete=False, reason="The check stopped at its limit."))
         text = self.text(self.schema_box(panel))
+        self.assertEqual(self.issue_count(panel), "not complete")
         self.assertIn("The check is not complete: The check stopped at its limit.", text)
         self.assertIn("The check found no missing table or column, but it is not complete.", text)
         self.assertNotIn("has every table", text)
 
     def test_no_checked_statement_claims_nothing(self):
-        text = self.text(self.schema_box(self.schema_panel(report(checked=0))))
+        panel = self.schema_panel(report(checked=0))
+        self.assertEqual(self.issue_count(panel), "nothing to check")
+        text = self.text(self.schema_box(panel))
         self.assertIn("The check found no statement to compare with the database.", text)
         self.assertNotIn("has every table", text)
 
@@ -528,9 +551,10 @@ class SiteStudioTests(TestCase):
         box = self.schema_box(panel)
         self.assertIn("These statements worked on the supplied database and do not work after the repair:",
                       self.text(box))
-        self.assertEqual(box.xpath(".//ul[contains(@class,'site-broken')]/li/code/text()"), ["shop/index.php:21"])
+        self.assertEqual(box.xpath("./details[@class='site-broken']/ul/li/code/text()"), ["shop/index.php:21"])
+        # A statement that the check could not settle is not an issue of the database.
+        self.assertEqual(self.issue_count(panel), "2")
         problems = box.xpath("./details[@class='site-schema-problems']")[0]
-        self.assertIsNone(problems.get("open"))
         self.assertIn("shop/index.php:22 syntax error", self.text(problems))
 
     def test_old_record_has_no_schema_parts(self):
@@ -573,6 +597,7 @@ class SiteStudioTests(TestCase):
 
     def test_failed_new_start_does_not_describe_the_earlier_sandbox(self):
         panel = self.schema_panel(report(additions=ADDITIONS, repaired=True), state="failed", reason="timeout")
+        self.assertEqual(self.issue_count(panel), "5")
         self.assertNotIn("Database", self.rows(panel))
         self.assertNotIn("repaired, not as supplied", self.text(panel))
 
@@ -839,7 +864,8 @@ class SiteStudioTests(TestCase):
         self.assertEqual(self.badge(section), "Confirmed after schema repair")
         self.assertEqual(self.badge(self.row), "Confirmed after schema repair")
         text = self.text(section)
-        self.assertIn("This finding needs these additions to the supplied database:", text)
+        self.assertIn("This finding needs 2 additions to the supplied database", text)
+        self.assertFalse(section.xpath(".//details[@class='schema-needs'][@open]"))
         for expected in ("Table orders needed at shop/index.php:10", "Column orders.total", "guessed column",
                          "Attempt 1 · Confirmed after schema repair", "you chose it"):
             self.assertIn(expected, text)
@@ -879,7 +905,7 @@ class SiteStudioTests(TestCase):
     def test_additions_of_a_test_without_a_result_are_not_called_needed(self):
         repaired = {"database": "repaired", "additions": ADDITIONS[:1], "guessed_type": False}
         text = self.text(self.saved_test(self.record("not_testable", "condition_unmet", schema=repaired)))
-        self.assertIn("The test added these to its copy of the supplied database: Table orders", text)
+        self.assertIn("The test made 1 addition to its copy of the supplied database Table orders", text)
         self.assertNotIn("This finding needs", text)
 
     def test_database_evidence_is_escaped_and_cut(self):
@@ -957,6 +983,7 @@ class LoginStudioTests(TestCase):
     post = SiteStudioTests.post
     page = SiteStudioTests.page
     panel = SiteStudioTests.panel
+    settings = SiteStudioTests.settings
     text = SiteStudioTests.text
     saved = SiteStudioTests.saved
     write_site = SiteStudioTests.write_site
@@ -974,7 +1001,7 @@ class LoginStudioTests(TestCase):
 
     def rows(self):
         found = []
-        for box in self.panel("shop").xpath(".//fieldset[@class='site-login-step']"):
+        for box in self.settings("shop").xpath(".//fieldset[@class='site-login-step']"):
             found.append((box.xpath("string(.//select/option[@selected])"), box.xpath(".//input")[0].get("value"),
                           box.xpath("string(.//textarea)")))
         return found
@@ -1039,23 +1066,22 @@ class LoginStudioTests(TestCase):
         self.assertNotIn(b"<script>x</script>", page)
         self.assertEqual(self.rows()[0][2], 'a="></textarea><script>x</script>')
 
-    def test_the_panel_explains_the_placeholders(self):
+    def test_the_settings_explain_the_placeholders(self):
         self.shop()
-        section = self.panel("shop").xpath(".//details[summary='Login steps']")[0]
-        self.assertIsNone(section.get("open"))
+        section = self.settings("shop").xpath(".//section[@id='login-steps']")[0]
         for expected in ("Do not enter a real password", *("{{%s}} %s" % item
                                                             for item in confirm_protocol.LOGIN_PLACEHOLDERS.items())):
             self.assertIn(expected, self.text(section))
 
     def test_a_plugin_and_a_revision_without_its_upload_have_no_login_section(self):
         self.plugin()
-        self.assertFalse(self.panel("plug").xpath(".//textarea"))
+        self.assertFalse(self.settings("plug").xpath(".//textarea"))
         folder = self.shop()
         (folder / PROJECT_NAME).unlink()
         (folder / "upload.zip").unlink()
-        self.assertNotIn("Login steps", self.text(self.panel("shop")))
+        self.assertFalse(self.page("shop").xpath("//*[@id='site-settings']"))
 
-    def test_a_finding_that_needs_steps_links_to_the_open_section(self):
+    def test_a_finding_that_needs_steps_opens_the_settings_at_them(self):
         folder = self.shop()
         ident = json.loads((folder / ".findings.json").read_bytes())["findings"][0]["id"]
         for reason, linked in (("login_failed", True), ("login_unknown", True), ("no_request", False)):
@@ -1063,9 +1089,8 @@ class LoginStudioTests(TestCase):
             document = {"schema": 1, "findings": {ident: record}, "job": {}}
             with patch("codevisor.web.app.read_confirmation", lambda folder, ids=None: document):
                 page = self.page("shop", f"&finding={ident}")
-            self.assertEqual(bool(page.xpath("//a[@href='#login-steps']")), linked)
-            self.assertEqual(page.xpath("//details[summary='Login steps']")[0].get("open") is not None, linked)
-            self.assertTrue(page.xpath("//*[@id='login-steps']"))
+            self.assertEqual(bool(page.xpath("//a[@href='#login-steps'][@data-site-settings]")), linked)
+            self.assertTrue(page.xpath("//dialog[@id='site-settings']//*[@id='login-steps']"))
 
     def test_the_registered_login_and_the_values_of_the_run(self):
         from codevisor.web.studio import confirm_manual_view, confirm_sandbox_view
