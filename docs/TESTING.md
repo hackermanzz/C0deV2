@@ -61,6 +61,48 @@ The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The p
 - PHPFusion (2,798 files) still reaches the time budget of 60 s. Its report is partial and says so.
 - Routes of CodeIgniter and route tables are no entry points. These findings have the exposure `unknown`.
 
+## Public applications through the full stack
+
+2026-12-30. The Compose stack with local base images: upload in Studio, findings, **Start sandbox**, **Run dynamic test**. No connected account, so no model ran. The applications are the ones of the section above.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,736 tests OK in 75 files, 0 skips |
+| Settings found for an automatic start, 56 applications | 22 before, about 32 after |
+| Dynamic tests on 21 free PHPGurukul projects, up to 6 for each | 45 findings confirmed in 14 projects, SQL injection and XSS. The names that were searched match published CVEs in most cases |
+| Results without a confirmation | 20 `condition_unmet`, 15 `login_unknown`, 2 `no_request`. Some findings have no test, because of their class |
+| OpenDocMan 2.11.0 | Starts without a manual step. The SQL injection of the manual check is confirmed when the database has one user-defined field. With the supplied database, the result is `condition_unmet`: the page does not reach the statement |
+| Tickets CAD 3.44.7 | Starts after the owner enters the connection settings. Three findings of the manual check were repeated by hand in this sandbox. Their classes have no automatic test |
+| Tickets CAD, exposure `unauthenticated` | 367 of 857 findings before, 119 after |
+| OpenDocMan, storage of one revision | 677 MB before, 156 MB after |
+| Internet from the sandbox | Blocked in each run |
+
+**Gaps that were closed**
+
+| Gap | Change |
+|---|---|
+| One file in Latin-1 stopped the upload | The text is decoded with replacement characters |
+| Large application stopped the worker (1 GiB) | `CODEVISOR_WORKER_MEMORY`, default 4 GiB |
+| Sandbox had no access to the Docker socket on Linux | `CODEVISOR_DOCKER_GID` |
+| Composer packages filled the storage quota | Left out at the upload of a standalone application |
+| Settings in a sample file, a constructor or a leftover demo file, two SQL files, PHP version in `composer.json` | Detected |
+| `alert()` in a page stopped the screenshot for 45 s | Script dialogs do nothing |
+| Pages behind a front controller | The request uses the URL of the route |
+| `$_GET['a'] ?? ''` and equal forms in a condition | Solved |
+| Value in the name of a table | An error about the shortened name is evidence |
+| All pages share one database function | The page that reads the source decides the exposure |
+| Login check in a called function, or `strlen($_SESSION['id'] == 0)` | Evaluated |
+
+**Open gaps**
+
+- No plan for an account without a registration page. About 1,000 findings in the 26 PHPGurukul projects stop with `login_unknown` for this reason.
+- The engine still misses one XSS in emlog that a source review found, and it has no rule for a missing level check.
+- No automatic test for `path_traversal`, `file_upload` and `missing_authorization`.
+- An application whose installer makes the tables needs an SQL file from the owner.
+- The schema check skips statements with a table prefix from `$GLOBALS`.
+- A stopped worker keeps its test in the state "running" for about one minute.
+- PHP 7.4 and 8.3 images were not built here: `archive.debian.org` was blocked, and only 8.2 and 8.4 base images were prepared.
+
 ## Persistent sessions
 
 2026-12-29.

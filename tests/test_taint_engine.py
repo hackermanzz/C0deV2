@@ -198,6 +198,14 @@ class SanitizerTests(unittest.TestCase):
         report, _ = scan("<?php\n" + code + "\n")
         self.assertEqual(report["findings"], [], code)
 
+    def test_prepared_statement_as_a_callable(self):
+        prepared = "$s = $db->prepare($_GET['q']); "
+        for callable_ in ("array($s, 'bind_param')", '[$s, "bind_result"]'):
+            report, _ = scan("<?php\n" + prepared + "call_user_func_array(%s, $a);\n" % callable_)
+            self.assertNotIn("code_injection", [f["class"] for f in report["findings"]], callable_)
+        report, _ = scan("<?php\ncall_user_func_array(array($_GET['c'], 'run'), $a);\n")
+        self.assertEqual([f["class"] for f in report["findings"]], ["code_injection"])
+
     def test_all_class_sanitizers(self):
         self.assertClean("$id = intval($_GET['i']);\nmysqli_query($c, \"SELECT $id\");")
         self.assertClean("$id = (int) $_GET['i'];\nmysqli_query($c, \"SELECT $id\");")
