@@ -44,6 +44,7 @@ CLASS_MEANINGS = {
     "open_redirect": "the value selects the target of a redirect to another site",
     "header_injection": "the value adds or changes an HTTP header",
     "xxe": "the value is XML that can load external entities",
+    "file_upload": "the value gives an uploaded file a name with an extension that the server can run",
 }
 
 VALIDATOR_SYSTEM = (

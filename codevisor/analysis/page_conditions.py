@@ -3,7 +3,7 @@
 A guard is an earlier ``if`` that stops the page. It can be in the same block, in the top level of an included
 file, or in the top level of a called project function. ``session_keys`` tells which conditions need a session.
 ``guest_keys`` tells which keys a visitor gets without a login. ``php8_open_checks`` finds the login checks that
-work on PHP 7 and stop nobody on PHP 8.
+work on PHP 7 and stop nobody on PHP 8. ``url_open_checks`` finds the login checks that the URL can skip.
 """
 
 from __future__ import annotations
@@ -25,6 +25,8 @@ WRITES = frozenset({"assignment_expression", "augmented_assignment_expression",
                     "reference_assignment_expression"})
 MAX_GUARD_DEPTH = 3  # includes and calls that are followed to find a guard
 MAX_VALUE_DEPTH = 40
+URL_TEXT = re.compile(rb"\$_SERVER\s*\[\s*['\"](?:PHP_SELF|REQUEST_URI|PATH_INFO|QUERY_STRING)['\"]\s*\]")
+ROOT = "\0root/"  # start of an include path that is known from the project folder
 
 
 def _text(node):
@@ -134,23 +136,48 @@ def included(project, f, node, page):
 
     A relative path is looked for next to the including file, then next to the page.
     """
-    value = _strip(node.named_children[0])
-    anchored = False
-    if value.type == "binary_expression" and _operator(value) == ".":
-        left = value.child_by_field_name("left")
-        directory = _text(left) == "__DIR__" or _function(left) == "dirname" and "__FILE__" in _text(left) \
-            and _text(left).count("(") == 1
-        if not directory:
-            return None
-        anchored, value = True, value.child_by_field_name("right")
-    text = project.string_value(f, value)
-    if not text or text.startswith("/") and not anchored:
+    text = _path_text(project, f, _strip(node.named_children[0]))
+    if not text:
         return None
-    for base in (f.path,) if anchored else (f.path, page):
-        path = posixpath.normpath(posixpath.join(posixpath.dirname(base), text.lstrip("/")))
+    if text.startswith(ROOT):
+        bases = ("",)
+    elif text.startswith("/"):
+        return None
+    else:
+        bases = (posixpath.dirname(f.path), posixpath.dirname(page))
+    for base in bases:
+        path = posixpath.normpath(posixpath.join(base, text.removeprefix(ROOT).lstrip("/")))
         if path in project.files:
             return path if project.files[path].valid else None
     return None
+
+
+def _path_text(project, f, node, depth=0):
+    """The text of an include path, or None. ``ROOT`` stands for the folder of the uploaded project."""
+    if depth > MAX_VALUE_DEPTH:
+        return None
+    if node.type == "binary_expression" and _operator(node) == ".":
+        parts = [_path_text(project, f, _strip(node.child_by_field_name(side)), depth + 1) for side in ("left", "right")]
+        return None if None in parts else "".join(parts)
+    text = _text(node)
+    if node.type == "name":
+        if text == "__FILE__":
+            return ROOT + f.path
+        if text == "__DIR__":
+            return ROOT + posixpath.dirname(f.path)
+        if text in ("DIRECTORY_SEPARATOR", "DS"):
+            return "/"
+    if _function(node) == "dirname":
+        arguments = [_strip(_named(item)[-1]) for item in _named(node.child_by_field_name("arguments"))]
+        path = _path_text(project, f, arguments[0], depth + 1) if arguments else None
+        levels = _text(arguments[1]) if len(arguments) > 1 else "1"
+        if path is None or not path.startswith(ROOT) or not levels.isdigit():
+            return None
+        path = path.removeprefix(ROOT)
+        for _ in range(int(levels)):
+            path = posixpath.dirname(path)
+        return ROOT + path
+    return project.string_value(f, node)
 
 
 def _called(project, f, node):
@@ -264,7 +291,7 @@ def guest_keys(project, php7=False):
             node, page_code = stack.pop()
             page_code = page_code and node.type not in FUNCTION_NODES
             stack.extend((child, page_code) for child in node.named_children)
-            login = login or _reads_password(project, f, node)
+            login = login or reads_password(project, f, node)
             if page_code and node.type in WRITES:
                 key = _session_read(project, f, node.child_by_field_name("left"))[1]
                 if key is not None and not (node.type == "assignment_expression"
@@ -281,7 +308,7 @@ def guest_keys(project, php7=False):
         guest |= new
 
 
-def _reads_password(project, f, node):
+def reads_password(project, f, node):
     """True when the node reads a password field of the request."""
     if node.type == "subscript_expression":
         base = node
@@ -384,6 +411,34 @@ def php8_open_checks(project):
     return pages
 
 
+def url_open_checks(project):
+    """[(file, condition node, keys)] of the login checks that a visitor can skip with the URL.
+
+    Such a check has an exception for some pages, for example
+    ``!$_SESSION['id'] && strpos($_SERVER['PHP_SELF'], 'index.php') === false``. PHP_SELF contains the text that
+    follows the file name in the URL, so ``page.php/index.php`` runs ``page.php`` and meets the exception.
+    """
+    guest = guest_keys(project)
+    found = []
+    for f in project.files.values():
+        for node in _walk(f.root) if f.valid and b"_SESSION" in f.data and URL_TEXT.search(f.data) else ():
+            if node.type not in ("if_statement", "else_if_clause") or not _turns_away(node, False):
+                continue
+            condition = node.child_by_field_name("condition")
+            parts, stack = [], [condition]
+            while stack:
+                part = _strip(stack.pop())
+                if part.type == "binary_expression" and _operator(part) in ("&&", "and"):
+                    stack += [part.child_by_field_name("left"), part.child_by_field_name("right")]
+                else:
+                    parts.append((part, *_value(project, f, part, guest=guest)))
+            keys = set().union(*(keys for _, value, keys in parts if value is not _UNKNOWN))
+            if keys and all(value is _UNKNOWN or _truthy(value) for _, value, _ in parts) \
+                    and any(value is _UNKNOWN and URL_TEXT.search(part.text) for part, value, _ in parts):
+                found.append((f, condition, sorted(keys)))
+    return found
+
+
 def _walk(root, skip=frozenset()):
     """The nodes below ``root`` in source order, without the nodes of the types in ``skip``."""
     stack = [root]
@@ -406,7 +461,30 @@ def _turns_away(branch, want):
                for body in bodies)
 
 
-def _value_node(node):
+def _last_writes(project, f, scope):
+    """{variable name: its assignments and ``foreach`` loops in the scope, in source order}. Read once per scope."""
+    key = f.path, scope.start_byte, scope.end_byte
+    writes = project.scope_writes.get(key)
+    if writes is None:
+        writes = project.scope_writes[key] = {}
+        stack = [scope]
+        while stack:
+            current = stack.pop()
+            names = ()
+            if current.type == "foreach_statement":
+                names = {name for c in _named(current)[1:2] for name in re.findall(r"\$\w+", _text(c))}
+            elif current.type in WRITES:
+                left = current.child_by_field_name("left")
+                while left is not None and left.type == "subscript_expression":
+                    left = left.children[0]
+                names = (_text(left).lstrip("&"),) if left is not None else ()
+            for name in names:
+                writes.setdefault(name, []).append(current)
+            stack.extend(c for c in reversed(current.named_children) if c.type not in FUNCTION_NODES)
+    return writes
+
+
+def _value_node(project, f, node):
     """For a variable, the right side of its last assignment when that one always runs. Else the node."""
     while True:
         node = _strip(node)
@@ -415,19 +493,8 @@ def _value_node(node):
         scope = node
         while scope.parent is not None and scope.type not in FUNCTION_NODES:
             scope = scope.parent
-        last, stack = None, [scope]
-        while stack:
-            current = stack.pop()
-            left = current.child_by_field_name("left") if current.type in WRITES else None
-            if current.type == "foreach_statement":
-                left = next((c for c in _named(current)[1:2] if _text(node) in re.findall(r"\$\w+", _text(c))), None)
-            while left is not None and left.type == "subscript_expression":
-                left = left.children[0]
-            if left is not None and current.end_byte <= node.start_byte \
-                    and (current.type == "foreach_statement" or _text(left).lstrip("&") == _text(node)) \
-                    and (last is None or current.start_byte > last.start_byte):
-                last = current
-            stack.extend(c for c in current.named_children if c.type not in FUNCTION_NODES)
+        last = next((write for write in reversed(_last_writes(project, f, scope).get(_text(node), ()))
+                     if write.end_byte <= node.start_byte), None)
         if last is None or last.type != "assignment_expression" or not _always_before(last, node):
             return node
         node = last.child_by_field_name("right")
@@ -477,7 +544,7 @@ def _value(project, f, node, depth=0, guest=frozenset(), php7=False):
     unknown = _UNKNOWN, set()
     if depth > MAX_VALUE_DEPTH:
         return unknown
-    node = _value_node(node)
+    node = _value_node(project, f, node)
     value = lambda item: _value(project, f, item, depth + 1, guest, php7)
     kind = node.type
     if kind in ("string", "encapsed_string"):

@@ -13,6 +13,45 @@ docker run --rm --network none -e PYTHONPATH=/app codevisor:local python tests/b
 
 The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The pipeline tests use unittest skips when PHP/VLD is unavailable. Check the skip count before reporting a pass. Archive and VLD wrapper tests use only Python's standard library and can run individually on the host.
 
+## Public standalone applications
+
+2026-12-30. Taint engine version 7 compared with version 6 on 33 public PHP applications from GitHub (management systems, CMSs, shops). The sources are not in the repository.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,715 tests in 75 files, 0 skips. One test of `test_claude_link.py` failed once with a broken pipe under load. It passed 3 of 3 times alone. All others pass. PHP 8.2 with the pinned VLD, Python 3.11, Graphviz from Ubuntu. The project image was not built, because `snapshot.debian.org` was not reachable |
+| Changed older tests | The expected engine version. Three test validators that the engine now understands without a review. Two upload fixtures, now class `file_upload` |
+| 30 applications that both versions can scan | 7,908 findings before, 7,922 after. Exposure `unauthenticated`: 6,284 before, 2,844 after |
+| Applications that did not finish in 240 s | openSIS (1,690 files) and DomainMOD (3,999 files) finish now, in 70 s and 119 s. ITFlow (4,836 files) still does not finish in 290 s |
+| 41 sample plugins | 1,117 findings before, 1,120 after. 17 lost, 20 new. Each lost finding was read, and all 17 are false: 13 values that `preg_replace` cleans, and 4 paths in `tmp_name` |
+| Findings that were confirmed on local installs | All are still reported |
+
+**Cause of each change**
+
+| Gap | Change |
+|---|---|
+| Nested values were evaluated again and again in `page_conditions` | The writes of a scope are read once. This step took more than 200 s for openSIS, now 5 s |
+| Composer packages and large data files used the time budget | For a standalone application they are left out. The report lists them as a limitation |
+| The project was parsed twice for the entry points | It is parsed once |
+| A login function that ends the request was no guard | Exposure `possibly_authenticated`. The finding names the check |
+| A sink took the exposure of each page that calls the same request helper | The pages that reach the sink decide |
+| A part that starts with `defined('X') || exit` counted as a page | It takes the exposure of the pages that include it |
+| `preg_replace` and `preg_match` with a list of harmless characters, `isset($list[$key])`, `filter_input` with a check | Understood as sanitizers or checks |
+| `$con`, `$link` and `$conn->real_escape_string()` | Known. An escaped value outside quotes is reported |
+| Upload with the extension of the client | New class `file_upload` (CWE-434) |
+| Login check with an exception that the URL can meet | New rule `php.authz.url_exception` (CWE-288) |
+| CodeIgniter 3 and 4 | Request methods and raw query builder conditions are known |
+
+**Open gaps**
+
+- Smarty and other template files are not read.
+- A getter with one branch for each key mixes the keys. emlog has about 1,500 false XSS findings for this reason.
+- A path in a file name taints the content of the file. Chyrp has about 200 false XSS findings for this reason.
+- A view that is included through a path function does not get the variables of the page. One confirmed XSS was missed for this reason.
+- No rule for a role column that is written without a level check, a password reset without a token, or an object of another user.
+- PHPFusion (2,798 files) still reaches the time budget of 60 s. Its report is partial and says so.
+- Routes of CodeIgniter and route tables are no entry points. These findings have the exposure `unknown`.
+
 ## Persistent sessions
 
 2026-12-29.

@@ -30,8 +30,8 @@ PLUGIN = """<?php
 add_action('wp_ajax_nopriv_cv_a', 'cv_a');
 add_action('wp_ajax_nopriv_cv_b', 'cv_b');
 add_action('wp_ajax_nopriv_cv_c', 'cv_c');
-function cv_digits($v) { return preg_replace('/[^0-9]/', '', $v); }
-function cv_letters($v) { $t = preg_replace('/[^a-z]/', '', $v); return $t; }
+function cv_digits($v) { return str_replace(array("'", '<'), '', $v); }
+function cv_letters($v) { $t = str_replace(array("'", '<'), '', $v); return $t; }
 function cv_a() { global $wpdb; $n = cv_digits($_GET['n']); $wpdb->query("DELETE FROM x WHERE a = '$n'"); }
 function cv_b() { echo cv_letters($_GET['name']); }
 function cv_c() { echo $_GET['raw']; }

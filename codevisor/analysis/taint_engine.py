@@ -23,7 +23,7 @@ from codevisor.analysis import stored_values as sv
 from codevisor.analysis import vuln_rules as vr
 from codevisor.analysis.php_symbols import PHP
 
-ENGINE_VERSION = 6
+ENGINE_VERSION = 7
 TIME_BUDGET_SECONDS = 60.0
 NODE_BUDGET = 400_000
 SCOPE_WORK_BUDGET = 1_500_000
@@ -76,6 +76,11 @@ LEAFY = frozenset({
 # Expressions that pass the SQL text before them on to their parts.
 TEXT_NODES = frozenset({"binary_expression", "encapsed_string", "heredoc", "parenthesized_expression"})
 TABLE_KEY = "\0table:"   # + table: the class key under which the written values of a table are kept
+UPLOAD_OPEN = "\0upload"   # state entry: no check of the name of an uploaded file ran on this path
+UPLOAD_TARGETS = frozenset({"move_uploaded_file", "copy", "rename"})
+UPLOAD_SERVER_PATHS = frozenset((key,) for key in vr.FILES_SERVER_KEYS)
+HARMLESS_TEXT = "\0harmless"  # mark of a check of the characters: a function name can still pass it
+HARMLESS = ALL - {"code_injection"}
 OTHER_CLASSES = ALL - {"xss"}  # a value from the database is followed for cross-site scripting only
 CLASS_LIKE = frozenset({
     "class_declaration", "interface_declaration", "trait_declaration",
@@ -531,6 +536,11 @@ def t_reviewed(t, mark):
                  for f in t)
 
 
+def harmless(t, _):
+    """Facts after a check that the text has only harmless characters."""
+    return tuple(f if is_marker(f) else f._replace(neut=f.neut | HARMLESS) for f in t)
+
+
 def unreviewed(f):
     """The fact on a path where a validator did not necessarily run."""
     return f._replace(reviewed=NONE) if f.reviewed else f
@@ -593,7 +603,7 @@ def is_marker(f):
 
 def initial(key):
     """Facts of a state entry that the scope did not write."""
-    if key in vr.SUPERGLOBAL_SOURCES or key == "_SERVER" or "::" in key or \
+    if key in vr.SUPERGLOBAL_SOURCES or key in ("_SERVER", UPLOAD_OPEN) or "::" in key or \
             key.startswith("this->") and key.count("->") == 1:
         return OUTSIDE
     return ()
@@ -703,6 +713,7 @@ class Engine:
     def __init__(self, sources, max_findings, reviews=None, database=None):
         self.sources = sources
         self.database = database      # None: no stored XSS
+        self.codeigniter = any(b"CodeIgniter" in data or b"BASEPATH" in data for _, data in sources)
         self.declared = {}            # table -> {column in lower case: (column, type)} of the SQL file
         self.written = {}             # table -> {column in lower case: column} of the writes
         self.statements = {}          # (path, start byte, end byte) -> (SQL texts, columns of their SELECTs) or None
@@ -1422,8 +1433,11 @@ class Engine:
         conf = self.confidence(f, sink)
         assumed = bool(f.assumed)
         rule = sink.rule
-        if sink.name == "move_uploaded_file" and o.upload:
-            rule = "php.upload.move_uploaded_file"
+        if sink.name in UPLOAD_TARGETS and sink.argument == 1:
+            # PHP removes the folders from the client's file name: its extension is the risk, not its path.
+            named = o.upload and "full_path" not in o.label
+            if named != (cls == "file_upload"):
+                return
         fid = "F" + hashlib.sha256(("%s|%s|%d|%s|%d" % (
             rule, sink.path, sink.span[0], o.path, o.span[0])).encode("utf-8")).hexdigest()[:16]
         names, found, assumed_ids = self.bucket(f, sink, fid)
@@ -1741,6 +1755,9 @@ class Scope:
         self.param_keys = {}          # parameter -> key symbol
         self.loop_keys = {}           # variable of a loop over a fixed list -> literal key in this round
         self.loop_rounds = 1          # product of the rounds of these loops
+        self.validated = {}           # variable from filter_input() -> (superglobal, key path) that it validated
+        self.compared = set()         # variables that a condition compares with a text or a pattern
+        self.upload_compared = False  # a condition compares the name or extension of an uploaded file
         eng.scope_ids.add((path, info["span"]["start_byte"], info["kind"]))
 
     # ---------------------------------------------------------------- helpers
@@ -2454,18 +2471,39 @@ class Scope:
         out = dict(st)
         for name, path, mark in targets:
             t = self.facts(out, name)
+            if not mark and self.names_upload(name, path, t):
+                self.upload_compared = self.upload_compared or name in self.compared
+                out[UPLOAD_OPEN] = ()
+                for key, facts in out.items():
+                    if key != UPLOAD_OPEN and any(f.origin.upload for f in facts):
+                        out[key] = t_map(facts, lambda f: f._replace(neut=f.neut | {"file_upload"})
+                                         if f.origin.upload else f)
+                t = self.facts(out, name)
             if not mark:
                 t = t_map(t, without, path) if path else ()
+            elif mark == HARMLESS_TEXT:
+                t = self.marked(t, path, mark, harmless)
             else:
                 t = self.marked(t, path, mark)
             self.set_facts(out, name, t)
         return out
 
     @staticmethod
-    def marked(t, path, mark):
+    def names_upload(name, path, t):
+        """True when the checked value is the client's file name or a part of it. The MIME type is no proof."""
+        if name == "_FILES":
+            return "name" in path
+        if path[-1:] == ("type",):
+            return False
+        for key in path:
+            t = t_map(t, select, key)
+        return any(f.origin.upload and not re.search(r"""\[\s*['"]type['"]\s*\]""", f.origin.label) for f in t)
+
+    @staticmethod
+    def marked(t, path, mark, change=t_reviewed):
         """Mark exactly the facts at ``path``; a fact that covers more is split."""
         if not path:
-            return t_reviewed(t, mark)
+            return change(t, mark)
         out = ()
         for f in t:
             if f.origin.kind == "unsure":
@@ -2473,12 +2511,12 @@ class Scope:
                 continue
             rest = without(f, path)
             if rest is None:
-                out = t_join(out, t_reviewed((f,), mark))
+                out = t_join(out, change((f,), mark))
                 continue
             selected = (f,)
             for key in path:
                 selected = t_map(selected, select, key)
-            out = t_join(t_join(out, (rest,)), t_reviewed(t_place(selected, path), mark))
+            out = t_join(t_join(out, (rest,)), change(t_place(selected, path), mark))
         return out
 
     def guard_sets(self, node, depth=0):
@@ -2505,26 +2543,68 @@ class Scope:
                 return p1 & p2, n1 | n2
             if op in ("==", "===", "!=", "!==") and left is not None and right is not None:
                 for call, other in ((left, right), (right, left)):
-                    if self.text(other).lower() == "false" and self.false_on_failure(call):
+                    word = self.text(other).lower()
+                    known = word in ("false", "null") and self.validated_input(call) is not None \
+                        or word == "false" and self.false_on_failure(call)
+                    if known or word in ("0", "1") and self.pattern_check(call) is not None:
                         name, _ = self.guard_sets(call, depth + 1)
-                        return (frozenset(), name) if op in ("==", "===") else (name, frozenset())
+                        return (name, frozenset()) if (op in ("==", "===")) == (word == "1") else (frozenset(), name)
                 var, other = self.guarded(left), right
                 if var is None:
                     var, other = self.guarded(right), left
                 if var is not None and (self.lit(other) is not None or other.type in ("integer", "float")):
                     name = frozenset({(*var, NONE)})
+                    if self.lit(other):
+                        self.compared.add(var[0])
                     return (name, frozenset()) if op in ("==", "===") else (frozenset(), name)
             return empty
+        if ty == "variable_name":
+            target = self.validated_input(node)
+            return empty if target is None else (frozenset({(*target, NONE)}), frozenset())
         if ty == "function_call_expression":
             name = self.const_name(node.child_by_field_name("function")) or ""
+            if name in ("preg_match", "isset", "array_key_exists"):
+                target = self.pattern_check(node) if name == "preg_match" else self.fixed_key(name, node)
+                mark = HARMLESS_TEXT if name == "preg_match" else NONE
+                return empty if target is None else (frozenset({(*target, mark)}), frozenset())
             if name in vr.GUARD_FUNCTIONS or name.startswith("ctype_") or name == "filter_var":
                 args = self.args_of(node.child_by_field_name("arguments"))
                 target = self.guarded(args[0].node) if args else None
                 if target is None or name == "filter_var" and (
                         len(args) < 2 or self.const_name(args[1].node) not in vr.GUARD_FILTERS):
                     return empty
+                self.compared.add(target[0])
                 return frozenset({(*target, NONE)}), frozenset()
         return self.project_check(node) if ty.endswith("call_expression") else empty
+
+    def validated_input(self, node):
+        """The request value that a variable proves to be valid when it is not empty, or None."""
+        return self.validated.get(self.vname(node)) if node.type == "variable_name" else None
+
+    def pattern_check(self, node):
+        """The value that preg_match() accepts only if it has no harmful character, or None."""
+        if node.type != "function_call_expression" or \
+                self.const_name(node.child_by_field_name("function")) != "preg_match":
+            return None
+        args = self.args_of(node.child_by_field_name("arguments"))
+        target = self.guarded(args[1].node) if len(args) > 1 else None
+        if target is not None:
+            self.compared.add(target[0])
+            self.upload_compared = self.upload_compared or target[0] == "_FILES"
+        return target if vr.matches_only_safe_text(self.lit(args[0].node) or "") else None
+
+    def fixed_key(self, name, node):
+        """The variable in isset($list[$key]) or array_key_exists($key, $list) with a list of literal keys."""
+        args = self.args_of(node.child_by_field_name("arguments"))
+        if name == "isset":
+            base, dims = self.subscript_dims(args[0].node) if len(args) == 1 else (None, ())
+            key, table = (dims[0], base) if len(dims) == 1 else (None, None)
+        else:
+            key, table = (args[0].node, args[1].node) if len(args) == 2 else (None, None)
+        if key is None or table is None:
+            return None
+        items = self.fixed_items(table)
+        return self.guarded(key) if items and all(is_literal(k) for k, _ in items) else None
 
     def false_on_failure(self, node):
         """True for a filter_var() call that returns false for each value that its filter rejects."""
@@ -2654,6 +2734,7 @@ class Scope:
             name = self.vname(target)
             self.types[name] = None
             self.texts.pop(name, None)
+            self.validated.pop(name, None)
             self.set_facts(st, name, t_step(
                 t, (self.path, span_of(step_node or target), "assigned to $" + name)))
         elif ty == "list_literal":
@@ -2825,7 +2906,11 @@ class Scope:
         for f in outside:
             part = f.at, f.reviewed
             groups[part] = f.minus & groups.get(part, f.minus)
+        if upload and not self.facts(st, UPLOAD_OPEN):
+            neut = neut | {"file_upload"}
         source = self.source(node, "request_global", self.text(node), upload=upload, neut=neut)
+        if upload and len(keys) == 1:  # the server chooses these parts of the one uploaded file
+            groups = {part: minus | UPLOAD_SERVER_PATHS for part, minus in groups.items()}
         found = ()
         for (at, reviewed), minus in groups.items():
             found = t_join(found, tuple(f._replace(at=at, minus=minus, reviewed=reviewed) for f in source))
@@ -2883,6 +2968,14 @@ class Scope:
         known = self.types.get(self.vname(left), NONE) if created else None
         text = self.holed(right) if self.eng.database is not None else None
         self.assign(left, t, st, node)
+        if left is not None and left.type == "variable_name" and right.type == "function_call_expression" \
+                and self.const_name(right.child_by_field_name("function")) == "filter_input":
+            args = self.args_of(right.child_by_field_name("arguments"))
+            place = {"input_get": "_GET", "input_post": "_POST", "input_cookie": "_COOKIE"}.get(
+                self.const_name(args[0].node)) if args else None
+            key = self.lit(args[1].node) if len(args) > 2 else None
+            if place and key and self.const_name(args[2].node) in vr.GUARD_FILTERS:
+                self.validated[self.vname(left)] = (place, (key,))
         if text is not None and left is not None and left.type == "variable_name":
             self.texts[self.vname(left)] = text
         if known is not None:
@@ -3227,6 +3320,11 @@ class Scope:
         if name == "file_get_contents" and n and (self.lit(args[0].node) or "").lower() == vr.INPUT_STREAM:
             return (self.source(node, "input_stream", "php://input"),)
 
+        if name in ("file_get_contents", "file") and n:
+            content = self.uploaded_content(args[0].node, st)
+            if content:
+                return (content,)
+
         sinks = vr.FUNCTION_SINKS.get(name)
         if sinks:
             handled = True
@@ -3251,9 +3349,13 @@ class Scope:
                             continue
                         if lead.lower().startswith(("http://", "https://")):
                             kind = "ssrf"  # the attacker chooses the host of a remote URL
+                    taint, rule = t_map(ats[i], collapse) if name in vr.ARRAY_SINKS else ats[i], None
+                    if kind == "file_upload":
+                        rule = "php.upload." + name
+                        if self.upload_compared:
+                            taint = tuple(f._replace(weak=f.weak | {kind}) for f in taint)
                     self.report(self.mk_sink(kind, name, node, i, "%s() argument %d" % (name, i + 1),
-                                             conf, None, notes),
-                                t_map(ats[i], collapse) if name in vr.ARRAY_SINKS else ats[i])
+                                             conf, rule, notes), taint)
             if n and name == "file_get_contents":
                 # An attacker-chosen scheme or host also controls the returned content.
                 lead = self.lead_operand(args[0].node)
@@ -3275,6 +3377,14 @@ class Scope:
                     if i < n:
                         self.report(self.mk_sink("code_injection", "preg_replace", node, i,
                                                  "preg_replace() argument %d with /e modifier" % (i + 1)), ats[i])
+            elif pattern and n > 2 and self.lit(args[1].node) is not None:
+                safe = vr.kept_classes(pattern, self.lit(args[1].node))
+                if safe:
+                    return (t_sanitize(self.rewrite(ats[2]), name, self.path, span_of(node), safe, NONE),)
+        elif name == "pathinfo" and n > 1 and self.const_name(args[1].node) in (
+                "pathinfo_extension", "pathinfo_basename", "pathinfo_filename"):
+            return (t_sanitize(self.rewrite(ats[0]), name, self.path, span_of(node),
+                               frozenset({"path_traversal"}), NONE),)
         elif name == "curl_setopt":
             handled = True
             if n >= 3 and self.const_name(args[1].node) == "curlopt_url":
@@ -3843,6 +3953,10 @@ class Scope:
         n = len(args)
         if mname in vr.WP_REQUEST_METHODS:
             return self.source(node, "wp_request_param", self.text(node), "medium")
+        if self.eng.codeigniter:
+            source = self.codeigniter_call(node, obj, mname, args, ats)
+            if source is not None:
+                return source
         kind = self.receiver_kind(obj)
         if mname in vr.DB_METHOD_SINKS and kind is not None:
             conf = "high" if kind == "wpdb" else "medium"
@@ -3882,6 +3996,30 @@ class Scope:
                 return self.call_project(decl, node, args, ats)
             return self.unknown_method(node, ats)
         return self.call_receiver(obj, mname, node, args, ats)
+
+    def uploaded_content(self, path, st):
+        """Facts of the content that the client uploaded, when the path is the ``tmp_name`` of a file."""
+        base, dims = self.subscript_dims(path)
+        if base is None or not dims or self.key_of(dims[-1]) != "tmp_name":
+            return ()
+        t = t_map(self.ev(path.children[0], st), lambda f: f._replace(at=(), minus=NONE) if f.origin.upload else None)
+        return t_step(t, (self.path, span_of(path), "content of the uploaded file"))
+
+    def codeigniter_call(self, node, obj, mname, args, ats):
+        """The value of a CodeIgniter request method, () after a raw query builder condition, or None."""
+        if mname in vr.CODEIGNITER_RAW_SQL and len(args) == 1 and args[0].node is not None \
+                and args[0].node.type in ("binary_expression", "encapsed_string"):
+            self.report(self.mk_sink("sqli", "->" + mname, node, 0, "%s() with one text argument" % mname, "medium",
+                                     "php.sqli.query_builder_" + mname,
+                                     ("The query builder uses a single text argument as SQL.",)), ats[0])
+            return ()
+        name = obj.child_by_field_name("name") if obj is not None and obj.type == "member_access_expression" else \
+            obj.child_by_field_name("function") if obj is not None and obj.type == "function_call_expression" else obj
+        receiver = self.text(name).lstrip("$").lower() if name is not None else ""
+        if mname not in vr.CODEIGNITER_SOURCES.get(receiver, ()):
+            return None
+        cleaned = receiver == "input" and len(args) > 1 and self.text(args[1].node).lower() == "true"
+        return self.source(node, "framework_request", self.text(node), neut=frozenset({"xss"}) if cleaned else NONE)
 
     def unknown_method(self, node, ats):
         self.eng.unresolved_methods += 1

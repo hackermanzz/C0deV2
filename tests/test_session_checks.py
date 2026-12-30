@@ -4,7 +4,7 @@ import hashlib
 import unittest
 from pathlib import Path
 
-from codevisor.analysis.entry_points import SESSION_CHECK_REASON, SESSION_CHECK_RULE, _project_for
+from codevisor.analysis.entry_points import SESSION_CHECK_REASON, SESSION_CHECK_RULE, URL_CHECK_RULE, _project_for
 from codevisor.analysis.page_conditions import _compare, php8_open_checks
 from codevisor.analysis.scan import read_directory
 from codevisor.analysis.vuln_scan import run_scan, to_sarif
@@ -22,6 +22,30 @@ def scan(page, **files):
     sources = [("page.php", page), *((name + ".php", code) for name, code in files.items())]
     report = run_scan([(path, ("<?php\n" + code).encode()) for path, code in sources])
     return [f for f in report["findings"] if f["rule"] == SESSION_CHECK_RULE]
+
+
+class UrlExceptionTests(unittest.TestCase):
+    CHECK = "if (!$_SESSION['id'] && !$_SESSION['pupil'] && %s) " + AWAY + "\n" + CODE
+
+    def found(self, page):
+        report = run_scan([("page.php", ("<?php\n" + page).encode())])
+        return [f for f in report["findings"] if f["rule"] == URL_CHECK_RULE]
+
+    def test_exception_that_the_url_can_meet(self):
+        for part in ("strpos($_SERVER['PHP_SELF'], 'index.php') === false", "(basename($_SERVER['PHP_SELF']) != 'index.php')",
+                     "!strstr($_SERVER[\"REQUEST_URI\"], 'login')"):
+            found, = self.found(self.CHECK % part)
+            self.assertEqual((found["cwe"], found["reachability"]["exposure"], found["priority"]),
+                             ("CWE-288", "unauthenticated", 90), part)
+
+    def test_other_checks(self):
+        for part in ("strpos($_SERVER['SCRIPT_NAME'], 'index.php') === false", "$closed", "true"):
+            self.assertEqual(self.found(self.CHECK % part), [], part)
+        url = "strpos($_SERVER['PHP_SELF'], 'index.php') === false"
+        self.assertEqual(self.found("if ($_SESSION['id'] && %s) %s\n%s" % (url, AWAY, CODE)), [])
+        self.assertEqual(self.found("if (!$_SESSION['id'] && %s) { $menu = 0; }\n%s" % (url, CODE)), [])
+        self.assertEqual(self.found("if (%s) %s\n%s" % (url, AWAY, CODE)), [])
+        self.assertEqual(self.found("if ($_SESSION['fn'] != 'a' && %s) %s\n%s" % (url, AWAY, CODE)), [])
 
 
 class FixtureTests(unittest.TestCase):

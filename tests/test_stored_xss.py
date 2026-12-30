@@ -416,7 +416,7 @@ class FindingTests(Base):
     def test_without_a_database_nothing_changes(self):
         files = {"r.php": READ, "w.php": WRITE}
         plain = scan(files, tables=None)
-        self.assertEqual(plain["engine_version"], 6)
+        self.assertEqual(plain["engine_version"], 7)
         self.assertEqual(columns(plain), [])
         self.assertEqual([f["class"] for f in plain["findings"]], ["sqli"])
         self.assertFalse(any("Stored" in text for text in plain["limitations"]))

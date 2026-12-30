@@ -84,7 +84,7 @@ class FindingsIntegrationTests(TestCase):
                 publish.assert_called_once()
                 report = self.report(folder)
                 self.assertEqual((report["schema"], report["state"]), (1, "ready"))
-                self.assertEqual(report["engines"], {"taint": 6, "entry_points": 2})
+                self.assertEqual(report["engines"], {"taint": 7, "entry_points": 2})
                 self.assertIn("sqli", report["counts"]["by_class"])
                 finding = self.sqli(folder)
                 self.assertEqual(finding["sink"]["path"], "source/plugin.php")
