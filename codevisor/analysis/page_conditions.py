@@ -184,17 +184,38 @@ def _path_text(project, f, node, depth=0):
 
 def _called(project, f, node):
     """The unit of the one project function that a call runs, or None."""
+    units = set(_definitions(project, f, node))
+    return units.pop() if len(units) == 1 else None
+
+
+def _definitions(project, f, node):
+    """The units of the project functions with the name that a call uses."""
     name = _function(node)
     if not name:
-        return None
+        return []
     namespace = f.namespace_at(node.start_byte)
     spelled = _text(node.child_by_field_name("function"))
     candidates = [name] if spelled.startswith("\\") or not namespace else ["%s\\%s" % (namespace, name), name]
     for candidate in candidates:
         units = project.functions.get(php_fold(candidate))
         if units:
-            return units[0] if len(set(units)) == 1 else None
-    return None
+            return units
+    return []
+
+
+def _included_files(project, path):
+    """The file and all files that it includes. Read once per file."""
+    if path not in project.included_files:
+        found, pending = {path}, [path]
+        while pending:
+            f = project.files[pending.pop()]
+            for node in _walk(f.root) if f.valid else ():
+                target = included(project, f, node, path) if node.type in INCLUDES else None
+                if target is not None and target not in found:
+                    found.add(target)
+                    pending.append(target)
+        project.included_files[path] = found
+    return project.included_files[path]
 
 
 def stops(body, returns=True):
@@ -260,7 +281,7 @@ def session_keys(project, conditions, guest=frozenset(), php7=False):
     """
     needed = set()
     for f, condition, want, values in conditions:
-        if b"_SESSION" not in f.data:
+        if b"_SESSION" not in f.data and b"(" not in condition.text:  # a called function can read the session
             continue
         value, keys = _value(project, f, condition, guest=guest, php7=php7)
         if value is _UNKNOWN or not keys:
@@ -275,6 +296,15 @@ def session_keys(project, conditions, guest=frozenset(), php7=False):
         if holds != want:
             needed |= keys
     return sorted(needed)
+
+
+def _never(project, conditions):
+    """True when a condition is false for each visitor, for example ``PHP_SAPI === 'cli'``."""
+    for f, condition, want, values in conditions:
+        value, keys = _value(project, f, condition) if values is None else (_UNKNOWN, set())
+        if value is not _UNKNOWN and not keys and _truthy(value) != want:
+            return True
+    return False
 
 
 def guest_keys(project, php7=False):
@@ -300,7 +330,8 @@ def guest_keys(project, php7=False):
                                             and _empty_constant(project, f, node.child_by_field_name("right"))):
                     found.append((key, node))
         if not login:
-            writes += [(key, conditions(project, f, node)) for key, node in found]
+            writes += [(key, needed) for key, needed in ((key, conditions(project, f, node)) for key, node in found)
+                       if not _never(project, needed)]
     guest = set()
     while True:  # a page can set a key behind a guest key
         new = {key for key, needed in writes if key not in guest
@@ -581,7 +612,7 @@ def _value(project, f, node, depth=0, guest=frozenset(), php7=False):
     if depth > MAX_VALUE_DEPTH:
         return unknown
     node = _value_node(project, f, node)
-    value = lambda item: _value(project, f, item, depth + 1, guest, php7)
+    value = lambda item, file=f: _value(project, file, item, depth + 1, guest, php7)
     kind = node.type
     if kind in ("string", "encapsed_string"):
         text = project.string_value(f, node)
@@ -593,6 +624,8 @@ def _value(project, f, node, depth=0, guest=frozenset(), php7=False):
         return _text(node).lower() == "true", set()
     if kind == "null":
         return None, set()
+    if _text(node) in ("PHP_SAPI", "php_sapi_name()"):
+        return "apache2handler", set()  # a visitor never runs a page on the command line
     if kind == "subscript_expression":
         read, key = _session_read(project, f, node)
         if not read or key is None or key in guest or _sets_session_key(project, f, node, key):
@@ -655,7 +688,47 @@ def _value(project, f, node, depth=0, guest=frozenset(), php7=False):
             # count(null) is a fatal error on PHP 8, so such a check does not open there: no PHP 7 value.
             return (0, keys) if inner is None and not php7 else unknown
         return _apply((name,), inner), keys
-    return unknown
+    # Two files can each define the function, for example one for phones. The file that is included defines it. When
+    # that is not known, the definitions must agree.
+    results, units = [], _definitions(project, f, node) if name else []
+    if len(units) > 1:
+        units = [unit for unit in units if unit[0] in _included_files(project, f.path)] or units
+    for unit in units:
+        key = unit, frozenset(guest), php7
+        if key not in project.returned:
+            project.returned[key] = unknown  # for a function that calls itself
+            project.returned[key] = _returned(project, unit, value)
+        results.append(project.returned[key])
+    if not results or any(found != results[0][0] or type(found) is not type(results[0][0]) for found, _ in results):
+        return unknown
+    return results[0][0], set.intersection(*(keys for _, keys in results))
+
+
+def _returned(project, unit, value):
+    """What a project function returns when it only reads values, for example ``return isset($_SESSION['id']);``."""
+    declaration = project.values.unit_node(unit)
+    body = declaration.child_by_field_name("body") if declaration is not None else None
+    f = project.files[unit[0]]
+    statements, decided = _named(body) if body is not None else [], set()
+    while statements:
+        statement = statements.pop(0)
+        if statement.type == "return_statement" and statement.named_children:
+            found, keys = value(statement.named_children[0], f)
+            return (found, keys | decided) if found is not _UNKNOWN else (_UNKNOWN, set())
+        if statement.type == "if_statement":
+            found, keys = value(statement.child_by_field_name("condition"), f)
+            others = [item for item in statement.named_children if item.type in ("else_clause", "else_if_clause")]
+            if found is _UNKNOWN or any(item.type == "else_if_clause" for item in others):
+                break
+            decided |= keys
+            branch = statement if _truthy(found) else others[0] if others else None
+            branch = branch.child_by_field_name("body") if branch is not None else None
+            if branch is not None:
+                statements = (_named(branch) if branch.type == "compound_statement" else [branch]) + statements
+        elif statement.type != "global_declaration" and not (
+                statement.type == "expression_statement" and _function(_strip(statement.named_children[0])) == "session_start"):
+            break
+    return _UNKNOWN, set()
 
 
 # -- PHP values ---------------------------------------------------------------

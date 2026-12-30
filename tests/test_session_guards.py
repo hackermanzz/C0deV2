@@ -124,6 +124,32 @@ class ExposureTests(unittest.TestCase):
         self.open("include 'f.php';\n" + SINK, f=check)
         self.open("include 'f.php';\ncheck_login();\n" + SINK, f=check, g=check)
 
+    def test_login_check_whose_function_returns_a_session_value(self):
+        page = "include 'f.php';\nif(!is_admin()) " + EXIT + "\n$p = $_POST['db_password'];\n" + SINK
+        for body in ("return array_key_exists('level', $_SESSION) && $_SESSION['level'] === $GLOBALS['ADMIN'];",
+                     "global $x; session_start(); return isset($_SESSION['id']);",
+                     "if (isset($_SESSION['id'])) { return true; } return false;",
+                     "if (empty($_SESSION['id'])) { return false; } else { return $_GET['a']; }"):
+            self.closed(page, f="function is_admin() { %s }" % body)
+        for body in ("return isset($_SESSION['id']) || $_GET['a'];", "return load($_SESSION['id']);", "log(1); return false;",
+                     "if ($_GET['a']) { return true; } return isset($_SESSION['id']);", "return is_admin();", ""):
+            self.open(page, f="function is_admin() { %s }" % body)
+
+    def test_login_check_that_two_files_define(self):
+        page = "include 'f.php';\nif(!is_admin()) " + EXIT + "\n" + SINK
+        check = "function is_admin() { return isset($_SESSION['%s']); }"
+        self.closed(page, f=check % "id", mobile="function is_admin() { return true; }")
+        self.open(page, f="function is_admin() { return true; }", mobile=check % "id")
+        page = page.replace("'f.php'", "$_GET['a'] . '.php'")  # the file is not known
+        self.closed(page, f=check % "id", mobile=check % "id")
+        self.open(page, f=check % "id", mobile="function is_admin() { return true; }")
+        self.open(page, f=check % "id", mobile=check % "other")
+
+    def test_session_value_of_a_command_line_script(self):
+        for guard in ("if(PHP_SAPI !== 'cli') { exit; }", "if(php_sapi_name() != 'cli') die();"):
+            self.closed(GUARD + SINK, test=guard + "\n$_SESSION['id'] = 1;")
+        self.open(GUARD + SINK, test="if(PHP_SAPI === 'cli') { exit; }\n$_SESSION['id'] = 1;")
+
     def test_login_check_that_cannot_be_proven(self):
         likely = ("possibly_authenticated", False)
         user = "$user = $_SESSION['user_id']; $row = load($user);"
