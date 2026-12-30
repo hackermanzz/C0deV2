@@ -39,7 +39,7 @@ from tree_sitter import Node, Parser
 
 from codevisor.analysis.hook_values import Evaluator, Unknown
 from codevisor.analysis.page_conditions import (INCLUDES, MAX_GUARD_DEPTH, guest_keys, included, reads_password,
-                                                session_regions, stops, url_open_checks)
+                                                redirect_open_checks, session_regions, stops, url_open_checks)
 from codevisor.analysis.php_symbols import PHP, inspect_source, php_fold
 from codevisor.analysis.taint_engine import MAX_CANDIDATES
 
@@ -115,6 +115,11 @@ URL_CHECK_LIMITATIONS = [
     "The web server must accept text after the file name of a PHP page. Apache with mod_php does this by default.",
     "The scan does not decide what the pages behind the check show or change.",
 ]
+
+REDIRECT_CHECK_RULE = "php.authz.redirect_without_exit"
+REDIRECT_CHECK_REASON = ("Without a login, this check sends a redirect, but it does not end the page. The code after the check "
+                         "runs, and its output is in the response")
+REDIRECT_CHECK_LIMITATIONS = ["The scan does not decide what the code after the check shows or changes."]
 
 LIMITATIONS = [
     "Hook names, shortcode tags and callbacks are resolved from literals, and from bounded constant evaluation "
@@ -1584,25 +1589,33 @@ def session_check_findings(sources: list[tuple[str, bytes]], entries: dict, chec
     return findings
 
 
-def url_check_findings(sources: list[tuple[str, bytes]]) -> list[dict]:
-    """One finding for each login check that the URL can skip. See url_open_checks."""
+def open_check_findings(sources: list[tuple[str, bytes]]) -> list[dict]:
+    """One finding for each login check that the URL can skip, or that redirects and does not stop."""
+    project = _project_for(sources)
     findings = []
-    for f, condition, keys in url_open_checks(_project_for(sources)):
-        if not any(LOGIN_NAME.search(key) or key.lower().endswith("id") or key.lower() in LOGIN_KEYS for key in keys):
-            continue
-        names = ", ".join(f"$_SESSION['{key}']" for key in keys)
-        place = {"path": f.path, "span": _span(condition)}
-        findings.append({
-            "id": _stable_id("F", 16, URL_CHECK_RULE, f.path, condition.start_byte),
-            "rule": URL_CHECK_RULE, "class": "missing_authorization", "cwe": "CWE-288",
-            "title": f"Login check of {_clip(names, 80)} has an exception that the URL can meet",
-            "severity": "high", "confidence": "medium",
-            "source": {**place, "kind": "entry_registration", "label": "URL of the request"},
-            "sink": {**place, "name": "login check", "argument": None, "label": _clip(f.text(condition))},
-            "scope": {"path": f.path, "name": "{main}", "kind": "file", "span": _span(f.root)},
-            "steps": [{**place, "reason": URL_CHECK_REASON}],
-            "sanitizers": [], "interprocedural": False, "limitations": list(URL_CHECK_LIMITATIONS),
-        })
+    for rule, checks, cwe, confidence, problem, reason, limitations in (
+            (URL_CHECK_RULE, url_open_checks, "CWE-288", "medium", "has an exception that the URL can meet",
+             URL_CHECK_REASON, URL_CHECK_LIMITATIONS),
+            (REDIRECT_CHECK_RULE, redirect_open_checks, "CWE-698", "high", "redirects but does not stop the page",
+             REDIRECT_CHECK_REASON, REDIRECT_CHECK_LIMITATIONS)):
+        for f, condition, keys in checks(project):
+            if not any(LOGIN_NAME.search(key) or key.lower().endswith("id") or key.lower() in LOGIN_KEYS for key in keys):
+                continue
+            if rule == REDIRECT_CHECK_RULE and _login_gate(project, f.path):
+                continue  # a second check probably stops the visitor
+            names = ", ".join(f"$_SESSION['{key}']" for key in keys)
+            place = {"path": f.path, "span": _span(condition)}
+            findings.append({
+                "id": _stable_id("F", 16, rule, f.path, condition.start_byte),
+                "rule": rule, "class": "missing_authorization", "cwe": cwe,
+                "title": f"Login check of {_clip(names, 80)} {problem}",
+                "severity": "high", "confidence": confidence,
+                "source": {**place, "kind": "entry_registration", "label": "request without a login"},
+                "sink": {**place, "name": "login check", "argument": None, "label": _clip(f.text(condition))},
+                "scope": {"path": f.path, "name": "{main}", "kind": "file", "span": _span(f.root)},
+                "steps": [{**place, "reason": reason}],
+                "sanitizers": [], "interprocedural": False, "limitations": list(limitations),
+            })
     return findings
 
 
@@ -1745,7 +1758,7 @@ def annotate_findings(report: dict, entries: dict) -> dict:
                                         finding.get("scope"), finding.get("sink"), finding.get("source"))
             if note:
                 finding.setdefault("limitations", []).append(note)
-            if finding.get("rule") == URL_CHECK_RULE:  # each page behind the check is open
+            if finding.get("rule") in (URL_CHECK_RULE, REDIRECT_CHECK_RULE):  # each page behind the check is open
                 reachability = {**reachability, "exposure": "unauthenticated"}
             finding["reachability"] = reachability
         finding["priority"] = priority_score(finding, reachability)
