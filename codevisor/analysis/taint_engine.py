@@ -3338,6 +3338,8 @@ class Scope:
                     and args[0].node.type == "array_creation_expression":
                 conf = "medium"
                 notes = ("Callable array: only methods reachable on the named object can be selected.",)
+                # array($statement, 'bind_param'): the object is a prepared statement and the method is fixed.
+                skip = re.search(r",\s*['\"]bind_(?:param|result)['\"]\s*,?\s*[\])]$", self.text(args[0].node)) is not None
             for cls, pos in sinks:
                 if skip:
                     break

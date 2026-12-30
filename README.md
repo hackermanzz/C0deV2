@@ -98,6 +98,8 @@ Settings:
 | `CODEVISOR_PORT` | `6969` | Host port of the web service |
 | `CODEVISOR_SECRET_KEY` | Made at the first start | Session key, 32 characters or more. The `web-state` volume keeps the last key |
 | `CODEVISOR_GRAPH_RENDERER` | `dotgraph` | Set `python_viz` for interactive graphs |
+| `CODEVISOR_WORKER_MEMORY` | `4g` | Memory limit of the worker. A large application needs more than 1 GiB |
+| `CODEVISOR_DOCKER_GID` | `0` | Group of the Docker socket for the sandbox service. On Linux, use `stat -c %g /var/run/docker.sock` |
 | `STORAGE_OWNER_LIMIT_BYTES` | 1 GiB | Storage quota for each owner |
 | `STORAGE_TOTAL_LIMIT_BYTES` | 8 GiB | Storage quota for all owners |
 
