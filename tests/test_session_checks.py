@@ -4,7 +4,7 @@ import hashlib
 import unittest
 from pathlib import Path
 
-from codevisor.analysis.entry_points import SESSION_CHECK_REASON, SESSION_CHECK_RULE, URL_CHECK_RULE, _project_for
+from codevisor.analysis.entry_points import SESSION_CHECK_REASON, REDIRECT_CHECK_RULE, SESSION_CHECK_RULE, URL_CHECK_RULE, _project_for
 from codevisor.analysis.page_conditions import _compare, php8_open_checks
 from codevisor.analysis.scan import read_directory
 from codevisor.analysis.vuln_scan import run_scan, to_sarif
@@ -46,6 +46,32 @@ class UrlExceptionTests(unittest.TestCase):
         self.assertEqual(self.found("if (!$_SESSION['id'] && %s) { $menu = 0; }\n%s" % (url, CODE)), [])
         self.assertEqual(self.found("if (%s) %s\n%s" % (url, AWAY, CODE)), [])
         self.assertEqual(self.found("if ($_SESSION['fn'] != 'a' && %s) %s\n%s" % (url, AWAY, CODE)), [])
+
+
+class RedirectWithoutExitTests(unittest.TestCase):
+    HEADER = "header('Location: index.php');"
+
+    def found(self, page, **files):
+        sources = [("page.php", "<?php\n" + page), *((name + ".php", "<?php\n" + code) for name, code in files.items())]
+        report = run_scan([(path, code.encode()) for path, code in sources])
+        return [(f["sink"]["path"], f["cwe"], f["reachability"]["exposure"], f["priority"]) for f in report["findings"]
+                if f["rule"] == REDIRECT_CHECK_RULE]
+
+    def test_check_that_does_not_stop(self):
+        check = "if (strlen($_SESSION['id']) == 0) { $_SESSION['id'] = ''; %s }" % self.HEADER
+        self.assertEqual(self.found(check + "\n" + CODE), [("page.php", "CWE-698", "unauthenticated", 100)])
+        self.assertEqual(self.found("include 'c.php';\ncheck_login();\n" + CODE, c="function check_login() { %s }" % check),
+                         [("c.php", "CWE-698", "unauthenticated", 100)])
+
+    def test_check_that_stops_or_has_no_code_behind_it(self):
+        test = "if (!isset($_SESSION['id'])) { %s }"
+        for page in (test % (self.HEADER + " exit;") + CODE, test % (self.HEADER + " die();") + CODE, test % self.HEADER,
+                     test % self.HEADER + " else { %s }" % CODE, "function f() { %s }" % (test % (self.HEADER + " return;")),
+                     "if (isset($_SESSION['id'])) { %s }\n%s" % (self.HEADER, CODE),
+                     test % "echo 'guest';" + CODE):
+            self.assertEqual(self.found(page), [], page)
+        second = "function check_permission() { if (!allowed($_SESSION['id'])) { exit; } }"
+        self.assertEqual(self.found(test % self.HEADER + "\ninclude 'p.php';\ncheck_permission();\n" + CODE, p=second), [])
 
 
 class FixtureTests(unittest.TestCase):

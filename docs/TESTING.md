@@ -15,11 +15,11 @@ The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The p
 
 ## Public standalone applications
 
-2026-12-30. Taint engine version 7 compared with version 6 on 33 public PHP applications from GitHub (management systems, CMSs, shops). The sources are not in the repository.
+2026-12-30. Taint engine version 7 compared with version 6 on 33 public PHP applications from GitHub and 26 free projects from phpgurukul.com (management systems, CMSs, shops). The sources are not in the repository.
 
 | Check | Result |
 |---|---|
-| Full suite | 1,715 tests in 75 files, 0 skips. One test of `test_claude_link.py` failed once with a broken pipe under load. It passed 3 of 3 times alone. All others pass. PHP 8.2 with the pinned VLD, Python 3.11, Graphviz from Ubuntu. The project image was not built, because `snapshot.debian.org` was not reachable |
+| Full suite | 1,717 tests OK in 75 files, 0 skips. In one earlier run, a test of `test_claude_link.py` failed with a broken pipe under load. It passed 3 of 3 times alone. PHP 8.2 with the pinned VLD, Python 3.11, Graphviz from Ubuntu. The project image was not built, because `snapshot.debian.org` was not reachable |
 | Changed older tests | The expected engine version. Three test validators that the engine now understands without a review. Two upload fixtures, now class `file_upload` |
 | 30 applications that both versions can scan | 7,908 findings before, 7,922 after. Exposure `unauthenticated`: 6,284 before, 2,844 after |
 | Applications that did not finish in 240 s | openSIS (1,690 files) and DomainMOD (3,999 files) finish now, in 70 s and 119 s. ITFlow (4,836 files) still does not finish in 290 s |
@@ -40,7 +40,16 @@ The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The p
 | `$con`, `$link` and `$conn->real_escape_string()` | Known. An escaped value outside quotes is reported |
 | Upload with the extension of the client | New class `file_upload` (CWE-434) |
 | Login check with an exception that the URL can meet | New rule `php.authz.url_exception` (CWE-288) |
+| Login check that redirects without `exit` | New rule `php.authz.redirect_without_exit` (CWE-698) |
 | CodeIgniter 3 and 4 | Request methods and raw query builder conditions are known |
+
+**26 free PHPGurukul projects**
+
+| Check | Result |
+|---|---|
+| Findings | 1,933 before, 1,921 after. `path_traversal`: 71 before, 28 after. `file_upload`: 37 new |
+| Login check that redirects without `exit` | 10 checks in 6 projects. One was run on a local install: a visitor without a login gets the administrator page and can delete a user |
+| The same rule on the 41 sample plugins | No finding |
 
 **Open gaps**
 

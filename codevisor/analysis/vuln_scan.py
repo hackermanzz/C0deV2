@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 from codevisor.analysis.content_exposure import LIMITATIONS as CONTENT_LIMITATIONS, content_findings
 from codevisor.analysis.entry_points import (_project_for, annotate_findings, authorization_findings,
-                                             discover_entry_points, session_check_findings, url_check_findings)
+                                             discover_entry_points, session_check_findings, open_check_findings)
 from codevisor.analysis.page_conditions import php8_open_checks
 from codevisor.analysis.sql_statements import statement_reader
 from codevisor.analysis.stored_values import Database
@@ -67,7 +67,7 @@ def run_scan(sources, *, max_findings=2000, reviews=None, tables=None):
     checks = php8_open_checks(_project_for(sources))
     entries = discover_entry_points(sources, outputs | set(checks))
     authorization = [*authorization_findings(sources, entries), *session_check_findings(sources, entries, checks),
-                     *url_check_findings(sources)]
+                     *open_check_findings(sources)]
     content = content_findings(sources, entries)
     merged, seen = [], set()
     for item in (*taint["findings"], *authorization, *content):

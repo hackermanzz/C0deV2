@@ -3,7 +3,8 @@
 A guard is an earlier ``if`` that stops the page. It can be in the same block, in the top level of an included
 file, or in the top level of a called project function. ``session_keys`` tells which conditions need a session.
 ``guest_keys`` tells which keys a visitor gets without a login. ``php8_open_checks`` finds the login checks that
-work on PHP 7 and stop nobody on PHP 8. ``url_open_checks`` finds the login checks that the URL can skip.
+work on PHP 7 and stop nobody on PHP 8. ``url_open_checks`` finds the login checks that the URL can skip, and
+``redirect_open_checks`` those that redirect and do not stop.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ WRITES = frozenset({"assignment_expression", "augmented_assignment_expression",
                     "reference_assignment_expression"})
 MAX_GUARD_DEPTH = 3  # includes and calls that are followed to find a guard
 MAX_VALUE_DEPTH = 40
+LOCATION = re.compile(rb"(?i)['\"]\s*location\s*:")
 URL_TEXT = re.compile(rb"\$_SERVER\s*\[\s*['\"](?:PHP_SELF|REQUEST_URI|PATH_INFO|QUERY_STRING)['\"]\s*\]")
 ROOT = "\0root/"  # start of an include path that is known from the project folder
 
@@ -437,6 +439,40 @@ def url_open_checks(project):
                     and any(value is _UNKNOWN and URL_TEXT.search(part.text) for part, value, _ in parts):
                 found.append((f, condition, sorted(keys)))
     return found
+
+
+def redirect_open_checks(project):
+    """[(file, condition node, keys)] of the login checks that send a redirect and do not stop the code behind them.
+
+    ``header('Location: ...')`` does not end a PHP page. Without ``exit``, a visitor gets the code after the check.
+    """
+    guest = guest_keys(project)
+    found = []
+    for f in project.files.values():
+        for node in _walk(f.root) if f.valid and b"_SESSION" in f.data else ():
+            if node.type != "if_statement" or any(c.type in ("else_clause", "else_if_clause") for c in node.named_children):
+                continue
+            body, condition = node.child_by_field_name("body"), node.child_by_field_name("condition")
+            keys = session_keys(project, [(f, condition, False, None)], guest)
+            if keys and any(_function(n) == "header" and LOCATION.search(n.text) for n in _walk(body)) \
+                    and not any(_exits(n) or n.type in ("return_statement", "throw_expression") for n in _walk(body)) \
+                    and (_runs_after(node) or _in_function(node)):
+                found.append((f, condition, keys))
+    return found
+
+
+def _in_function(node):
+    while node is not None and node.type not in FUNCTION_NODES:
+        node = node.parent
+    return node is not None
+
+
+def _runs_after(node):
+    """True when page code follows a statement."""
+    sibling = node.next_named_sibling
+    while sibling is not None and sibling.type in ("comment", "text_interpolation", "php_tag"):
+        sibling = sibling.next_named_sibling
+    return sibling is not None
 
 
 def _walk(root, skip=frozenset()):
