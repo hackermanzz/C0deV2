@@ -13,6 +13,21 @@ docker run --rm --network none -e PYTHONPATH=/app codevisor:local python tests/b
 
 The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The pipeline tests use unittest skips when PHP/VLD is unavailable. Check the skip count before reporting a pass. Archive and VLD wrapper tests use only Python's standard library and can run individually on the host.
 
+## Downloadable proof of concept
+
+2026-12-30. Milestone 1 of roadmap item 34.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,800 tests OK, 0 skips. 1,703 before the change. No older test was removed |
+| WordPress fixtures, live | The PoC of the vulnerable variant reproduced for `cvm-xss`, `cvm-redirect`, `cvm-file-read`, `cvm-protected-search` and a REST route that needs a subscriber login. The same plan on the sanitized variant: not reproduced, 5 of 5 |
+| `cvm-shortcode-xss`, live | Confirmed by the test. Studio gives the reason that the marker is in site content |
+| Standalone fixture `login-tests`, `welcome.php`, live | Upload, scan, dynamic test, Studio, broker, sandbox service and PoC container in one chain. The PoC registered, logged in and reproduced. An edit to `welcome-safe.php` was not reproduced. The confirmation record did not change |
+| Containers | The `sandbox` and `review-broker` stages build, and their modules import. No container, network or volume of these runs stays |
+| Browser | The panel at 1400 and 420 pixels, in both themes. No sideways scroll and no console error |
+
+Limits of the live runs: WordPress 6.8, PHP 8.3 and 8.2. The sandbox images were local stand-ins, because the build machine could not reach all hosts: no WordPress checksum check, no Chromium and no `gd`. The Compose stack was not started. A standalone application in a URL folder has only unit tests.
+
 ## Persistent sessions
 
 2026-12-29.

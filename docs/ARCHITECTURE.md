@@ -416,6 +416,20 @@ Evidence. Evidence is written to `confirmations/<revision>/<finding>/<UTC>-<run8
 
 The same folder level also holds `confirmations/<revision>/index.json`, which lists each run. Each start of a standalone application is also in this list, with `finding` set to `site` and `result` set to `open` or `failed`. Studio shows the compact result, the versions, observations, the spec summary, rejections and the evidence path. SARIF adds `properties["codevisor/confirmation"]`. No result hides a finding.
 
+### Downloadable proof of concept
+
+A confirmed finding can give one Python file that repeats the test against a target that the operator is authorised to test.
+
+- **No generated code.** The file is `poc_script.py`, a fixed and reviewed library, plus one data literal, the plan. No model writes a plan or code. This keeps the decision in the [roadmap](ROADMAP.md#alternatives-considered) against scripts that a model edits.
+- **Plan.** `finding_poc.build_poc` makes the plan from the saved spec and transcript. It has the login steps, the request with placeholders, the check and the preconditions. The WordPress login and the login of a standalone application use the same step format.
+- **Untrusted data.** The plan comes from uploaded code. `poc_plan.render` writes it as an ASCII-only Python literal, and nowhere else in the file.
+- **Checks.** The script decides only from HTTP answers: `html_marker`, `redirect`, `file_read` and `differential_content`. A control request with other values goes first. For `differential_content` it finds a page that repeats its input.
+- **Safe defaults.** The script needs `--target`, sends requests only to that address and follows no redirect. It asks before requests that can change data. It reads a password only from `POC_PASSWORD` or a prompt.
+- **Run in sandbox.** Studio sends the plan, never code. The broker and the sandbox service validate it, and the service renders the file itself. The file runs in a new container on the internal network of the kept sandbox: no capability, mount or published port, 60 seconds. The container is removed after each run.
+- **Results stay separate.** A run is an "Operator run" and never changes the result of the finding. "Verified in the sandbox" needs the SHA-256 of the file that reproduced the finding. An edit changes the digest, so the badge goes away until the next run.
+
+Studio gives a reason and no file for: a finding that is not confirmed, a proof that only the server sees (SQL log, listener, probe, file write, state change), a nonce from a page, and a marker in the content of the site.
+
 ### Standalone PHP applications
 
 These are milestones A to D of the [plan](prompts/standalone-sandbox.md). The owner can start an uploaded PHP application. Automatic tests run on its pages, without and with a login.

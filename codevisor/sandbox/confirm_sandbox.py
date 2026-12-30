@@ -9,6 +9,9 @@ Kept sandboxes (a test the owner started from Studio) also carry `codevisor.conf
 relay container joins the internal network and publishes one port on 127.0.0.1 that forwards to WordPress only.
 WordPress itself stays on the internal network. Kept sandboxes survive the sweep until `close_kept`. A run counts as
 kept only once its relay container exists, so the sweep removes a run that stopped before that.
+
+`run_script` runs a PoC script in one more container on the internal network of a kept sandbox. That container has
+the run's label but not the keep label, and it is removed after each run.
 """
 
 import ipaddress
@@ -18,6 +21,8 @@ import re
 import secrets
 import subprocess
 import time
+
+from codevisor.sandbox.poc_plan import POC_TIMEOUT
 
 LABEL = "codevisor.confirm"
 KEEP_LABEL = "codevisor.confirm.keep"
@@ -189,6 +194,49 @@ RELAY_PROBE = ("import http.client,sys;c=http.client.HTTPConnection('127.0.0.1',
                "c.request('GET','/',headers={'Host':sys.argv[1]});c.getresponse()" % RELAY_PORT)
 
 
+def hardening(caps, memory, cpus, pids):
+    """The `docker run` limits of a sandbox container: read-only, only the capabilities in `caps`."""
+    args = ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", str(pids),
+            "--memory", memory, "--memory-swap", memory, "--cpus", cpus]
+    for cap in caps:
+        args += ["--cap-add", cap]
+    return args
+
+
+def run_script(run_id, script, args, password, runner=run_docker, timeout=POC_TIMEOUT):
+    """Run the Python `script` (text) with `args` in a new container on a kept sandbox's internal network.
+
+    Returns (exit code, output), with None as the exit code after `timeout` seconds, or None when no kept sandbox
+    has that run id. The container has no capability, mount or published port, and it is removed in every case.
+    """
+    if run_id not in list_kept(runner):
+        return None
+    prefix = "cvm-%s-" % run_id[:8]
+    name = prefix + "poc"
+    code, out, err = runner(["inspect", "--format", "{{.Image}}", prefix + "runner"], None, 60)
+    image = out.decode("utf-8", "replace").strip()
+    if code != 0 or not image:
+        raise SandboxError("The runner container of the sandbox is missing: %s" % _text(err))
+    command = ["run", "--rm", "-i", "--name", name, "--label", "%s=%s" % (LABEL, run_id), "--network",
+               prefix + "net", *hardening((), "128m", "0.5", 64)]
+    if password is not None:
+        command += ["-e", "POC_PASSWORD=" + password]
+    # -u: the output that a script wrote before a timeout is not lost in a buffer.
+    command += [image, "python", "-I", "-u", "-", *args]
+    remove = ["rm", "-f", name]
+    runner(remove, None, 60)  # A leftover of an interrupted run has the same name.
+    try:
+        code, out, err = runner(command, script.encode(), timeout)
+    except subprocess.TimeoutExpired as error:
+        # Only the docker CLI stopped. The removal below stops the container.
+        code, out, err = None, error.output or b"", error.stderr or b""
+    finally:
+        runner(remove, None, 60)
+    # stderr first: a warning of the docker CLI must not follow the script's last line.
+    text = "\n".join(part.decode("utf-8", "replace") for part in (err, out) if part)
+    return code, text[-MAX_OUTPUT:]
+
+
 class BaseSandbox:
     """Context manager. A subclass supplies `_setup` and names its web container."""
 
@@ -252,18 +300,11 @@ class BaseSandbox:
         labels = ["--label", "%s=%s" % (LABEL, self.run_id)]
         return labels + ["--label", KEEP_LABEL + "=1"] if self.keep else labels
 
-    def _hardening(self, caps, memory, cpus, pids):
-        args = ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", str(pids),
-                "--memory", memory, "--memory-swap", memory, "--cpus", cpus]
-        for cap in caps:
-            args += ["--cap-add", cap]
-        return args
-
     def _start(self, key, image, alias, extra, caps, memory, cpus, pids, command=(), network=None):
         """Start one container on the sandbox network as `alias`, or in the `network` given instead."""
         joined = ["--network", network] if network else ["--network", self.network, "--network-alias", alias]
         args = ["run", "-d", "--name", self.names[key], *self._labels(), *joined,
-                *self._hardening(caps, memory, cpus, pids), *extra, image, *command]
+                *hardening(caps, memory, cpus, pids), *extra, image, *command]
         self._must(args, timeout=120)
 
     def _exec(self, key, argv, *, user=None, env=(), input=None, timeout=60):
@@ -352,7 +393,7 @@ class BaseSandbox:
         except ValueError as error:
             raise SandboxError("%s has no address on the sandbox network" % self.app_name) from error
         args = ["run", "-d", "--name", self.names["relay"], *self._labels(), "--network", "bridge",
-                "-p", "127.0.0.1::%d" % RELAY_PORT, *self._hardening((), "64m", "0.25", 64),
+                "-p", "127.0.0.1::%d" % RELAY_PORT, *hardening((), "64m", "0.25", 64),
                 "--tmpfs", "/tmp:rw,nosuid,size=4m", self.runner_image, *RUNNER_CMD, "relay", address]
         self._must(args, timeout=120)
         self._must(["network", "connect", self.network, self.names["relay"]])

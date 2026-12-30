@@ -16,6 +16,7 @@ from codevisor.sandbox.confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_TIM
                               START_MAX_REQUEST,
                               validate_result, validate_run_request, validate_start_request,
                               validate_start_result)
+from codevisor.sandbox.poc_plan import validate_poc_request, validate_poc_result
 from codevisor.review.codex_link import send_request
 from codevisor.review.review_protocol import (CLAUDE_CODE_OPUS_PROVIDER, CLAUDE_CODE_PROVIDER, CLAUDE_CODE_TIMEOUT, CODEX_TIMEOUT, MAX_BYTES,
                              MODEL_TIMEOUT, SYSTEM, parse_reviews, response_schema, valid_models, validate_facts)
@@ -201,7 +202,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
         self.reply(200, result)
 
     def do_confirm(self, kind, validate_request, validate_reply, max_request=CONFIRM_MAX_REQUEST):
-        """One sandbox test ("run") or application start ("start"): validated request in, validated result out."""
+        """One sandbox test ("run"), application start ("start") or PoC run ("poc"): validated request in,
+        validated result out."""
         try:
             self.request.settimeout(CONFIRM_TIMEOUT + 30)
             size = int(self.headers.get("Content-Length", "0"))
@@ -329,6 +331,9 @@ class ReviewHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/confirm/start":
             self.do_confirm("start", validate_start_request, validate_start_result, START_MAX_REQUEST)
+            return
+        if self.path == "/confirm/poc":
+            self.do_confirm("poc", validate_poc_request, validate_poc_result)
             return
         if self.path == "/confirm/close":
             self.do_confirm_close()

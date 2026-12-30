@@ -1,5 +1,6 @@
 """Sandbox service for dynamic confirmation: runs one validated spec in a disposable offline sandbox (WordPress, or a
 page of a standalone PHP application), or starts a standalone application in such a sandbox and keeps it open.
+It also renders a PoC from a validated plan and runs it against a kept sandbox; it never receives code.
 
 Runs as the Compose `sandbox` service, the only component that drives Docker (through the mounted Docker socket).
 It reads the retained upload from the revisions volume and answers the review broker on confirm_link's socket.
@@ -24,6 +25,7 @@ from codevisor.sandbox.confirm_link import ADDRESS, ConfirmLink
 from codevisor.sandbox.confirm_protocol import (CONFIRM_TIMEOUT, LIMITS, MAX_OBSERVATIONS, MAX_OPEN_SANDBOXES, PAGE_TEMPLATE,
                               RUN_ID, make_result, make_start_result, schema_label, validate_run_request, validate_sandbox, validate_start_request,
                               validate_transcript)
+from codevisor.sandbox import poc_plan
 from codevisor.sandbox.confirm_standalone import StandaloneSandbox, site_files, site_target
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -385,6 +387,44 @@ class Helper:
                 answer["evidence_path"] = None
                 self.log("evidence could not be written")
         return answer
+
+    def poc(self, request):
+        """Render the PoC of the request's plan and run it in the kept sandbox. Always returns a validated PoC result;
+        never raises."""
+        started = time.monotonic()
+        run_id = request.get("run_id") if isinstance(request, dict) else None
+        if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+            return poc_plan.make_poc_result("0" * 32, "error", "Malformed PoC request")
+        digest = None
+        try:
+            if poc_plan.validate_poc_request(request) is not None:
+                return poc_plan.make_poc_result(run_id, "error", "Malformed PoC request")
+            script = poc_plan.render(request["plan"])
+            digest = hashlib.sha256(script.encode()).hexdigest()
+            values, account = request["values"], request["account"]
+            # The --name=value form: a value that starts with "-" is not read as an option.
+            args = ["--target=http://wp/" + request["folder"]]
+            args += ["%s=%s" % (option, values[key]) for key, option in
+                     (("POST_ID", "--post-id"), ("MARKER_FILE", "--file"), ("EXPECT", "--expect")) if key in values]
+            if account:
+                args.append("--user=" + account["user"])
+            args.append("--yes")
+            ran = sandbox_module.run_script(run_id, script, args, account["password"] if account else None,
+                                            self.runner)
+            if ran is None:
+                state, output = "missing", "No kept sandbox has this run id."
+            else:
+                code, output = ran
+                state = "timeout" if code is None else "error"
+                expected = {0: ("reproduced", "RESULT: reproduced"), 1: ("not_reproduced", "RESULT: not reproduced")}
+                if code in expected and output.rstrip().split("\n")[-1] == expected[code][1]:
+                    state = expected[code][0]
+        except Exception as error:
+            self.log("PoC run failed: %s" % type(error).__name__)
+            state, output = "error", "The sandbox service could not run the PoC."
+        # The end of a long output has the result and the account to remove.
+        return poc_plan.make_poc_result(run_id, state, output[-poc_plan.POC_OUTPUT:], digest,
+                                        int((time.monotonic() - started) * 1000))
 
     def close(self, run_id):
         """Remove a kept sandbox (or whatever is left of the run). Idempotent."""

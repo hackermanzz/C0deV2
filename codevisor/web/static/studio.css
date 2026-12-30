@@ -424,6 +424,16 @@ a.block:hover,.call-card:hover { border-color:var(--teal); text-decoration:none 
 .tool-select { max-width:12rem; padding:5px; border:1px solid var(--line); border-radius:7px; font-size:12px; background:var(--paper); color:var(--ink) }
 .tool-hint { flex-basis:100%; color:var(--muted); font-size:12px; margin:0 }
 .sandbox-query-log { display:flex; gap:6px; align-items:center; margin:8px 0 }
+/* Proof of concept of a confirmed finding. */
+.inspector .poc { margin:12px 0; padding:10px 12px; border:1px solid var(--line); border-radius:8px; scroll-margin:44px; overflow-wrap:anywhere }
+.poc h5 { margin-top:0 }
+.poc h6 { margin:10px 0 2px; font-size:12px; color:var(--muted) }
+.poc-badges, .poc-actions { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin:6px 0 }
+.poc > p > .tool { margin:6px 0 }
+.poc-form summary { color:var(--teal); font-weight:600; padding:4px 0 }
+.poc-form label { display:flex; flex-wrap:wrap; gap:4px 8px; align-items:center; margin:8px 0; font-size:13px; font-weight:600 }
+.poc-form label small { display:inline; font-weight:400 }
+.poc-form label > :is(input,textarea) { flex:1 1 12rem; min-width:0; max-width:100%; padding:6px 8px; font-family:var(--mono); font-weight:400; color:var(--ink); background:var(--paper); border:1px solid var(--line); border-radius:6px; resize:vertical }
 /* Project type and the standalone sandbox, above the findings. */
 .site-evidence, .site-problems { padding-left:18px; margin:6px 0; font-size:13px; overflow-wrap:anywhere }
 .site-form label, .site-start label { display:flex; flex-wrap:wrap; gap:4px 8px; align-items:center; margin:8px 0; font-size:13px; font-weight:600 }

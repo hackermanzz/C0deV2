@@ -8,7 +8,6 @@ payload on stdin and the PHP below is constant.
 
 import base64
 import email.utils
-import html.parser
 import itertools
 import json
 import os
@@ -21,6 +20,7 @@ import subprocess
 
 from codevisor.sandbox import confirm_oracles
 from codevisor.sandbox import confirm_protocol
+from codevisor.sandbox.poc_script import hidden_fields
 from codevisor.sandbox.schema_check import tokens_of
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -667,8 +667,6 @@ _COMPOUND = re.compile(rb"([saOCE]):([0-9]{1,9}):")
 SECRET_LENGTH = 8
 HIDDEN = "(hidden)"
 MAX_COOKIES = 20
-MAX_FORMS = 50
-MAX_HIDDEN_VALUE = 512
 LOGIN_BODY_SHOWN = 2000
 MAX_LOGIN_EVIDENCE = 150  # requests of login steps after this number stay in the transcript only
 PLAN_NAMES = {"owner": "steps of the owner", "code": "steps from the code"}
@@ -742,43 +740,6 @@ def keep_cookies(jar, header):
             jar.pop(name, None)
         elif name in jar or len(jar) < MAX_COOKIES:
             jar[name] = value
-
-
-class _Forms(html.parser.HTMLParser):
-    """The forms of a page: the names of the fields, and the hidden fields with their values."""
-
-    def __init__(self):
-        super().__init__()
-        self.forms, self.current = [], None
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "form" and len(self.forms) < MAX_FORMS:
-            self.current = {"names": set(), "hidden": {}}
-            self.forms.append(self.current)
-        elif tag in ("input", "select", "textarea", "button") and self.current is not None:
-            fields = dict(attrs)
-            name = fields.get("name")
-            if name:
-                self.current["names"].add(name)
-                value = fields.get("value") or ""
-                if (fields.get("type") or "").lower() == "hidden" and len(name) <= 128 \
-                        and len(value) <= MAX_HIDDEN_VALUE:
-                    self.current["hidden"][name] = value
-
-    def handle_endtag(self, tag):
-        if tag == "form":
-            self.current = None
-
-
-def hidden_fields(page, names):
-    """The hidden fields, such as a CSRF token, of the form that shares the most field names with a login step."""
-    reader = _Forms()
-    try:
-        reader.feed(page)
-    except (AssertionError, ValueError):
-        return {}
-    best = max(reader.forms, key=lambda form: len(form["names"] & names), default=None)
-    return best["hidden"] if best and best["names"] & names else {}
 
 
 def _new_account():

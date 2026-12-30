@@ -2,8 +2,9 @@
 
 The sandbox service owns the socket on a volume that only it and the broker mount. Each connection carries one
 JSON line: "status", {"kind": "run", "request": ...}, {"kind": "start", "request": ...} (start a standalone
-application), {"kind": "close", "run_id": ...}, {"kind": "query_log", "run_id": ..., "search": ...} or
-{"kind": "state", "run_id": ...} (do the containers of a kept sandbox run), and one JSON line back.
+application), {"kind": "poc", "request": ...} (run the PoC of a plan in a kept sandbox), {"kind": "close", "run_id":
+...}, {"kind": "query_log", "run_id": ..., "search": ...} or {"kind": "state", "run_id": ...} (do the containers of a
+kept sandbox run), and one JSON line back.
 """
 
 import json
@@ -15,6 +16,7 @@ from socketserver import StreamRequestHandler, ThreadingUnixStreamServer
 from codevisor.sandbox.confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_MAX_RESPONSE, QUERY_SEARCH_LIMIT, RUN_ID,
                                                 START_MAX_REQUEST, validate_result,
                               validate_run_request, validate_start_request, validate_start_result)
+from codevisor.sandbox.poc_plan import validate_poc_request, validate_poc_result
 
 ADDRESS = "/run/codevisor-confirm/confirm.sock"
 ENVELOPE = 4096
@@ -24,8 +26,8 @@ BUSY = {"busy": True}
 
 
 def send_request(payload, timeout=0.35, address=ADDRESS):
-    """Ask the sandbox service: "status", or a "run", "start", "close", "query_log" or "state" request (see the module
-    docstring). The answer is bounded by the kind."""
+    """Ask the sandbox service: "status", or a "run", "start", "poc", "close", "query_log" or "state" request (see the
+    module docstring). The answer is bounded by the kind."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout)
         client.connect(address)
@@ -77,6 +79,17 @@ class LinkHandler(StreamRequestHandler):
                         validate_start_result(result, start["run_id"])
                     finally:
                         server.running.release()
+            elif isinstance(request, dict) and request.keys() == {"kind", "request"} and request["kind"] == "poc" \
+                    and validate_poc_request(request["request"]) is None:
+                poc = request["request"]
+                if not server.running.acquire(blocking=False):
+                    result = BUSY
+                else:
+                    try:
+                        result = server.helper.poc(poc)
+                        validate_poc_result(result, poc["run_id"])
+                    finally:
+                        server.running.release()
             elif isinstance(request, dict) and request.keys() == {"kind", "run_id"} and request["kind"] == "close" \
                     and isinstance(request["run_id"], str) and RUN_ID.fullmatch(request["run_id"]):
                 # One sandbox operation at a time: while a test runs, End answers busy instead of waiting.
@@ -113,7 +126,7 @@ class LinkHandler(StreamRequestHandler):
 
 class ConfirmLink(ThreadingUnixStreamServer):
     """Serves the broker's requests with `helper` (connect_confirm.Helper: handle(request), start(request),
-    close(run_id), query_log(run_id, search), running(run_id))."""
+    poc(request), close(run_id), query_log(run_id, search), running(run_id))."""
 
     daemon_threads = True
 

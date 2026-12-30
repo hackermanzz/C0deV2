@@ -1,5 +1,9 @@
 # Engineering status
 
+## 2026-12-30 · Downloadable proof of concept, first version
+
+A confirmed finding whose effect is visible in the HTTP response now has a **Proof of concept** part in Studio. The owner can download one Python file, edit its values and run it in the kept sandbox. Not built yet: nonces from a page, saved login templates, response-based proof for SQL injection, and a free script editor. [Design](ARCHITECTURE.md#downloadable-proof-of-concept) · [Tests](TESTING.md#downloadable-proof-of-concept) · [Next steps](ROADMAP.md)
+
 ## 2026-12-29 · Saved projects stay available
 
 Projects stay available after a browser close, a Docker restart and `docker compose down`. Before, the owner ID was in a cookie that the browser deleted when it closed. `CODEVISOR_SECRET_KEY` is now optional. The Projects page has **Delete all projects**. See [Testing](TESTING.md#persistent-sessions).

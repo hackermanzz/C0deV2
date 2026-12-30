@@ -46,7 +46,7 @@ FINDING_EVIDENCE_NAME = ".finding-evidence.json"
 # Owner-side state kept beside the worker's records: Ended sandboxes (web) and test transcripts (worker).
 NOTEBOOK_NAME = ".studio-notebook.txt"
 PRIVATE_UPDATABLE = (FINDING_EVIDENCE_NAME, ".findings-sandboxes.json", ".findings-transcripts.json", NOTEBOOK_NAME,
-                     ".validators.json", ".project.json", ".site-sandbox.json")
+                     ".validators.json", ".project.json", ".site-sandbox.json", ".findings-pocs.json")
 
 
 def _read_review_notes(path):
