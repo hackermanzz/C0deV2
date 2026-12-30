@@ -519,6 +519,10 @@ class _Page:
             if item and item[0] == "field" and values and values[0] == "lit" and isinstance(values[1], tuple):
                 return self.require(item, lambda found: any(_compare(found, "==", v) for v in values[1]) == want,
                                     [_string(v) for v in values[1]], not want, state)
+        elif name == "strlen" and len(arguments) == 1 and _strip(arguments[0]).type == "binary_expression" \
+                and _operator(_strip(arguments[0])) in NEGATED:
+            # strlen($_SESSION['id'] == 0): the length of true is 1 and of false is 0, so it is the comparison itself.
+            return self.solve(f, arguments[0], want, state)
         elif name in TYPE_CHECKS and arguments:
             item = self.operand(f, arguments[0], state)
             self.need_keys(state, item)

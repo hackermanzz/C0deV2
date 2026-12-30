@@ -293,6 +293,12 @@ class ConditionTests(Base):
         code = "$a = $_GET['a'];\n$a .= 'x';\nif ($a == 'go') { %s }" % SELECT
         self.assertEqual(len(self.spec(CON + code, "'q'")["conditions"]), 1)
 
+    def test_length_of_a_comparison(self):
+        for guard in ("strlen($_SESSION['u']==0)", "strlen($_SESSION['u']=='')"):
+            code = CON + "session_start();\nif (%s) { header('location:x'); }\nelse {\n%s }" % (guard, SELECT)
+            self.assertEqual(self.reason(code)[0], "login_unknown", guard)
+        self.assertEqual(self.fields(CON + "if (strlen($_GET['a'] == 'x')) { " + SELECT + " }")[1][("query", "a")], "x")
+
     def test_c2_session_condition_needs_a_login(self):
         code = "session_start();\nif (strlen($_SESSION['login'])==0)\n{ header('location:x'); }\nelse {\n%s }" % SELECT
         reason, detail = self.reason(CON + code)

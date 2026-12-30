@@ -273,6 +273,8 @@ class _Project:
         self._parts: dict[str, bool] = {}
         self.login_checks: dict[tuple, bool] = {}
         self.scope_writes: dict[tuple, dict] = {}  # filled by page_conditions
+        self.included_files: dict[str, set] = {}  # filled by page_conditions
+        self.returned: dict[tuple, tuple] = {}  # {(unit, guest keys, php7): value}, filled by page_conditions
         self._values = None
         self._property_classes = None
         self._hook_units = None
@@ -868,8 +870,8 @@ def _login_gate(project: _Project, page: str) -> tuple[int, str] | None:
 
     The check is a statement at the top level of the page that always runs: a call of a project function that can end
     the request, an ``if`` that stops the page when a project function says no, or an include of a file with such
-    a check. The function must read a session key or have the name of a login check. A page that reads a password is
-    probably the login itself, so it stays open.
+    a check. The function must read a session key or have the name of a login check. A page that reads a password
+    is probably the login itself, so it stays open.
     """
     f = project.files[page]
     if any(reads_password(project, f, node) for node in _walk(f.root)):
