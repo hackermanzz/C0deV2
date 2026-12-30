@@ -8,4 +8,3 @@ readfile('/srv/data/' . $file);
 $clean = sanitize_file_name($_POST['name']);
 file_put_contents('/srv/out/' . $clean, 'x');
 unlink('/tmp/' . basename($_REQUEST['f']));
-move_uploaded_file($_FILES['f']['tmp_name'], '/srv/up/' . sanitize_file_name($_FILES['f']['name']));

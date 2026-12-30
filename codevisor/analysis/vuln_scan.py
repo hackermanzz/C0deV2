@@ -4,18 +4,22 @@ Pure static analysis over ``(path, bytes)`` pairs. Nothing is executed and no
 source text is copied into the report beyond the labels the engines produce.
 """
 
+import re
 import time
 from collections import Counter
 from urllib.parse import quote
 
 from codevisor.analysis.content_exposure import LIMITATIONS as CONTENT_LIMITATIONS, content_findings
 from codevisor.analysis.entry_points import (_project_for, annotate_findings, authorization_findings,
-                                             discover_entry_points, session_check_findings)
+                                             discover_entry_points, session_check_findings, url_check_findings)
 from codevisor.analysis.page_conditions import php8_open_checks
 from codevisor.analysis.sql_statements import statement_reader
 from codevisor.analysis.stored_values import Database
 from codevisor.analysis.taint_engine import scan_project
 
+# PHP code that can do something for a request. A large file with none of it holds data, for example a font table.
+ACTIVE_CODE = re.compile(rb"\$_|\b(?:function|fn|echo|print|include|require|eval|class)\b|<\?=", re.I)
+DATA_FILE_BYTES = 50_000
 SCHEMA = 1
 TOOL_VERSION = "1"
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -28,21 +32,42 @@ CLASS_LABELS = {"missing_authorization": "Missing authorization", "csrf": "Missi
 MAX_DIAGNOSTICS = 300
 
 
+def without_packages(sources):
+    """(the application's own sources, the limitations for the parts that were left out).
+
+    The parts are the folders of Composer packages and large files that hold only data. Composer writes ``autoload.php`` and ``composer/autoload_real.php`` into the folder of the packages.
+    """
+    paths = {path for path, _ in sources}
+    folders = sorted(path.removesuffix("composer/autoload_real.php") for path in paths
+                     if path.endswith("/composer/autoload_real.php")
+                     and path.removesuffix("composer/autoload_real.php") + "autoload.php" in paths)
+    kept = [item for item in sources if not item[0].startswith(tuple(folders))]
+    active = [item for item in kept if len(item[1]) < DATA_FILE_BYTES or ACTIVE_CODE.search(item[1])]
+    notes = [f"The Composer packages in {folder} were not analysed." for folder in folders]
+    if len(active) < len(kept):
+        notes.append(f"{len(kept) - len(active)} large file(s) that hold only data were not analysed.")
+    return active, notes
+
+
 def run_scan(sources, *, max_findings=2000, reviews=None, tables=None):
     """Return the merged, prioritized report for ``sources``.
 
     With ``reviews`` (also an empty list) the report has ``suppressed`` findings and ``validators`` candidates.
     ``tables`` is None unless the sources are a standalone application. Then it holds the tables of its SQL file
-    (also none), and the scan connects database writes with output (stored cross-site scripting).
+    (also none), and the scan connects database writes with output (stored cross-site scripting). The Composer
+    packages of the application are then left out.
     """
     started = time.monotonic()
-    sources = list(sources)
+    sources, left_out = list(sources), []
+    if tables is not None:
+        sources, left_out = without_packages(sources)
     database = None if tables is None else Database(statement_reader(_project_for(sources), raw=True), tables)
     taint = scan_project(sources, max_findings=max_findings, reviews=reviews, database=database)
     outputs = {item["sink"]["path"] for item in all_findings(taint) if "stored" in item}
     checks = php8_open_checks(_project_for(sources))
     entries = discover_entry_points(sources, outputs | set(checks))
-    authorization = [*authorization_findings(sources, entries), *session_check_findings(sources, entries, checks)]
+    authorization = [*authorization_findings(sources, entries), *session_check_findings(sources, entries, checks),
+                     *url_check_findings(sources)]
     content = content_findings(sources, entries)
     merged, seen = [], set()
     for item in (*taint["findings"], *authorization, *content):
@@ -55,7 +80,7 @@ def run_scan(sources, *, max_findings=2000, reviews=None, tables=None):
     if len(findings) > max_findings:
         findings = findings[:max_findings]
         truncated = True
-    limitations = []
+    limitations = list(left_out)
     for text in (*taint["limitations"], *entries["limitations"], *CONTENT_LIMITATIONS):
         if text not in limitations:
             limitations.append(text)

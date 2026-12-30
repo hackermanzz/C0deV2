@@ -16,18 +16,18 @@ The table below contains the categories, file paths and purpose to all files wit
 | Static analysis | `codevisor/analysis/variable_references.py` | Exact PHP variable occurrences for source navigation |
 | Static analysis | `codevisor/analysis/input_inventory.py` | Source-backed untrusted-input markers (input map) |
 | Static analysis | `codevisor/analysis/explorer_index.py` | Read-only navigation index for a revision |
-| Static analysis | `codevisor/analysis/entry_points.py` | Web entry points, request guards, authorization findings, code of a plain page that runs only with a session, and reachability (proven paths, and assumed paths through ambiguous method calls) |
+| Static analysis | `codevisor/analysis/entry_points.py` | Web entry points, request guards, authorization findings, code of a plain page that runs only with a session, login checks that are likely but not proven, login checks that the URL can skip, and reachability (proven paths, and assumed paths through ambiguous method calls) |
 | Static analysis | `codevisor/analysis/project_type.py` | Project type of an upload (plugin, standalone application, unsupported) with evidence; for an application also the database API, connection settings, SQL file, web root and URL folder |
 | Static analysis | `codevisor/analysis/sql_statements.py` | Collects the SQL statements of an application's database calls, with file and line, for the schema check; reads the statement of one database call for a page test and for stored XSS |
 | Static analysis | `codevisor/analysis/stored_values.py` | Reads from an SQL text which column a value is written to and which columns a `SELECT` returns; tables and column types of an SQL file (stored XSS) |
 | Static analysis | `codevisor/analysis/page_request.py` | Builds the HTTP request of a page test from a finding and the parsed code of a standalone application: fields, conditions, the SQL statement to look for, the login that it needs, manual steps |
-| Static analysis | `codevisor/analysis/page_conditions.py` | Conditions that lead to a place in a PHP page, also from included files and called functions; which of them need a session, which session values a guest can get, and login checks that stop nobody on PHP 8 |
+| Static analysis | `codevisor/analysis/page_conditions.py` | Conditions that lead to a place in a PHP page, also from included files and called functions; which of them need a session, which session values a guest can get, login checks that stop nobody on PHP 8, and login checks that the URL can skip |
 | Static analysis | `codevisor/analysis/page_login.py` | Finds the registration and login steps of a standalone application for the session values that a page needs |
 | Static analysis | `codevisor/analysis/hook_values.py` | Constant evaluation of WordPress registration arguments |
 | Static analysis | `codevisor/analysis/content_exposure.py` | Protected post content returned by unauthenticated WordPress handlers |
 | Static analysis | `codevisor/analysis/taint_engine.py` | Source-level taint engine over the tree-sitter AST; for a standalone application also from a database write to the page that prints the column |
 | Static analysis | `codevisor/analysis/vuln_rules.py` | Declarative vulnerability catalog for the taint engine |
-| Static analysis | `codevisor/analysis/vuln_scan.py` | Vulnerability scan entry point: taint, entry points, authorization, SARIF |
+| Static analysis | `codevisor/analysis/vuln_scan.py` | Vulnerability scan entry point: taint, entry points, authorization, SARIF; leaves out the Composer packages of a standalone application |
 | Static analysis | `codevisor/analysis/scan.py` | Headless scan CLI for a PHP file, directory or ZIP |
 | Static analysis | `codevisor/analysis/security.py` | Legacy manual security-query traces (classic interface) |
 | Static analysis | `codevisor/analysis/routes.py`, `codevisor/analysis/laravel.py` | Framework route hints (classic interface) |

@@ -10,7 +10,7 @@ import re
 
 CLASSES = (
     "sqli", "xss", "cmdi", "code_injection", "file_inclusion", "path_traversal",
-    "ssrf", "deserialization", "open_redirect", "header_injection", "xxe",
+    "ssrf", "deserialization", "open_redirect", "header_injection", "xxe", "file_upload",
 )
 ALL = frozenset(CLASSES)
 NONE = frozenset()
@@ -27,6 +27,7 @@ CLASS_INFO = {
     "open_redirect": {"cwe": "CWE-601", "severity": "low", "title": "Open redirect"},
     "header_injection": {"cwe": "CWE-113", "severity": "low", "title": "HTTP header injection"},
     "xxe": {"cwe": "CWE-611", "severity": "medium", "title": "XML external entity"},
+    "file_upload": {"cwe": "CWE-434", "severity": "high", "title": "Unrestricted file upload"},
 }
 SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 CONFIDENCE_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -69,6 +70,16 @@ WP_HOOK_SOURCE_PARAMS = {
     # wp-includes/user.php wp_signon(): fires with the raw login and password.
     "wp_authenticate": {0: None},
 }
+
+
+# CodeIgniter 3 ($this->input->post()) and 4 ($this->request->getPost()): last name of the receiver -> methods.
+CODEIGNITER_SOURCES = {
+    "input": frozenset({"post", "get", "get_post", "post_get", "cookie", "input_stream", "user_agent"}),
+    "request": frozenset({"getget", "getpost", "getvar", "getpostget", "getgetpost", "getcookie", "getjson",
+                          "getjsonvar", "getrawinput", "getrawinputvar"}),
+}
+# Query builder methods that use a single text argument as SQL.
+CODEIGNITER_RAW_SQL = frozenset({"where", "orwhere", "or_where", "having", "orhaving", "or_having"})
 
 
 def is_client_server_key(key):
@@ -115,13 +126,13 @@ FUNCTION_SINKS = {
     "file": (("path_traversal", (0,)),),
     "unlink": (("path_traversal", (0,)),),
     "file_put_contents": (("path_traversal", (0,)),),
-    "copy": (("path_traversal", (0, 1)),),
-    "rename": (("path_traversal", (0, 1)),),
+    "copy": (("path_traversal", (0, 1)), ("file_upload", (1,))),
+    "rename": (("path_traversal", (0, 1)), ("file_upload", (1,))),
     "mkdir": (("path_traversal", (0,)),),
     "rmdir": (("path_traversal", (0,)),),
     "opendir": (("path_traversal", (0,)),),
     "scandir": (("path_traversal", (0,)),),
-    "move_uploaded_file": (("path_traversal", (1,)),),
+    "move_uploaded_file": (("path_traversal", (1,)), ("file_upload", (1,))),
     # ssrf
     "curl_init": (("ssrf", (0,)),),
     "wp_remote_get": (("ssrf", (0,)),),
@@ -158,7 +169,8 @@ DB_METHOD_SINKS = {
     "real_query": (0,),
 }
 DB_RECEIVER_TOKENS = frozenset({
-    "db", "dbh", "pdo", "mysqli", "conn", "connection", "database", "wpdb",
+    "db", "dbh", "pdo", "mysqli", "mysql", "con", "conn", "connect", "connection", "database", "wpdb",
+    "dbc", "dbcon", "dbconn", "link", "koneksi", "conexao", "conexion",
 })
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
@@ -225,10 +237,90 @@ SANITIZER_METHODS = {
     "esc_like": (frozenset({"sqli"}), NONE),
     "_escape": (frozenset({"sqli"}), NONE),
     "_real_escape": (frozenset({"sqli"}), NONE),
+    "real_escape_string": (frozenset({SQLI_ESCAPED}), NONE),
+    "escape_string": (frozenset({SQLI_ESCAPED}), NONE),
 }
 
 CAST_NEUTRALIZING = frozenset({"int", "integer", "float", "double", "bool", "boolean"})
 CAST_PASSTHROUGH = frozenset({"string", "array", "object", "binary"})
+
+
+# Characters that a value needs to leave its place in each kind of sink. A class is safe when a text can have
+# none of them. A function or class name needs only letters, so code injection is never safe.
+NEEDED_CHARACTERS = {
+    "sqli": " \t\n\r'\"`\\()*/#;,=<>|&", "xss": "<>\"'`=()", "cmdi": " \t\n\r'\"`\\()$;|&<>*?~{}[]!#%^",
+    "file_inclusion": "/\\.:", "path_traversal": "/\\.:", "ssrf": "/:.@?#", "open_redirect": "/\\:",
+    "header_injection": "\r\n", "deserialization": ":;{", "xxe": "<", "file_upload": ".",
+}
+ASCII = frozenset(map(chr, range(128)))
+PATTERN_TOKEN = re.compile(r"(?P<set>\[\^?\]?(?:\\.|\[:\^?\w+:\]|[^\]\\])*\]|\\[wWdDsS])|(?P<escape>\\[^\w])|"
+                           r"(?P<repeat>[*+?]|\{\d+(?:,\d*)?\})|(?P<group>\((?:\?:)?|\))|(?P<other>[^\\\[.])", re.S)
+POSIX_SETS = {"[:alnum:]": "a-zA-Z0-9", "[:alpha:]": "a-zA-Z", "[:digit:]": "0-9", "[:word:]": "\\w",
+              "[:lower:]": "a-z", "[:upper:]": "A-Z", "[:xdigit:]": "0-9a-fA-F"}
+
+
+def _pattern_body(pattern):
+    """The text between the delimiters of a PHP pattern, or None for flags that change its meaning."""
+    pattern = pattern.strip()
+    if len(pattern) < 3 or pattern[0].isalnum() or pattern[0] == "\\":
+        return None
+    end = pattern.rfind({"(": ")", "{": "}", "[": "]", "<": ">"}.get(pattern[0], pattern[0]))
+    return pattern[1:end] if end > 0 and re.fullmatch(r"[iusDSU]*", pattern[end + 1:]) else None
+
+
+def _set_characters(text):
+    """The ASCII characters of one character class, or None."""
+    for name, characters in POSIX_SETS.items():
+        text = text.replace(name, characters)
+    try:
+        compiled = re.compile(text, re.ASCII)
+    except re.error:
+        return None
+    return None if "[:" in text else frozenset(c for c in ASCII if compiled.fullmatch(c))
+
+
+def safe_classes(characters):
+    """The classes that a text of only these characters cannot trigger."""
+    return frozenset(name for name, needed in NEEDED_CHARACTERS.items() if not characters & set(needed))
+
+
+def kept_classes(pattern, replacement):
+    """For ``preg_replace``: the classes that are safe after the pattern removed every other character."""
+    body = _pattern_body(pattern)
+    if body is None or not re.fullmatch(r"(?:\[\^(?:\\.|\[:\w+:\]|[^\]\\])+\]|\\[WD])\+?", body, re.S):
+        return NONE
+    removed = _set_characters(body.removesuffix("+"))
+    return NONE if removed is None else safe_classes((ASCII - removed) | set(replacement))
+
+
+def matches_only_safe_text(pattern):
+    """True when a text that matches the whole pattern is safe for every class except code injection."""
+    body = _pattern_body(pattern)
+    start = re.match(r"\^|\\A", body or "")
+    end = re.search(r"(?<!\\)(?:\$|\\[zZ])\Z", body or "")
+    if not start or not end:
+        return False
+    body, position, depth, characters = body[start.end():end.start()], 0, 0, set()
+    while position < len(body):
+        token = PATTERN_TOKEN.match(body, position)
+        if token is None:
+            return False
+        kind, text = token.lastgroup, token.group()
+        if kind == "group":
+            depth += -1 if text == ")" else 1
+        elif kind == "set":
+            found = _set_characters(text)
+            if found is None:
+                return False
+            characters |= found
+        elif kind == "escape":
+            characters.add(text[1])
+        elif kind == "other":
+            if text in "^$" or text == "|" and not depth:
+                return False
+            characters |= set() if text == "|" else {text}
+        position = token.end()
+    return safe_classes(characters) == ALL - {"code_injection"}
 
 
 def sanitizer_for(name):
@@ -271,6 +363,7 @@ _pass("trim ltrim rtrim chop strtolower strtoupper ucfirst ucwords lcfirst subst
       "str_repeat mb_convert_encoding utf8_encode utf8_decode stripslashes_deep "
       "str_split array_flip array_column strstr strrchr")
 _pass("str_replace str_ireplace preg_replace", (1, 2))
+_pass("pathinfo unserialize maybe_unserialize")
 _pass("str_pad", (0, 2))
 _pass("explode preg_split", (1,))
 _pass("substr_replace array_combine", (0, 1))
@@ -381,8 +474,12 @@ LIMITATIONS = (
     "have low confidence and name the assumed target. A call with more than 3 candidates "
     "is not followed.",
     "Path conditions are only recognised for simple type, in_array and literal "
-    "comparison guards of a variable or of a literal array key, and for project functions that only "
+    "comparison guards of a variable or of a literal array key, for a preg_match() of the whole value with a list of "
+    "harmless characters, for isset() on a literal array, and for project functions that only "
     "return such a guard; other validation is not evaluated.",
+    "An unrestricted upload is reported when the client's file name reaches the target path and no check of the "
+    "name or extension is known on that path. A finding has low confidence when the function compares the name or "
+    "extension in another way. The scan does not know whether the web server runs PHP in the target folder.",
     "Dynamic features (variable variables, callbacks other than those of array_map, "
     "dynamic includes of project files, values passed through hooks) are not followed. Arguments of the "
     "WordPress login hooks are the only hook arguments treated as sources.",
