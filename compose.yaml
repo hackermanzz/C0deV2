@@ -75,7 +75,8 @@ services:
       - cloud-review-socket:/run/codevisor-cloud:ro
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=128m
-    mem_limit: 1024m
+    # A project with 1,700 PHP files needs more than 1 GB.
+    mem_limit: ${CODEVISOR_WORKER_MEMORY:-4g}
     cpus: 2.0
     ulimits:
       fsize: 268435456
@@ -134,8 +135,9 @@ services:
       dockerfile: docker/Dockerfile.prod
       target: sandbox
     network_mode: none
-    # Docker Desktop's socket is root:root 0660; the service runs as uid 10001 with the root group only.
-    group_add: ["0"]
+    # The service runs as uid 10001 with the group of the Docker socket. Docker Desktop uses group 0. On Linux, set
+    # CODEVISOR_DOCKER_GID to the result of `stat -c %g /var/run/docker.sock`.
+    group_add: ["${CODEVISOR_DOCKER_GID:-0}"]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - revisions:/app/uploads/user_upload:ro

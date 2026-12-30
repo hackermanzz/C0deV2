@@ -11,6 +11,7 @@ import posixpath
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 
 from tree_sitter import Parser
 
@@ -26,6 +27,10 @@ LIBRARY_FOLDERS = frozenset({
     "vendor", "node_modules", "bower_components", "plugins", "third_party", "thirdparty", "third-party",
     "libraries", "ckeditor", "ckfinder", "fckeditor", "kcfinder", "tinymce", "tiny_mce", "phpmailer", "tcpdf",
     "fpdf", "dompdf", "mpdf", "phpexcel", "phpspreadsheet"})
+# config-sample.php, config.sample.php, sample-config.php, dba-example.php
+SAMPLE_CONFIG = re.compile(r"(?i)(?:(?P<a>[\w-]*(?:conf|setting|db|database)[\w-]*?)[._-](?:sample|example|dist|default)"
+                           r"|(?:sample|example|dist|default)[._-](?P<b>[\w-]*(?:conf|setting|db|database)[\w-]*))\.php")
+SETUP_FOLDER = re.compile(r"(?i)install\w*|setup|scripts?|tests?|cli")
 PUBLIC_FOLDERS = frozenset({"public", "public_html", "web", "www", "htdocs", "webroot"})
 WORDPRESS_FUNCTIONS = frozenset({
     "add_action", "add_filter", "add_shortcode", "add_menu_page", "register_activation_hook",
@@ -753,6 +758,17 @@ class _Values(Evaluator):
                                            for child in _nodes(node.child_by_field_name("right")))
         return filled
 
+    def _constructor_sets(self, entry, name: str):
+        """The right side of ``$this->name = ...`` in the open code of the constructor, or None."""
+        found = self._constructor(entry)
+        body = found[1].child_by_field_name("body") if found else None
+        for statement in body.named_children if body is not None else ():
+            node = statement.named_children[0] if statement.type == "expression_statement" else None
+            if node is not None and node.type == "assignment_expression" \
+                    and self._is_property(entry[0], node.child_by_field_name("left"), name, False):
+                return node.child_by_field_name("right")
+        return None
+
     def _parameter(self, f, method, name) -> tuple:
         """The values that all call sites give to one parameter."""
         unit = (f.path, f.by_span.get((method.start_byte, method.end_byte)))
@@ -875,6 +891,13 @@ class _Values(Evaluator):
             before = [item for item in assignments if item.end_byte <= call.start_byte]
             if before:
                 return self.data_source(f, before[-1].child_by_field_name("right"), call, depth + 1)
+        if node.type == "member_access_expression" and f.text(node.child_by_field_name("object")) == "$this" and depth < 3:
+            name, entry = f.text(node.child_by_field_name("name")), self._class(f.class_at(node))
+            right = self._constructor_sets(entry, name) if entry else None
+            writes = [item for item in _nodes(entry[1]) if item.type in WRITE_NODES
+                      and self._is_property(f, item.child_by_field_name("left"), name, False)] if entry else []
+            if right is not None and entry[0] is f and len(writes) == 1:
+                return self.data_source(f, right, right, depth + 1)
         return [(kind, value)]
 
 
@@ -945,6 +968,15 @@ def _builders(sources: dict, paths: set) -> set:
             if creates.search(data) or any(child.lower() in names for child, _ in declarations[path])}
 
 
+def _shared_settings(code: _Code, paths: set) -> set:
+    """The connecting files that most pages include. A leftover example connects too, but few pages include it."""
+    counts = {path: sum(1 for other, data in code.sources.items() if other != path and re.search(
+        rb"\b(?:include|require)(?:_once)?\b[^;\n]*?\b" + re.escape(posixpath.basename(path).encode()) + rb"['\"]", data))
+        for path in paths}
+    most = max(counts.values(), default=0)
+    return {path for path, count in counts.items() if most and count * 2 >= most}
+
+
 def _connection(code: _Code, api: str | None) -> dict:
     result = {"state": "none", "values": {}, "env": {}, "reason": "", "locations": []}
     if not code.connects:
@@ -981,6 +1013,20 @@ def _connection(code: _Code, api: str | None) -> dict:
             for field, (kind, value) in _call_settings(values, f, node, *connect).items():
                 seen[field].append((kind, value, f"{path}:{line}"))
     result["locations"] = locations[:8]
+    solved = _solve(code, seen)
+    shared = _shared_settings(code, paths) if solved["state"] == "ask" else paths
+    if shared and shared != paths:
+        kept = {field: [item for item in items if item[2].rpartition(":")[0] in shared] for field, items in seen.items()}
+        main = _solve(code, kept)
+        if main["state"] == "resolved":
+            others = ", ".join(sorted(paths - shared)[:4])
+            solved = {**main, "reason": f"These are the settings that most pages include. Not used: {others}."}
+    return {**result, **solved}
+
+
+def _solve(code: _Code, seen: dict) -> dict:
+    """The connection settings that all of the calls in ``seen`` agree on, or the problems."""
+    result = {"values": {}, "env": {}}
     problems = []
     complete = dict.fromkeys(FIELDS)
     for field in FIELDS:
@@ -1008,14 +1054,17 @@ def _connection(code: _Code, api: str | None) -> dict:
         problem = database_problem(complete)
         if problem:
             problems.append(f"{problem} See {code.connects[0][0]}:{code.connects[0][1]}.")
-    result.update(state="ask" if problems else "resolved", reason=" ".join(problems[:3]))
-    return result
+    return {**result, "state": "ask" if problems else "resolved", "reason": " ".join(problems[:3])}
 
 
 # -- SQL file ---------------------------------------------------------------
+def text_head(data: bytes) -> str:
+    return data[:4096].decode("utf-8", "replace")
+
+
 def _sql_header(data: bytes):
     """(server version, PHP choice) from the comments of a phpMyAdmin or mysqldump file."""
-    text = data[:4096].decode("utf-8", "replace")
+    text = text_head(data)
     server = re.search(r"^-- Server version:?[ \t]+(\S[^\r\n]*)", text, re.M)
     server = server[1].strip() if server else None
     if not server:
@@ -1028,13 +1077,16 @@ def _sql_header(data: bytes):
 
 def _sql(members: dict, code: _Code) -> dict:
     words = {word.lower() for texts in code.strings.values() for text in texts for word in WORD.findall(text)}
-    candidates = []
+    candidates, copies = [], {}
     for path, data in sorted(members.items()):
         if data is None or not path.lower().endswith(".sql") or in_library(path):
             continue
         text = SQL_COMMENT_OR_STRING.sub(lambda match: match[1] or " ", data.decode("utf-8", "replace"))
         tables = {name.strip("`").lower() for name in CREATE_TABLE.findall(text)}
         server, php = _sql_header(data)
+        exported = re.search(r"^-- Generation Time: (\w{3} \d\d, \d{4} at \d\d:\d\d [AP]M)", text_head(data), re.M)
+        copies[path] = (posixpath.basename(path).lower(), frozenset(tables),
+                        datetime.strptime(exported[1], "%b %d, %Y at %I:%M %p") if exported else datetime.min)
         candidates.append({"path": path, "tables": len(tables), "matched": len(tables & words), "bytes": len(data),
                            "server": server, "php": php, "sql_mode": default_sql_mode(server)})
     candidates.sort(key=lambda item: (-item["matched"], not item["tables"], -item["tables"], item["path"]))
@@ -1046,12 +1098,57 @@ def _sql(members: dict, code: _Code) -> dict:
     elif len(creating) == 1 or creating[0]["matched"] > creating[1]["matched"]:
         result.update(state="found", file=creating[0]["path"])
     else:
+        # Exports of one database have the same file name. The one with the most tables is used, then the newest.
+        best = [copies[item["path"]] + (item["path"],) for item in creating if item["matched"] == creating[0]["matched"]]
+        name, tables, _, path = max(best, key=lambda item: (len(item[1]), item[2]))
+        if all(other[0] == name and other[1] <= tables for other in best):
+            result.update(state="found", file=path)
+            return result
         result.update(state="ask", reason="Several SQL files fit the code equally well. Choose one.")
     return result
 
 
+def _sample_config(members: dict, code: _Code) -> dict | None:
+    """{"from", "to"}: a sample of the configuration file that the installer writes and that the upload does not have."""
+    for path in sorted(members):
+        folder, _, name = path.rpartition("/")
+        match = SAMPLE_CONFIG.fullmatch(name)
+        if match is None or in_library(path) or members[path] is None:
+            continue
+        real = next(part for part in match.group("a", "b") if part) + ".php"
+        target = f"{folder}/{real}" if folder else real
+        if target not in members and any(real.encode() in data for other, data in code.sources.items() if other != path):
+            return {"from": path, "to": target}
+    return None
+
+
+def _composer_php(members: dict) -> str | None:
+    """The lowest PHP choice that the installed Composer packages accept, or None."""
+    needed = [int(found[1]) // 100 for path, data in members.items()
+              if data and path.endswith("composer/platform_check.php")
+              for found in [re.search(rb"PHP_VERSION_ID\s*>=\s*(\d+)", data)] if found]
+    choices = [choice for choice in PHP_CHOICES if needed and
+               int(choice.split(".")[0]) * 100 + int(choice.split(".")[1]) >= max(needed)]
+    return choices[0] if choices else None
+
+
 def _app(members: dict, code: _Code, web_root: str | None, api: str | None) -> dict:
-    return {"unsupported": UNSUPPORTED_APIS.get(api), "api": api, "web_root": web_root,
-            "url_path": _url_path(members, code, web_root) if web_root else "",
-            "siblings": bool(web_root) and _siblings(members, code, web_root),
-            "connection": _connection(code, api), "sql": _sql(members, code)}
+    app = {"unsupported": UNSUPPORTED_APIS.get(api), "api": api, "web_root": web_root,
+           "url_path": _url_path(members, code, web_root) if web_root else "",
+           "siblings": bool(web_root) and _siblings(members, code, web_root),
+           "connection": _connection(code, api), "sql": _sql(members, code)}
+    minimum = _composer_php(members)
+    if minimum:
+        app["php_minimum"] = minimum
+    # The installer of the application writes its configuration. With the shipped tables, the shipped sample does.
+    sample = _sample_config(members, code) \
+        if app["connection"]["state"] == "ask" and app["sql"]["state"] == "found" else None
+    if sample:
+        # The installer also connects, with the values of its form. Scripts and tests have settings of their own.
+        connects = _shared_settings(code, {path for path, _, _ in code.connects})
+        pages = {path: data for path, data in members.items() if path in connects or not any(
+            SETUP_FOLDER.fullmatch(part) for part in path.split("/")[:-1])}
+        connection = _connection(_Code({**pages, sample["to"]: members[sample["from"]]}), api)
+        if connection["state"] == "resolved":
+            app.update(connection=connection, config_copy=sample)
+    return app

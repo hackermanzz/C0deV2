@@ -116,7 +116,8 @@ def _new_record(data, name, digest):
 
 
 def record_project(folder, upload_path):
-    """Worker, at upload: detect the type and save it before the revision is published. Never raises."""
+    """Worker, at upload: detect the type and save it before the revision is published. Returns the record, or
+    None when the detection failed. Never raises."""
     try:
         data = Path(upload_path).read_bytes()
         record = _new_record(data, Path(upload_path).name, sha256(data).hexdigest())
@@ -124,6 +125,7 @@ def record_project(folder, upload_path):
         path.unlink(missing_ok=True)
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
             stream.write(_encode(record))
+        return record
     except Exception as error:  # A detection problem must not fail the upload.
         log.warning("Could not record the project type (%s)", type(error).__name__)
 
@@ -294,11 +296,15 @@ def site_plan(record, php=None):
         php, source = nearest_php(candidate["php"]), "sql file"
     else:
         php, source = RECOMMENDED_PHP, "default"
+    minimum = app.get("php_minimum")
+    if minimum and source != "operator" and PHP_CHOICES.index(php) < PHP_CHOICES.index(minimum):
+        php, source = minimum, "composer"
     if problems:
         return None, problems
     plan = {"php": php, "php_source": source, "web_root": app["web_root"], "url_path": app["url_path"],
             "siblings": app["siblings"], "database": database, "env": env, "sql_file": sql_file,
-            "sql_mode": candidate.get("sql_mode"), "sql_server": candidate.get("server")}
+            "sql_mode": candidate.get("sql_mode"), "sql_server": candidate.get("server"),
+            **({"config_copy": app["config_copy"]} if app.get("config_copy") else {})}
     problem = validate_app(plan)
     return (None, [problem]) if problem else (plan, [])
 

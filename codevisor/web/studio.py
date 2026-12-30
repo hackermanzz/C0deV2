@@ -412,7 +412,8 @@ def confirm_conditions(spec):
 
 
 PROJECT_TYPES = {"wordpress_plugin": "WordPress plugin", "standalone": "Standalone app", "unsupported": "Not supported"}
-PHP_SOURCE_TEXT = {"operator": "you chose it", "sql file": "from the SQL file", "default": "the default"}
+PHP_SOURCE_TEXT = {"operator": "you chose it", "sql file": "from the SQL file", "composer": "needed by the Composer packages",
+                   "default": "the default"}
 SITE_START_TEXT = {
     "unsupported_environment": "No PHP and database environment is available for this start.",
     "unusable_archive": "The upload cannot be used. It has unsafe names or too many files.",
@@ -505,6 +506,10 @@ def site_view(record, kind, plan, problems, site, active, connected, closed, run
                   ("Password", "password: set by you" if typed else
                    "password: from the source" if "password" in found else "password: not known"),
                   ("SQL file", "not chosen" if sql_file is None else sql_file or "none, an empty database")]
+    if connection.get("state") == "resolved" and connection.get("reason"):
+        facts.append(("Database settings", connection["reason"]))
+    if plan and plan.get("config_copy"):
+        facts.append(("Configuration file", "%(to)s, a copy of %(from)s" % plan["config_copy"]))
     if plan:
         facts.append(("SQL mode", "the server default" if plan["sql_mode"] is None else plan["sql_mode"] or "empty"))
     if app:

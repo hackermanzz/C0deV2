@@ -21,7 +21,7 @@ from codevisor.analysis.review_assistance import build_candidates, build_model_p
 from codevisor.analysis.review_model import build_review_model
 from codevisor.pipeline.revision_store import RevisionError, RevisionStore
 from codevisor.analysis.variable_references import ReferenceBuilder
-from codevisor.analysis.vuln_scan import count_findings, run_scan
+from codevisor.analysis.vuln_scan import count_findings, package_note, run_scan
 from codevisor.review.validator_protocol import read_validators, usable_reviews
 
 
@@ -164,19 +164,20 @@ def write_review_leads(folder, source_folder, instructions, control_flow, review
     return leads, references
 
 
-def _compile_skipped_limitation(source_folder):
-    """Say which files PHP could not compile, from the revision's analysis.json."""
+def _upload_limitations(source_folder):
+    """Say which files the upload left out, from the revision's analysis.json."""
     try:
         with (Path(source_folder) / "analysis.json").open(encoding="utf-8") as stream:
             manifest = json.load(stream)
     except (OSError, ValueError):
-        return None
+        return []
+    notes = [package_note(folder) for folder in manifest.get("packages", ())]
     total = manifest.get("compile_skipped_total", 0)
     if not total:
-        return None
+        return notes
     names = ", ".join(entry["path"] for entry in manifest["compile_skipped"][:3])
-    return (f"{total} PHP file(s) could not be compiled by PHP 8.2 and were left out of the analysis: {names}"
-            + (", ..." if total > 3 else ""))
+    return [*notes, f"{total} PHP file(s) could not be compiled by PHP 8.2 and were left out of the analysis: {names}"
+            + (", ..." if total > 3 else "")]
 
 
 def write_findings(folder, source_folder, instructions, skipped=0):
@@ -206,8 +207,7 @@ def write_findings(folder, source_folder, instructions, skipped=0):
                   "entry_summary": {}, "counts": count_findings([]), "diagnostics": [],
                   "limitations": ["The vulnerability scan failed for this revision. Run review for this revision to retry."],
                   "truncated": False, "elapsed_ms": 0, "sources": {}, "skipped_files": skipped}
-    if note := _compile_skipped_limitation(source_folder):
-        report["limitations"].append(note)
+    report["limitations"].extend(_upload_limitations(source_folder))
     with (Path(folder) / FINDINGS_NAME).open("w", encoding="utf-8") as stream:
         json.dump(report, stream, separators=(",", ":"))
     return report

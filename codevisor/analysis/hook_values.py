@@ -805,6 +805,10 @@ class Evaluator:
             raise Unknown
         return self._property(cls, f.text(name_node).lstrip("$"), True, depth)
 
+    def _constructor_sets(self, entry, name: str):
+        """The value that the constructor always gives to a property. Hooks can register earlier: not read here."""
+        return None
+
     def _property(self, cls: str, name: str, static: bool, depth) -> tuple:
         def compute():
             groups = []
@@ -825,7 +829,7 @@ class Evaluator:
                                 continue
                             declared = True
                             default = element.child_by_field_name("default_value")
-                            if default is not None:
+                            if default is not None and not self._constructor_sets((cf, cnode, None), name):
                                 groups.append(self.eval(cf, default, Frame(late_static=owner), None, depth + 1))
                 stack = list(body.named_children)
                 while stack:

@@ -398,9 +398,12 @@ def _one_page(run, pages, finding, upload, socket_path):
     """Test one finding in a page of a standalone application. The request comes from the finding and the code."""
     from codevisor.sandbox.confirm_standalone import site_target
 
-    def url_for(path):
+    def served(path):
         target = site_target(_archive_path(path), pages["plan"]) or ""
         return target[len("html/"):] if target.startswith("html/") else None
+
+    def url_for(path):
+        return served(path) or pages["requests"].routed_url(path, served)
 
     ident, started, spec = finding["id"], time.monotonic(), None
     _end_previous(run, ident, socket_path)
@@ -408,6 +411,8 @@ def _one_page(run, pages, finding, upload, socket_path):
     if reason is None:
         page, spec, reason = pages["requests"].build(finding, url_for)
     if reason is None:
+        if served(page["path"]) is None:
+            page["route"] = url_for(page["path"])
         page["path"] = _archive_path(page["path"])
         request = {"run_id": uuid.uuid4().hex, "revision": run.folder.name, "archive": upload["file"],
                    "archive_sha256": upload["sha256"], "finding": finding_digest(finding, page), "spec": spec,

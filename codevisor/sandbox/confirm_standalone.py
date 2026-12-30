@@ -76,6 +76,9 @@ def site_files(members, app):
     if not any(name.startswith(prefix) and site_target(name, app) and data is not None
                for name, data in members.items()):
         raise SandboxError("The web root has no file in the upload", reason="unusable_archive")
+    copy = app.get("config_copy")
+    if copy and copy["to"] not in members and members.get(copy["from"]) is not None:
+        members = {**members, copy["to"]: members[copy["from"]]}
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as archive:
         for name in sorted(members):

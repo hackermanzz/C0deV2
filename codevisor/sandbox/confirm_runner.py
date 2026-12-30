@@ -48,6 +48,8 @@ HIGHLIGHT_JS = (
     "m.appendChild(n)});var f=document.querySelector('mark,'+t.map(function(x){return 'cvm-'+x.slice(3)})"
     ".join(','));if(f){f.scrollIntoView({block:'center'})}});")
 
+NO_DIALOGS = "window.alert=window.confirm=window.prompt=window.print=function(){};"
+
 _hit_lock = threading.Lock()
 
 
@@ -152,7 +154,8 @@ def annotate(html, markers):
     """The page as the harness received it, with a <base> so its styles and images load from the sandbox and
     each marker highlighted. Only this rendered copy changes; the recorded response stays as it was."""
     tokens = [token for token in markers if MARKER_TOKEN.fullmatch(token)]
-    head = '<base href="http://%s/">' % TARGET_HOST
+    # A dialog waits for a click that never comes, so the screenshot would only time out.
+    head = '<base href="http://%s/"><script>%s</script>' % (TARGET_HOST, NO_DIALOGS)
     if tokens:
         tags = ",".join("cvm-" + token[3:] for token in tokens)
         head += ("<style>%s{display:inline-block;min-width:16px;min-height:16px;background:#ffeb3b;"

@@ -71,6 +71,28 @@ class RequestTests(Base):
         self.assertEqual(self.fields(CON + "if (isset($_POST['q'])) { " + code[len(CON):] + " }"),
                          ("POST", {("body", "q"): M}))
 
+    def test_field_that_is_empty_when_it_is_not_sent(self):
+        sink = "if ($a == 'edit') { " + SELECT + " }"
+        for first in ("if (isset($_GET['a'])) { $a = $_GET['a']; }", "if (!empty($_GET['a'])) { $a = $_GET['a']; }",
+                      "$a = $_GET['a'] ?? '';", "$a = isset($_GET['a']) ? $_GET['a'] : '';"):
+            self.assertEqual(self.fields(CON + first + sink), ("GET", {("query", "q"): M, ("query", "a"): "edit"}), first)
+        self.assertEqual(self.fields(CON + "if (($_GET['a'] ?? '') == 'edit') { " + SELECT + " }")[1][("query", "a")], "edit")
+        for first in ("if (isset($_GET['b'])) { $a = $_GET['a']; }", "$a = 'x'; if (isset($_GET['a'])) { $a = $_GET['a']; }",
+                      "$a = $_GET['a'] ?? 'edit';"):
+            self.assertNotIn(("query", "a"), self.fields(CON + first + sink)[1], first)
+
+    def test_page_that_a_front_controller_includes(self):
+        index = ("$path = trim(parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH), '/');\n"
+                 "$file = \"../pages/{$path}.php\";\ninclude($file);")
+        requests = PageRequests({"www/index.php": ("<?php " + index).encode(), "pages/a/b.php": b"<?php echo 1;",
+                                 "lib/c.php": b"<?php echo 1;"})
+        served = lambda path: path[len("www/"):] if path.startswith("www/") else None
+        self.assertEqual(requests.routed_url("pages/a/b.php", served), "a/b")
+        self.assertIsNone(requests.routed_url("lib/c.php", served))
+        fixed = PageRequests({"www/index.php": b"<?php $u = $_SERVER['REQUEST_URI']; $p = 'x'; include \"../pages/{$p}.php\";",
+                              "pages/a.php": b"<?php echo 1;"})
+        self.assertIsNone(fixed.routed_url("pages/a.php", served))
+
     def test_c1_post_page_keeps_a_query_field(self):
         code = CON + "if (isset($_POST['go'])) { " + SELECT + " }"
         self.assertEqual(self.fields(code), ("POST", {("query", "q"): M, ("body", "go"): "1"}))

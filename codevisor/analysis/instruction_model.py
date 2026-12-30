@@ -244,10 +244,6 @@ def _scope_match(
 
 
 def _analyze_source(path: str, source: bytes, listing: str) -> SourceAnalysis:
-    try:
-        source.decode("utf-8")
-    except UnicodeDecodeError:
-        raise InstructionModelError(f"Unsupported PHP source for {path}: expected UTF-8 bytes.") from None
     vld_scopes = _vld_scopes(source, listing, path)
     symbols = inspect_source(source)
     diagnostics: list[Diagnostic] = []

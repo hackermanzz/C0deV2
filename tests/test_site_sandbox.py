@@ -271,6 +271,13 @@ class PlanTests(Case):
         self.assertIn(fragment, " ".join(problems))
         self.assertNotIn(SECRET, " ".join(problems))
 
+    def test_php_minimum_and_sample_configuration(self):
+        copied = {"from": "c-sample.php", "to": "c.php"}
+        plan, _ = self.plan(app={"php_minimum": "8.4", "config_copy": copied})
+        self.assertEqual((plan["php"], plan["php_source"], plan["config_copy"]), ("8.4", "composer", copied))
+        self.assertEqual(self.plan("8.1", app={"php_minimum": "8.4"})[0]["php_source"], "operator")
+        self.assertNotIn("config_copy", self.plan()[0])
+
     def test_resolved_plan(self):
         plan, problems = self.plan()
         self.assertEqual(problems, [])
