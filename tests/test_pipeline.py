@@ -144,6 +144,21 @@ class WorkerPipelineTests(unittest.TestCase):
                 bundle.writestr(name, text)
         return archive
 
+    def test_composer_packages_are_left_out_for_an_application_only(self):
+        packages = {"vendor/autoload.php": "<?php return 1;", "vendor/composer/autoload_real.php": "<?php class Loader {}",
+                    "vendor/a/b.php": "<?php function package_code() { return 1; }"}
+        plugin = {"p/p.php": "<?php\n/*\nPlugin Name: P\n*/\nadd_action('init', 'f'); function f() {}",
+                  **{"p/" + path: text for path, text in packages.items()}}
+        application = {"app/index.php": "<?php $c = mysqli_connect('localhost', 'u', 'p', 'd'); echo $_GET['a'];",
+                       **{"app/" + path: text for path, text in packages.items()}}
+        for name, members, folders, left in (("app", application, ["source/app/vendor/"], 1), ("plugin", plugin, [], 4)):
+            project = self.make_zip(name, members).parent
+            backend.extract_files(str(project / "plugin.zip"))
+            manifest = json.loads((project / "analysis.json").read_text(encoding="utf-8"))
+            self.assertEqual((manifest["packages"], len(manifest["sources"])), (folders, left), name)
+            notes = json.loads((project / ".findings.json").read_text(encoding="utf-8"))["limitations"]
+            self.assertEqual("The Composer packages in source/app/vendor/ were not analysed." in notes, name == "app")
+
     def test_php5_only_file_is_left_out_and_reported(self):
         archive = self.make_zip("legacy", {
             "plugin/ok.php": PHP_SOURCE,

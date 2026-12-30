@@ -32,18 +32,27 @@ CLASS_LABELS = {"missing_authorization": "Missing authorization", "csrf": "Missi
 MAX_DIAGNOSTICS = 300
 
 
+def package_folders(paths):
+    """The folders of Composer packages. Composer writes ``autoload.php`` and ``composer/autoload_real.php`` there."""
+    paths = set(paths)
+    folders = {path.removesuffix("composer/autoload_real.php") for path in paths
+               if path.endswith("/composer/autoload_real.php")}
+    return sorted(folder for folder in folders if folder + "autoload.php" in paths)
+
+
+def package_note(folder):
+    return f"The Composer packages in {folder} were not analysed."
+
+
 def without_packages(sources):
     """(the application's own sources, the limitations for the parts that were left out).
 
     The parts are the folders of Composer packages and large files that hold only data. Composer writes ``autoload.php`` and ``composer/autoload_real.php`` into the folder of the packages.
     """
-    paths = {path for path, _ in sources}
-    folders = sorted(path.removesuffix("composer/autoload_real.php") for path in paths
-                     if path.endswith("/composer/autoload_real.php")
-                     and path.removesuffix("composer/autoload_real.php") + "autoload.php" in paths)
+    folders = package_folders(path for path, _ in sources)
     kept = [item for item in sources if not item[0].startswith(tuple(folders))]
     active = [item for item in kept if len(item[1]) < DATA_FILE_BYTES or ACTIVE_CODE.search(item[1])]
-    notes = [f"The Composer packages in {folder} were not analysed." for folder in folders]
+    notes = [package_note(folder) for folder in folders]
     if len(active) < len(kept):
         notes.append(f"{len(kept) - len(active)} large file(s) that hold only data were not analysed.")
     return active, notes

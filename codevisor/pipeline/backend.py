@@ -22,7 +22,8 @@ from codevisor.review.validator_review import enqueue_validator_review
 from codevisor.analysis.review_model import build_review_model
 from codevisor.pipeline.rendering import GRAPH_LIBRARY, V_LIBRARY, aggregate_fits, aggregate_limit_marker, graph_ext
 from codevisor.pipeline.revision_store import RevisionError, RevisionInputError, RevisionStore, publish_owner
-from codevisor.sandbox.site_sandbox import record_project
+from codevisor.analysis.vuln_scan import package_folders
+from codevisor.sandbox.site_sandbox import effective_type, record_project
 
 
 def resubmit_file(file, upload_folder=None, owner=None, revision_id=None, review_provider="local", render_mode="classic",
@@ -681,6 +682,16 @@ def extract_files(file_handle, *, review_provider="local"):
     if not files:
         raise ValueError("Upload contains no supported PHP sources")
 
+    # The project type is known before the models are built: they are large, and the scan of a standalone application
+    # does not use its Composer packages.
+    _record_upload(file_handle)
+    record = record_project(destination_folder, file_handle)
+    packages = []
+    if record is not None and effective_type(record) == "standalone":
+        relative = {Path(os.path.relpath(source, destination_folder)).as_posix(): source for source in files}
+        packages = package_folders(relative)
+        files = [source for path, source in relative.items() if not path.startswith(tuple(packages))]
+
     source_files = {}
     compile_skipped = []  # files PHP cannot compile (often legacy vendor code); left out, not fatal
     compile_skipped_total = 0
@@ -759,7 +770,7 @@ def extract_files(file_handle, *, review_provider="local"):
         f.write(json.dumps(function_file_map))
     with open(os.path.join(destination_folder, "analysis.json"), "w") as output:
         json.dump({"schema": 1, "sources": sources, "compile_skipped": compile_skipped,
-                   "compile_skipped_total": compile_skipped_total}, output, indent=2)
+                   "compile_skipped_total": compile_skipped_total, "packages": packages}, output, indent=2)
     with open(os.path.join(destination_folder, "instructions.json"), "w", encoding="utf-8") as output:
         json.dump(model, output, separators=(",", ":"))
     with open(os.path.join(destination_folder, "control_flow.json"), "w", encoding="utf-8") as output:
@@ -767,9 +778,6 @@ def extract_files(file_handle, *, review_provider="local"):
     review = build_review_model(model, control_flow)
     with open(os.path.join(destination_folder, "review.json"), "w", encoding="utf-8") as output:
         json.dump(review, output, separators=(",", ":"))
-    # Before the scan, which reads the project type and the SQL file of the upload.
-    _record_upload(file_handle)
-    record_project(destination_folder, file_handle)
     write_explorer_artifacts(destination_folder, model, control_flow, review, review_provider)
     return destination_folder
 

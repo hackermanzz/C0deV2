@@ -514,10 +514,7 @@ def decode_source_span(source, span):
     start, end = span["start_byte"], span["end_byte"]
     if type(start) is not int or type(end) is not int or not 0 <= start <= end <= len(source):
         abort(409, description="The saved byte range is unavailable for this source file.")
-    try:
-        return source[start:end].decode("utf-8")
-    except UnicodeDecodeError:
-        abort(409, description="The saved byte range cannot be displayed as UTF-8.")
+    return source[start:end].decode("utf-8", "replace")
 
 
 def verified_source_excerpt(folder, model, path, span):

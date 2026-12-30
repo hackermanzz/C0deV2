@@ -158,6 +158,15 @@ class ExposureTests(unittest.TestCase):
             self.assertEqual([f["reachability"]["exposure"] for f in found], ["unknown"])
         self.open("include 'config.php';\ndefined('DB') || exit;\n" + SINK, config="define('DB', 1);")
 
+    def test_shared_function_that_sends_every_statement(self):
+        shared = "function run($sql) { global $con; return mysqli_query($con, $sql); }"
+        call = "run(\"SELECT a FROM t WHERE b='\" . $_GET['q'] . \"'\");"
+        found = run_scan(members("include 'h.php';\n$x = $_GET['x'];\n" + GUARD + call, h=shared,
+                                 other="include 'h.php';\n" + call))["findings"]
+        self.assertEqual({f["source"]["path"]: f["reachability"]["exposure"] for f in found},
+                         {"app/page.php": "authenticated", "app/other.php": "unauthenticated"})
+        self.assertEqual({len(f["reachability"]["entries"]) for f in found}, {1})
+
     def test_helper_that_reads_the_request_for_every_page(self):
         helper = "function arg($k) { return $_GET[$k]; }"
         sink = "mysqli_query($con, \"SELECT a FROM t WHERE b='\" . arg('q') . \"'\");"

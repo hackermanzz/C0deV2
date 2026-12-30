@@ -1104,6 +1104,7 @@ def discover_entry_points(sources: list[tuple[str, bytes]], outputs=()) -> dict:
             "registration": {"path": path, "span": registration},
             "handler": handler, "guards": _collect_guards(project, reach), "reach": reach_items,
             "assumed_reach": project.assumed_reach(unit) if unit is not None else [],
+            "functions": [decl.span for decl in f.decls[1:]] if f.valid else [],
             **({"session_spans": session} if session else {}),
             **({"login_gate": {"text": gate[1], "spans": gated}} if gate else {}),
         }
@@ -1661,6 +1662,15 @@ def _entries_for_scope(index: list[dict], scope: dict | None, source: dict | Non
     """
     if not scope or not scope.get("span") or not scope.get("path"):
         return [], {}
+    # The open code of a page reads the source: only this page starts the flow. The sink can be in a function that
+    # each page calls, for example the one that sends all SQL statements.
+    page = next((entry for entry in index if source and source.get("span") and entry["kind"] == "script"
+                 and reach == "reach" and _page_of(entry) == source.get("path")
+                 and not any(_contains(span, source["span"]) for span in entry.get("functions", ()))), None)
+    if page:
+        hops = [item for item in page["reach"] if item["path"] == scope["path"] and (
+            scope.get("kind") == "file" if item.get("main_only") else _contains(item["span"], scope["span"]))]
+        return [page], {page["id"]: min(hops, key=lambda item: item["hops"], default={"hops": 0})}
     # Entries that reach the sink decide. The function that reads the source can be a helper that every page calls.
     matched, nearest = _match_entries(index, scope, None, reach)
     if matched or scope.get("kind") == "file" or not source:
@@ -1691,10 +1701,18 @@ def _match_entries(index: list[dict], scope: dict, source: dict | None, reach: s
     return matched, nearest
 
 
-def _for_sink(entry: dict, sink: dict | None) -> dict:
+def _page_of(entry: dict) -> str | None:
+    """The file whose open code the entry runs."""
+    return next((item["path"] for item in entry.get("reach", ()) if item.get("main_only") and not item["hops"]), None)
+
+
+def _for_sink(entry: dict, sink: dict | None, source: dict | None = None) -> dict:
     """The entry as it is for this sink: a page needs a login when the sink runs only with a session."""
     def inside(spans):
-        return any(item["path"] == sink["path"] and _contains(item["span"], sink["span"]) for item in spans if sink)
+        # A source in the open code of this page: the flow runs only after the page read it.
+        return any(item["path"] == place["path"] and _contains(item["span"], place["span"])
+                   for place in (sink, source if source and source.get("path") == _page_of(entry) else None)
+                   if place and place.get("span") for item in spans)
 
     if inside(entry.get("session_spans", ())):
         return {**entry, "unauthenticated": False, "guards": {**entry["guards"], "logged_in": [True]}}
@@ -1709,7 +1727,7 @@ def _reach(index: list[dict], scope: dict | None, sink: dict | None, source: dic
     assumed = not matched
     if assumed:
         matched, nearest = _entries_for_scope(index, scope, source, "assumed_reach")
-    matched = [_for_sink(entry, sink) for entry in matched]
+    matched = [_for_sink(entry, sink, source) for entry in matched]
     reachability = _reachability(matched, {ident: item["hops"] for ident, item in nearest.items()}, assumed)
     if not (assumed and matched):
         gate = next((item["likely_gate"] for item in reachability["entries"] if "likely_gate" in item), None)

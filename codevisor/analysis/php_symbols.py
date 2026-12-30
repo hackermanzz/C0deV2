@@ -84,7 +84,7 @@ def _span(node: Node, end: Node | None = None) -> Span:
 
 
 def _text(source: bytes, node: Node) -> str:
-    return source[node.start_byte:node.end_byte].decode("utf-8")
+    return source[node.start_byte:node.end_byte].decode("utf-8", "replace")
 
 
 def php_fold(name: str) -> str:
@@ -149,7 +149,7 @@ def _call(source: bytes, node: Node, context: Context) -> CallSite:
     if _first_class_callable(node):
         limitation = "First-class callable references require tracking the resulting callable value."
 
-    spelling = source[first.start_byte:last.end_byte].decode("utf-8")
+    spelling = source[first.start_byte:last.end_byte].decode("utf-8", "replace")
     imports = context.import_context
     raw_first = _text(source, first)
     if raw_first.startswith("\\") or php_fold(raw_first).startswith("namespace\\"):
@@ -172,7 +172,7 @@ def _root_contexts(root: Node) -> list[tuple[Node, Context]]:
         pending.append((child, context))
         if child.type == "namespace_definition" and child.child_by_field_name("body") is None:
             name = child.child_by_field_name("name")
-            context = Context(name.text.decode("utf-8") if name is not None else "", child.start_byte)
+            context = Context(name.text.decode("utf-8", "replace") if name is not None else "", child.start_byte)
     return pending
 
 
