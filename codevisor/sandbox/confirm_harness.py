@@ -8,6 +8,7 @@ payload on stdin and the PHP below is constant.
 
 import base64
 import email.utils
+import html.parser
 import itertools
 import json
 import os
@@ -20,7 +21,7 @@ import subprocess
 
 from codevisor.sandbox import confirm_oracles
 from codevisor.sandbox import confirm_protocol
-from codevisor.sandbox.poc_script import hidden_fields
+from codevisor.sandbox.poc_script import find_token, hidden_fields, input_fields
 from codevisor.sandbox.schema_check import tokens_of
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -127,7 +128,33 @@ echo "@@CVM@@" . json_encode(array('v' => $v));
 """
 
 
-SCRIPT_NAMES = {"fixtures": PHP_FIXTURES, "sessions": PHP_SESSIONS, "observe": PHP_OBSERVE, "scratch": PHP_SCRATCH}
+# The shortcode tags whose callback is defined below wp-content/plugins.
+PHP_SHORTCODES = r"""
+global $shortcode_tags;
+$root = realpath(WP_PLUGIN_DIR) . DIRECTORY_SEPARATOR;
+$tags = array();
+foreach ((array) $shortcode_tags as $tag => $call) {
+    try {
+        if (is_string($call) && strpos($call, '::') !== false) { $call = explode('::', $call, 2); }
+        if (is_array($call)) { $code = new ReflectionMethod($call[0], $call[1]); }
+        elseif (is_object($call) && !($call instanceof Closure)) { $code = new ReflectionMethod($call, '__invoke'); }
+        else { $code = new ReflectionFunction($call); }
+    } catch (Throwable $error) { continue; }
+    if (strpos((string) realpath((string) $code->getFileName()), $root) === 0) { $tags[] = (string) $tag; }
+}
+echo "@@CVM@@" . json_encode($tags);
+"""
+
+
+SCRIPT_NAMES = {"fixtures": PHP_FIXTURES, "sessions": PHP_SESSIONS, "observe": PHP_OBSERVE, "scratch": PHP_SCRATCH,
+                "shortcodes": PHP_SHORTCODES}
+
+# The search for a page that shows the nonce of a confirmed test, for the proof of concept (find_page_token).
+TOKEN_CHECKS = ("html_marker", "redirect", "file_read", "differential_content")
+MAX_TOKEN_REQUESTS = 25
+MAX_ADMIN_LINKS = 12  # leaves requests for the shortcode pages
+MAX_SHORTCODE_PAGES = 10
+MAX_TOKEN_PATH = 300
 
 
 class HarnessFailure(Exception):
@@ -268,6 +295,57 @@ def _describe(response, marker):
                                                   "present" if marker[3:] in body else "absent")  # also in MARKER_TAG
 
 
+class _Links(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a" and dict(attrs).get("href"):
+            self.links.append(dict(attrs)["href"])
+
+
+def admin_links(page, base_url):
+    """The pages below wp-admin/ that `page` links to, plugin pages (page=) first. A link that can change something,
+    with an action or a nonce parameter, is left out. Paths have no leading slash."""
+    reader = _Links()
+    try:
+        reader.feed(page)
+    except (AssertionError, ValueError):
+        pass
+    found = []
+    for link in reader.links:
+        try:
+            url = urllib.parse.urlsplit(urllib.parse.urljoin(base_url + "/wp-admin/", link.strip()))
+        except ValueError:
+            continue
+        names = [name.lower() for name, _ in urllib.parse.parse_qsl(url.query, keep_blank_values=True)]
+        if url.netloc != urllib.parse.urlsplit(base_url).netloc or not url.path.startswith("/wp-admin/") \
+                or ".." in url.path or "//" in url.path or url.path.endswith("wp-login.php") \
+                or any("action" in name or "nonce" in name for name in names):
+            continue
+        found.append((url.path[1:] + ("?" + url.query if url.query else ""), "page" in names))
+    return list(dict.fromkeys(path for path, _ in sorted(found, key=lambda item: not item[1])))
+
+
+def token_source(page, path, nonce):
+    """How a PoC can read `nonce` from the page: {path, kind, name, object}, or None. The nonce must be what
+    poc_script.find_token reads with it."""
+    forms = [("field", name, None) for name, value in input_fields(page) if value == nonce]
+    forms += [("query", match[1], None) for match in re.finditer(
+        r"(?:[?&]|&amp;|&#0?38;)([A-Za-z0-9_\[\].-]{1,64})=%s(?![A-Za-z0-9_])" % nonce, page)]
+    for match in re.finditer(r"""(?<![A-Za-z0-9_$\[\].-])([A-Za-z0-9_\[\].-]{1,64})["']?\s*[:=]\s*["']?%s(?![A-Za-z0-9_])"""
+                             % nonce, page):
+        owners = re.findall(r"(?<![A-Za-z0-9_$])(?:var\s+([A-Za-z_$][A-Za-z0-9_$]{0,63})\s*=|"
+                            r"([A-Za-z_$][A-Za-z0-9_$]{0,63})\s*=\s*\{)", page[:match.start()])
+        forms.append(("script", match[1], "".join(owners[-1]) if owners else None))
+    for kind, name, owner in forms:
+        source = {"path": path, "kind": kind, "name": name, "object": owner}
+        if confirm_protocol.PARAM_NAME.fullmatch(name) and find_token(page, source) == nonce:
+            return source
+    return None
+
+
 class Run:
     def __init__(self, sandbox, spec, finding, run_id):
         self.sandbox, self.spec, self.finding, self.run_id = sandbox, spec, finding, run_id
@@ -290,6 +368,7 @@ class Run:
         self.oracle_summary = None
         self.shots = []
         self.marker_fatal = None
+        self.page_token = None  # where a page shows the nonce of the request
 
     def eval(self, name, purpose, payload, shown=None):
         """Run one fixed harness script with its JSON payload and record both for the transcript."""
@@ -314,6 +393,8 @@ class Run:
             document["screenshots"] = [dict(item) for item in self.shots]
         if self.oracle_summary is not None:
             document["oracle"] = json.loads(json.dumps(self.oracle_summary, default=str))
+        if self.page_token:
+            document["page_token"] = dict(self.page_token)
         # The setup log (added by the helper) needs room too; response bodies shrink until the rest fits.
         limit = confirm_protocol.TRANSCRIPT_LIMIT - 64 * 1024
         shown = document
@@ -623,7 +704,81 @@ class Run:
         # After the decision, so nothing captured here can change it.
         self.capture_responses(obs)
         self.capture_pages("after")
+        if decision[0] == "confirmed" and spec["nonce"] and kind in TOKEN_CHECKS:
+            self.find_page_token()
         return decision
+
+    # --- page token ----------------------------------------------------------------------
+    # For the proof of concept: which page shows the nonce that the request needs. It runs after the decision.
+
+    def find_page_token(self):
+        role = self.spec["role"]
+        nonce = self.sessions[role]["nonces"].get(self.spec["nonce"]["action"])
+        if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{10}", nonce):
+            return
+        try:
+            self.page_token = self.search_page_token(role, nonce)
+        except Exception as error:  # a failure costs the page token, never the result
+            self.observe("Page token", "Not found: the search failed (%s)." % type(error).__name__)
+            return
+        self.observe("Page token", "Found at /%s" % self.page_token["path"] if self.page_token else "Not found.")
+
+    def search_page_token(self, role, nonce):
+        """The source of the first page, fetched as `role`, that shows the nonce. A session has one nonce for an
+        action, so an exact match proves the page. Same keys as token_source, plus the shortcode of the page."""
+        fetched = set()
+
+        def fetch(paths):
+            """GET the new paths, within the limit. Returns [(path, body)]."""
+            batch = [path for path in dict.fromkeys(paths) if path not in fetched and len(path) <= MAX_TOKEN_PATH
+                     and nonce not in path][:MAX_TOKEN_REQUESTS - len(fetched)]
+            if not batch:
+                return []
+            fetched.update(batch)
+            requests = []
+            for path in batch:
+                parts = urllib.parse.urlsplit("/" + path)
+                query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+                requests.append(_request("page-token", "GET", parts.path, query, None, None, {}, self.sessions[role]))
+            return [(path, str(response.get("body") or ""))
+                    for path, response in zip(batch, self.sandbox.http(requests)) if not response.get("error")]
+
+        def search(pages, shortcodes):
+            for path, body in pages:
+                source = token_source(body, path, nonce)
+                if source:
+                    return dict(source, shortcode=shortcodes.get(path))
+            return None
+
+        shortcodes = {}
+        paths = [""] + [str(row["path"]).lstrip("/") for row in self.fixture_rows if row.get("path")]
+        if self.shortcode_post and self.shortcode_post[1]:
+            own = str(self.shortcode_post[1]).lstrip("/")
+            paths.append(own)
+            shortcodes[own] = self.spec["shortcode"]
+        source = search(fetch(paths), shortcodes)
+        if source is None and role != "anonymous":
+            admin = fetch(["wp-admin/"])
+            source = search(admin, {})
+            if source is None and admin:
+                links = admin_links(admin[0][1], getattr(self.sandbox, "base_url", "http://wp"))
+                source = search(fetch([path for path in links if path not in fetched][:MAX_ADMIN_LINKS]), {})
+        return source or search(*self.shortcode_pages(fetch, MAX_TOKEN_REQUESTS - len(fetched)))
+
+    def shortcode_pages(self, fetch, room):
+        """One new published post for each shortcode of the plugin. Returns ([(path, body)], {path: tag})."""
+        tags = self.eval("shortcodes", "List the shortcodes of the plugin", {}) if room > 0 else []
+        tags = [tag for tag in tags if isinstance(tag, str) and confirm_protocol.SHORTCODE.fullmatch(tag)]
+        tags = tags[:min(room, MAX_SHORTCODE_PAGES)]
+        if not tags:
+            return [], {}
+        items = [{"kind": "create_post", "name": None, "key": None, "status": "publish", "value_type": "string",
+                  "value": "[%s]" % tag} for tag in tags]
+        author = int((getattr(self.sandbox, "users", None) or {}).get("administrator") or 0)
+        rows = self.eval("fixtures", "Publish a page for each shortcode of the plugin",
+                         {"fixtures": items, "author": author})
+        shortcodes = {str(row["path"]).lstrip("/"): tag for tag, row in zip(tags, rows) if row.get("path")}
+        return fetch(list(shortcodes)), shortcodes
 
     def collect_logs(self):
         for name, path in (("logs/probe.log", PROBE_LOG), ("logs/php-errors.log", PHP_ERROR_LOG)):

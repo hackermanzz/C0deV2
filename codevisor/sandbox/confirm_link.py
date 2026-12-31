@@ -2,7 +2,7 @@
 
 The sandbox service owns the socket on a volume that only it and the broker mount. Each connection carries one
 JSON line: "status", {"kind": "run", "request": ...}, {"kind": "start", "request": ...} (start a standalone
-application), {"kind": "poc", "request": ...} (run the PoC of a plan in a kept sandbox), {"kind": "close", "run_id":
+application), {"kind": "poc", "request": ...} (run a PoC, generated or edited by the operator, in a kept sandbox), {"kind": "close", "run_id":
 ...}, {"kind": "query_log", "run_id": ..., "search": ...} or {"kind": "state", "run_id": ...} (do the containers of a
 kept sandbox run), and one JSON line back.
 """
@@ -16,7 +16,7 @@ from socketserver import StreamRequestHandler, ThreadingUnixStreamServer
 from codevisor.sandbox.confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_MAX_RESPONSE, QUERY_SEARCH_LIMIT, RUN_ID,
                                                 START_MAX_REQUEST, validate_result,
                               validate_run_request, validate_start_request, validate_start_result)
-from codevisor.sandbox.poc_plan import validate_poc_request, validate_poc_result
+from codevisor.sandbox.poc_plan import POC_MAX_REQUEST, validate_poc_request, validate_poc_result
 
 ADDRESS = "/run/codevisor-confirm/confirm.sock"
 ENVELOPE = 4096
@@ -50,8 +50,10 @@ class LinkHandler(StreamRequestHandler):
         try:
             request = read_message(self.rfile, START_MAX_REQUEST + ENVELOPE)
             # Only a start and a run can carry the application's SQL statements. Their validation limits the size.
-            if not (isinstance(request, dict) and request.get("kind") in ("start", "run")) \
-                    and len(json.dumps(request, separators=(",", ":"))) > CONFIRM_MAX_REQUEST + ENVELOPE:
+            # Only a PoC run can carry the operator's script.
+            kind = request.get("kind") if isinstance(request, dict) else None
+            limit = POC_MAX_REQUEST if kind == "poc" else CONFIRM_MAX_REQUEST
+            if kind not in ("start", "run") and len(json.dumps(request, separators=(",", ":"))) > limit + ENVELOPE:
                 raise ValueError("The request is too large")
             server = self.server
             result = None

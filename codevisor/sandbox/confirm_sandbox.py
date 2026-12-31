@@ -10,8 +10,8 @@ relay container joins the internal network and publishes one port on 127.0.0.1 t
 WordPress itself stays on the internal network. Kept sandboxes survive the sweep until `close_kept`. A run counts as
 kept only once its relay container exists, so the sweep removes a run that stopped before that.
 
-`run_script` runs a PoC script in one more container on the internal network of a kept sandbox. That container has
-the run's label but not the keep label, and it is removed after each run.
+`run_script` runs a PoC script, generated or edited by the operator, in one more container on the internal network of
+a kept sandbox. That container has the run's label but not the keep label, and it is removed after each run.
 """
 
 import ipaddress
@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import subprocess
+import threading
 import time
 
 from codevisor.sandbox.poc_plan import POC_TIMEOUT
@@ -34,6 +35,7 @@ BASE_URL = "http://wp"
 DB_LOG = "/var/log/cvm/general.log"
 ROLES = ("subscriber", "contributor", "author", "editor", "administrator")
 MAX_OUTPUT = 8 * 1024 * 1024
+SCRIPT_OUTPUT = 256 * 1024  # bytes of each output stream of a script that are kept: the last ones
 MAX_LOG_LINES = 400
 # Minimum capabilities found empirically (wordpress 6.8/php8.3-apache and mariadb:11.4 on Docker Desktop 29,
 # each capability removed in turn from the working set): the WordPress entrypoint runs as root, copies core into
@@ -203,6 +205,43 @@ def hardening(caps, memory, cpus, pids):
     return args
 
 
+def _run_docker_tail(args, input, timeout):
+    """`run_docker` for a script that can print without end: only the end of each stream stays in memory."""
+    process = subprocess.Popen(["docker", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out, err = bytearray(), bytearray()
+
+    def read(stream, tail):
+        for chunk in iter(lambda: stream.read1(65536), b""):
+            tail += chunk
+            del tail[:-SCRIPT_OUTPUT]
+        stream.close()
+
+    def write():
+        try:
+            with process.stdin as stream:
+                stream.write(input)
+        except OSError:
+            pass  # docker ended before it read the script; its exit code and stderr say why.
+
+    threads = [threading.Thread(target=target, args=values, daemon=True) for target, values in
+               ((read, (process.stdout, out)), (read, (process.stderr, err)), (write, ()))]
+    for thread in threads:
+        thread.start()
+    try:
+        process.wait(timeout)
+    except BaseException as error:
+        process.kill()
+        process.wait()
+        if not isinstance(error, subprocess.TimeoutExpired):
+            raise
+        for thread in threads:
+            thread.join(5)
+        raise subprocess.TimeoutExpired("docker", timeout, bytes(out), bytes(err)) from None
+    for thread in threads:
+        thread.join(5)
+    return process.returncode, bytes(out), bytes(err)
+
+
 def run_script(run_id, script, args, password, runner=run_docker, timeout=POC_TIMEOUT):
     """Run the Python `script` (text) with `args` in a new container on a kept sandbox's internal network.
 
@@ -217,16 +256,18 @@ def run_script(run_id, script, args, password, runner=run_docker, timeout=POC_TI
     image = out.decode("utf-8", "replace").strip()
     if code != 0 or not image:
         raise SandboxError("The runner container of the sandbox is missing: %s" % _text(err))
+    # No container log: Docker would write all that the script prints to the host's disk.
     command = ["run", "--rm", "-i", "--name", name, "--label", "%s=%s" % (LABEL, run_id), "--network",
-               prefix + "net", *hardening((), "128m", "0.5", 64)]
+               prefix + "net", "--log-driver", "none", *hardening((), "128m", "0.5", 64)]
     if password is not None:
         command += ["-e", "POC_PASSWORD=" + password]
     # -u: the output that a script wrote before a timeout is not lost in a buffer.
     command += [image, "python", "-I", "-u", "-", *args]
     remove = ["rm", "-f", name]
+    execute = _run_docker_tail if runner is run_docker else runner  # A test passes its own runner.
     runner(remove, None, 60)  # A leftover of an interrupted run has the same name.
     try:
-        code, out, err = runner(command, script.encode(), timeout)
+        code, out, err = execute(command, script.encode(), timeout)
     except subprocess.TimeoutExpired as error:
         # Only the docker CLI stopped. The removal below stops the container.
         code, out, err = None, error.output or b"", error.stderr or b""

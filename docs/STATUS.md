@@ -1,5 +1,9 @@
 # Engineering status
 
+## 2026-12-31 · Nonces and a live script editor for proofs of concept
+
+A proof of concept can now read a WordPress nonce from a page of the target. **Open editor** in the finding panel opens the full script. The operator can edit it, run it in the kept sandbox and download it. A confirmation from an earlier version needs a new dynamic test before its proof of concept can use a nonce. [Design](ARCHITECTURE.md#downloadable-proof-of-concept) · [Tests](TESTING.md#nonces-and-the-script-editor)
+
 ## 2026-12-30 · Downloadable proof of concept, first version
 
 A confirmed finding whose effect is visible in the HTTP response now has a **Proof of concept** part in Studio. The owner can download one Python file, edit its values and run it in the kept sandbox. Not built yet: nonces from a page, saved login templates, response-based proof for SQL injection, and a free script editor. [Design](ARCHITECTURE.md#downloadable-proof-of-concept) · [Tests](TESTING.md#downloadable-proof-of-concept) · [Next steps](ROADMAP.md)

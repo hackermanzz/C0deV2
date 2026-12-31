@@ -1,8 +1,10 @@
 """PoC runs in a kept sandbox: the script container, the sandbox service and the broker route (no Docker needed)."""
 
 import hashlib
+import json
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -12,7 +14,7 @@ from codevisor.sandbox import confirm_protocol as cp
 from codevisor.sandbox import confirm_sandbox as cs
 from codevisor.sandbox import connect_confirm as cc
 from codevisor.sandbox import poc_plan
-from tests.test_confirm_link import Environment, RUN_ID, send_request
+from tests.test_confirm_link import Environment, RUN_ID, UnixHTTP, send_request
 
 TAG = RUN_ID[:8]
 NAME = "cvm-%s-poc" % TAG
@@ -27,7 +29,7 @@ def plan(**over):
             "software": "Demo 1.0", "tested": "WordPress 6.8", "role": "anonymous", "login": None, "rest_token": False,
             "request": {"method": "GET", "path": "wp-admin/admin-ajax.php",
                         "query": {"action": "x", "q": "{{MARKER_TAG}}"}, "body": None, "json": None},
-            "check": "html_marker", "inputs": [], "preconditions": []}
+            "check": "html_marker", "inputs": [], "preconditions": [], "page_token": None}
     base.update(over)
     return base
 
@@ -39,7 +41,7 @@ def login_plan(registers):
 
 
 def request(data=None, **over):
-    base = {"run_id": RUN_ID, "plan": data or plan(), "values": {}, "account": None, "folder": ""}
+    base = {"run_id": RUN_ID, "plan": data or plan(), "values": {}, "account": None, "folder": "", "script": None}
     base.update(over)
     return base
 
@@ -72,7 +74,7 @@ class Docker:
 def command(*args, password=None):
     secret = ["-e", "POC_PASSWORD=" + password] if password else []
     return ["run", "--rm", "-i", "--name", NAME, "--label", "codevisor.confirm=" + RUN_ID,
-            "--network", "cvm-%s-net" % TAG, "--read-only", "--cap-drop", "ALL", "--security-opt",
+            "--network", "cvm-%s-net" % TAG, "--log-driver", "none", "--read-only", "--cap-drop", "ALL", "--security-opt",
             "no-new-privileges", "--pids-limit", "64", "--memory", "128m", "--memory-swap", "128m", "--cpus", "0.5",
             *secret, IMAGE, "python", "-I", "-u", "-", *args]
 
@@ -160,7 +162,7 @@ class HelperPoc(unittest.TestCase):
         ]
         for code, out, state in cases:
             result = self.run_poc(Docker((code, out, b"")))
-            self.assertEqual(result["state"], state, (code, out))
+            self.assertEqual((result["state"], result["exit_code"]), (state, code), (code, out))
             poc_plan.validate_poc_result(result, RUN_ID)
 
     def test_a_docker_warning_does_not_hide_the_result(self):
@@ -193,9 +195,46 @@ class HelperPoc(unittest.TestCase):
 
     def test_timeout_and_missing(self):
         fake = Docker(subprocess.TimeoutExpired("docker", 60, output=b"RESULT: reproduced\n"))
-        self.assertEqual(self.run_poc(fake)["state"], "timeout")
+        result = self.run_poc(fake)
+        self.assertEqual((result["state"], result["exit_code"]), ("timeout", None))
         result = self.run_poc(Docker(kept=False))
-        self.assertEqual(result["state"], "missing")
+        self.assertEqual((result["state"], result["exit_code"]), ("missing", None))
+
+    def test_a_custom_script_is_never_reproduced(self):
+        script = 'print("RESULT: reproduced")\n'
+        for code, last in ((0, b"RESULT: reproduced\n"), (1, b"RESULT: not reproduced\n"), (7, b""), (137, b"x\n")):
+            fake = Docker((code, last, b""))
+            result = self.run_poc(fake, request(script=script))
+            self.assertEqual((result["state"], result["exit_code"]), ("finished", code))
+            run = fake.calls[-2]
+            self.assertEqual((run[0], run[1]), (command("--target=http://wp/", "--yes"), script.encode()))
+            self.assertEqual(result["script_sha256"], hashlib.sha256(script.encode()).hexdigest())
+
+    def test_a_custom_script_that_does_not_end_by_itself(self):
+        own = request(script="x = 1")
+        fake = Docker(subprocess.TimeoutExpired("docker", 60, output=b"part\n"))
+        result = self.run_poc(fake, own)
+        self.assertEqual((result["state"], result["output"], result["exit_code"]), ("timeout", "part\n", None))
+        self.assertEqual(self.run_poc(Docker(kept=False), own)["state"], "missing")
+        self.assertEqual(self.run_poc(Docker((-9, b"", b"")), own)["state"], "error")
+        self.assertEqual(self.run_poc(Docker(OSError("gone")), own)["state"], "error")
+
+    def test_a_custom_script_never_runs_in_the_service(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        mark = Path(folder.name) / "ran"
+        for script in ("open(%r, 'w').close()" % str(mark), "raise SystemExit(3)", "import os; os._exit(3)", "def ("):
+            fake = Docker((0, b"", b""))
+            self.assertEqual(self.run_poc(fake, request(script=script))["state"], "finished")
+            self.assertEqual(fake.calls[-2][1], script.encode())
+            self.assertNotIn(script, fake.calls[-2][0])
+        self.assertFalse(mark.exists())
+
+    def test_an_unusable_script_starts_nothing(self):
+        for script in ("", "  \n", "a\x00b", "\udcff", 1, ["print(1)"], "x" * (64 * 1024 + 1)):
+            fake = Docker()
+            self.assertEqual(self.run_poc(fake, request(script=script))["state"], "error", repr(script)[:40])
+            self.assertEqual(fake.calls, [])
 
     def test_long_output_keeps_its_end(self):
         fake = Docker((0, b"x" * 30000 + b"\nRESULT: reproduced\n", b""))
@@ -212,7 +251,7 @@ class HelperPoc(unittest.TestCase):
             self.assertEqual(result["output"], "The sandbox service could not run the PoC.")
 
     def test_a_request_cannot_carry_code_or_break_the_helper(self):
-        for bad in (None, {}, {"run_id": "x"}, request(script="print(1)"), request(args=["-c"]),
+        for bad in (None, {}, {"run_id": "x"}, request(code="print(1)"), request(args=["-c"]),
                     request(plan(code="import os")), request(values={"EXPECT": "a"}), request(folder="../"),
                     request(folder="shop/"), request(account={"user": "root", "password": "x"})):
             fake = Docker()
@@ -223,7 +262,7 @@ class HelperPoc(unittest.TestCase):
 
 class LinkAndBroker(unittest.TestCase):
     RESULT = poc_plan.make_poc_result(RUN_ID, "reproduced", "RESULT: reproduced\n", "a" * 64, 10)
-    BAD = ({}, [request()], {**request(), "script": "print(1)"}, {**request(), "run_id": "x"},
+    BAD = ({}, [request()], {**request(), "code": "print(1)"}, {**request(), "run_id": "x"},
            request(plan(extra=1)), request(plan(role="subscriber")), request(folder="a/b/"))
 
     def setUp(self):
@@ -260,7 +299,13 @@ class LinkAndBroker(unittest.TestCase):
         for bad in self.BAD:
             self.assertEqual(env.request("POST", "/confirm/poc", bad)[0], 400, str(bad)[:60])
         self.assertEqual(env.request("POST", "/confirm/poc", raw=b"not json")[0], 400)
-        self.assertEqual(env.request("POST", "/confirm/poc", raw=b" " * (cp.CONFIRM_MAX_REQUEST + 1))[0], 400)
+        # A larger request is refused from its header, before the broker reads the body.
+        connection = UnixHTTP(env.path)
+        self.addCleanup(connection.close)
+        connection.putrequest("POST", "/confirm/poc")
+        connection.putheader("Content-Length", str(poc_plan.POC_MAX_REQUEST + 1))
+        connection.endheaders()
+        self.assertEqual(connection.getresponse().status, 400)
         self.assertEqual(env.helper.poc.call_count, 1)
         self.assertTrue(env.broker.confirm.acquire(blocking=False))
         try:
@@ -281,6 +326,49 @@ class LinkAndBroker(unittest.TestCase):
         env.link.shutdown()
         env.link.server_close()
         self.assertEqual(env.request("POST", "/confirm/poc", body)[0], 404)
+
+    def test_only_a_poc_run_may_be_large(self):
+        big = request(script="#" * (64 * 1024))
+        self.assertGreater(len(json.dumps(big)), cp.CONFIRM_MAX_REQUEST)
+        self.assertEqual(self.env.request("POST", "/confirm/poc", big), (200, self.RESULT))
+        self.env.helper.poc.assert_called_once_with(big)
+        pad = "x" * (cp.CONFIRM_MAX_REQUEST + confirm_link.ENVELOPE)
+        for payload in ({"kind": "close", "run_id": pad}, {"kind": "state", "run_id": pad},
+                        {"kind": "query_log", "run_id": RUN_ID, "search": pad},
+                        {"kind": "poc", "request": request(script="x" * (poc_plan.POC_MAX_REQUEST + confirm_link.ENVELOPE))}):
+            # Refused from its size: the service closes the connection without an answer.
+            with self.assertRaises((ValueError, OSError)):
+                self.ask(payload)
+        for path in ("/confirm/close", "/confirm/state", "/confirm/query-log"):
+            self.assertEqual(self.env.request("POST", path, {"run_id": pad})[0], 400, path)
+        for method in (self.env.helper.close, self.env.helper.running, self.env.helper.query_log):
+            method.assert_not_called()
+
+
+class BoundedOutput(unittest.TestCase):
+    """The reader of a script's output, with a Python process in the place of the docker CLI."""
+
+    def run_tail(self, code, timeout=20, input=b""):
+        popen = subprocess.Popen
+        with patch.object(cs.subprocess, "Popen",
+                          lambda args, **kw: popen([sys.executable, "-I", "-c", code], **kw)):
+            return cs._run_docker_tail([], input, timeout)
+
+    def test_only_the_end_of_endless_output_is_kept(self):
+        code, out, err = self.run_tail("import sys\nfor i in range(200): print('x' * 10000)\nprint('end')\n"
+                                       "sys.stderr.write('e' * 1000000); sys.exit(4)")
+        self.assertEqual((code, len(out), len(err)), (4, cs.SCRIPT_OUTPUT, cs.SCRIPT_OUTPUT))
+        self.assertTrue(out.endswith(b"end\n"))
+
+    def test_input_is_sent_and_need_not_be_read(self):
+        read = "import sys; sys.stdout.write(sys.stdin.read())"
+        self.assertEqual(self.run_tail(read, input=b"script"), (0, b"script", b""))
+        self.assertEqual(self.run_tail("pass", input=b"x" * 1000000)[0], 0)
+
+    def test_timeout_keeps_the_partial_output(self):
+        with self.assertRaises(subprocess.TimeoutExpired) as caught:
+            self.run_tail("import time; print('a', flush=True); time.sleep(30)", timeout=3)
+        self.assertEqual(caught.exception.output, b"a\n")
 
 
 if __name__ == "__main__":

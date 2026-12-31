@@ -10,8 +10,8 @@ from codevisor.analysis.taint_engine import function_id
 from codevisor.sandbox.confirm_protocol import (LOGIN_PLACEHOLDERS, MAX_CONDITIONS, MAX_LOGIN_STEPS, PAGE_TEMPLATE, ROLES,
                                                 PLACEHOLDER, SANDBOX_URL, SITE_PATH, schema_label, validate_access,
                                                 validate_schema_report, validate_schema_use)
-from codevisor.sandbox.finding_poc import REASONS as POC_REASONS, current_check, current_plan
-from codevisor.sandbox.poc_plan import GROUPS as POC_GROUPS, script_digest
+from codevisor.sandbox.finding_poc import REASONS as POC_REASONS, current_check, current_plan, current_script
+from codevisor.sandbox.poc_plan import GROUPS as POC_GROUPS, POC_STATES, script_digest
 from codevisor.sandbox.site_sandbox import saved_login
 
 RADIUS = 10
@@ -397,7 +397,7 @@ POC_CHECK_TEXT = {
 }
 POC_STATE_TEXT = {"reproduced": "Reproduced.", "not_reproduced": "Not reproduced.",
                   "error": "The script stopped with an error.", "timeout": "The script took too long and was stopped.",
-                  "missing": "The sandbox of the test was not running."}
+                  "finished": "The script ended.", "missing": "The sandbox of the test was not running."}
 
 
 def poc_blocks(plan):
@@ -408,6 +408,8 @@ def poc_blocks(plan):
         blocks.append("Register a new account and log in." if login["registers"]
                       else "Log in with the %s account that you give." % plan["role"])
         blocks.append("Check that the login works.")
+    if plan["page_token"]:
+        blocks.append("Get the nonce from the page /%s." % plan["page_token"]["path"])
     if plan["rest_token"]:
         blocks.append("Get the REST token.")
     send = "%s /%s" % (request["method"], request["path"])
@@ -426,6 +428,9 @@ def poc_command(finding_id, plan):
     options = {"POST_ID": "--post-id NUMBER", "MARKER_FILE": "--file /path/on/the/server",
                "EXPECT": "--expect 'TEXT'"}
     parts += [options[name] for name in plan["inputs"]]
+    # The precondition of a shortcode page tells the operator to give its path.
+    if plan["page_token"] and any("--token-page" in note for note in plan["preconditions"]):
+        parts.append("--token-page PATH")
     return " ".join(parts)
 
 
@@ -443,17 +448,18 @@ def poc_fields(base, plan):
     return fields
 
 
-def poc_check_view(check, plan):
-    """The last run of the PoC as display text, or None."""
-    if not check:
+def poc_run_view(run):
+    """One saved run of a PoC as display text, or None."""
+    if not run or run.get("state") not in POC_STATES:
         return None
-    when = check.get("time")
+    when, duration = run.get("time"), run.get("duration_ms")
     try:
         when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(when)) if isinstance(when, (int, float)) else ""
     except (OverflowError, OSError, ValueError):
         when = ""
-    return {"text": POC_STATE_TEXT.get(check.get("state"), "The result of the run is not known."), "time": when,
-            "output": str(check.get("output") or ""), "current": check.get("script_sha256") == script_digest(plan)}
+    return {"text": POC_STATE_TEXT.get(run["state"], "The result of the run is not known."), "time": when,
+            "output": str(run.get("output") or ""), "exit_code": run.get("exit_code"),
+            "duration": "%.1f s" % (duration / 1000) if type(duration) is int else ""}
 
 
 def poc_view(finding_id, built, entry, sandbox):
@@ -464,9 +470,14 @@ def poc_view(finding_id, built, entry, sandbox):
         return {"reason": POC_REASONS.get(built["reason"], POC_REASONS["no_record"])}
     base = built["plan"]
     plan, edited = current_plan(base, entry)
-    check = poc_check_view(current_check(base, entry), plan)
-    return {"reason": None, "edited": edited, "check": check,
-            "verified": bool(check) and check["current"] and entry["check"].get("state") == "reproduced",
+    run = current_check(base, entry)
+    check, current = poc_run_view(run), bool(run) and run.get("script_sha256") == script_digest(plan)
+    script_edited = current_script(base, entry)[0] is not None
+    token = plan["page_token"]
+    return {"reason": None, "edited": edited, "check": check, "current": current, "script_edited": script_edited,
+            # The badge is for the generated file only, so a saved edit of the script removes it.
+            "verified": current and run["state"] == "reproduced" and not script_edited,
+            "token_path": token["path"] if token else None,
             "summary": [("Software", plan["software"]), ("Tested on", plan["tested"]), ("Role", plan["role"])],
             "blocks": poc_blocks(plan), "preconditions": plan["preconditions"],
             "command": poc_command(finding_id, plan), "method": plan["request"]["method"],

@@ -1,9 +1,9 @@
 """Contract of a downloadable proof of concept (PoC).
 
 A PoC is the reviewed library source in poc_script.py plus one data literal, the plan. The plan comes from uploaded
-source code, so it is untrusted data: it is validated here and appears in the file only inside that literal. The web
-service, the broker and the sandbox service import this module; it needs only the standard library and
-confirm_protocol.
+source code, so it is untrusted data: it is validated here and appears in the file only inside that literal. A run
+request can also carry a script that the operator edited; it runs only in the locked PoC container. The web service,
+the broker and the sandbox service import this module; it needs only the standard library and confirm_protocol.
 """
 
 import hashlib
@@ -20,12 +20,16 @@ PLAN_LINE = "\nPLAN = None\n"
 PLAN_LIMIT = 48 * 1024  # bytes as JSON, so a run request stays below the confirmation request limit
 POC_TIMEOUT = 60  # seconds for the script
 POC_OUTPUT = 20000  # characters of its output
-POC_STATES = ("reproduced", "not_reproduced", "error", "timeout", "missing")  # missing: no such kept sandbox
+SCRIPT_LIMIT = 64 * 1024  # UTF-8 bytes of a script that the operator edited
+POC_MAX_REQUEST = 256 * 1024  # bytes of a run request as JSON
+# finished: an edited script ended by itself; CodeVisor does not judge it. missing: no such kept sandbox.
+POC_STATES = ("reproduced", "not_reproduced", "finished", "error", "timeout", "missing")
 
 CHECKS = ("html_marker", "redirect", "file_read", "differential_content")
 INPUTS = ("POST_ID", "MARKER_FILE", "EXPECT")
 # Placeholders in request values. EXPECT is legal only for the check differential_content.
-PLACEHOLDERS = ("MARKER", "MARKER_TAG", "MARKER_URL", "NEW_VALUE", "POST_ID", "MARKER_FILE", "EXPECT")
+PLACEHOLDERS = ("MARKER", "MARKER_TAG", "MARKER_URL", "NEW_VALUE", "POST_ID", "MARKER_FILE", "EXPECT", "TOKEN")
+TOKEN_KINDS = ("field", "script", "query")  # where the script reads the nonce on a page
 CHECK_MARKERS = {"html_marker": "MARKER_TAG", "redirect": "MARKER_URL", "file_read": "MARKER_FILE"}
 PLATFORMS = ("wordpress", "standalone")
 WORDPRESS_LOGIN = [{"method": "POST", "path": "wp-login.php",
@@ -33,7 +37,7 @@ WORDPRESS_LOGIN = [{"method": "POST", "path": "wp-login.php",
                                {"name": "pwd", "value": "{{LOGIN_PASSWORD}}"}]}]
 
 PLAN_KEYS = {"schema", "finding", "class", "title", "platform", "software", "tested", "role", "login", "rest_token",
-             "request", "check", "inputs", "preconditions"}
+             "request", "check", "inputs", "preconditions", "page_token"}
 REQUEST_KEYS = {"method", "path", "query", "body", "json"}
 GROUPS = ("query", "body", "json")
 MAX_FIELDS = 60
@@ -42,6 +46,7 @@ CLASS_NAME = re.compile(r"[a-z0-9_]{1,64}")
 # Printable ASCII without ?, # and backslash, and no ":" in the first segment (it would read as a scheme).
 PATH = re.compile(r"(?![^/]*:)(?!/)[!-~]{0,400}")
 DOT_SEGMENT = re.compile(r"(?:^|/)(?:\.|%2e){1,2}(?:/|$)", re.IGNORECASE)
+SCRIPT_OBJECT = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]{0,63}")
 
 
 def clean_text(value, limit, breaks=""):
@@ -61,6 +66,25 @@ def needed_inputs(request, check):
     if check in ("file_read", "differential_content"):
         used.add("EXPECT")
     return [name for name in INPUTS if name in used]
+
+
+def _token_problem(source):
+    """The page that shows the nonce: null, or {"path", "kind", "name", "object"}."""
+    if not isinstance(source, dict) or set(source) != {"path", "kind", "name", "object"} \
+            or source["kind"] not in TOKEN_KINDS or not clean_text(source["name"], 64) \
+            or not protocol.PARAM_NAME.fullmatch(source["name"]):
+        return "The source of the nonce is not usable."
+    name = source["object"]
+    if name is not None and (source["kind"] != "script" or not isinstance(name, str)
+                             or not SCRIPT_OBJECT.fullmatch(name)):
+        return "The script object of the nonce is not usable."
+    path = source["path"]
+    # Unlike a request path, this one can have a query.
+    page = path.partition("?")[0] if isinstance(path, str) else ""
+    if not isinstance(path, str) or len(path) > 300 or not re.fullmatch(r"[!-~]*", path) or not PATH.fullmatch(page) \
+            or any(part in path for part in ("#", "\\", "//", "..", "{{")) or DOT_SEGMENT.search(page):
+        return "The token page must be a page of the application, without a host or \"..\"."
+    return None
 
 
 def _request_problem(request, check):
@@ -130,6 +154,13 @@ def _plan_problem(plan):
     marker = CHECK_MARKERS.get(check)
     if marker and not any("{{%s}}" % marker in value for value in request_values(plan["request"])):
         return "One field must hold {{%s}}, because the check looks for it." % marker
+    source = plan["page_token"]
+    if (source is not None) != any("{{TOKEN}}" in value for value in request_values(plan["request"])):
+        return "A field holds {{TOKEN}} only when the PoC knows the page that shows the nonce, and the other way round."
+    if source is not None:
+        problem = _token_problem(source)
+        if problem:
+            return problem
     if plan["inputs"] != needed_inputs(plan["request"], check):
         return "The inputs of the PoC do not fit its request."
     preconditions = plan["preconditions"]
@@ -176,10 +207,25 @@ def script_digest(plan):
     return hashlib.sha256(render(plan).encode("utf-8")).hexdigest()
 
 
+def script_problem(script):
+    """None, or a sentence: why this edited script cannot be saved or run. Never raises."""
+    if not isinstance(script, str) or not script.strip():
+        return "The script is empty."
+    try:
+        size = len(script.encode("utf-8"))
+    except UnicodeEncodeError:
+        return "The script has characters that are not text."
+    if "\x00" in script:
+        return "The script has a NUL character."
+    if size > SCRIPT_LIMIT:
+        return "The script is larger than %d KiB." % (SCRIPT_LIMIT // 1024)
+    return None
+
+
 def validate_poc_request(request):
     """None, or a sentence: why this run request is not usable. Never raises."""
     try:
-        if not isinstance(request, dict) or set(request) != {"run_id", "plan", "values", "account", "folder"}:
+        if not isinstance(request, dict) or set(request) != {"run_id", "plan", "values", "account", "folder", "script"}:
             return "The PoC request is not complete."
         if not isinstance(request["run_id"], str) or not protocol.RUN_ID.fullmatch(request["run_id"]):
             return "The PoC request does not name a sandbox."
@@ -203,25 +249,34 @@ def validate_poc_request(request):
             return "The PoC run uses no existing account."
         if folder != "" and (plan["platform"] != "standalone" or not protocol.SITE_PATH.fullmatch(folder)):
             return "The folder of the PoC run is not usable."
+        if request["script"] is not None:
+            problem = script_problem(request["script"])
+            if problem:
+                return problem
+        # JSON escapes can make a script several times larger than its UTF-8 form.
+        if len(json.dumps(request, separators=(",", ":"))) > POC_MAX_REQUEST:
+            return "The run request is too large. Make the script smaller."
         return None
     except (TypeError, KeyError, ValueError, AttributeError, RecursionError):
         return "The PoC request is malformed."
 
 
-def make_poc_result(run_id, state, output="", script_sha256=None, duration_ms=None):
+def make_poc_result(run_id, state, output="", script_sha256=None, duration_ms=None, exit_code=None):
     result = {"run_id": run_id, "state": state, "output": str(output)[:POC_OUTPUT], "script_sha256": script_sha256,
-              "duration_ms": duration_ms}
+              "duration_ms": duration_ms, "exit_code": exit_code}
     return validate_poc_result(result, run_id)
 
 
 def validate_poc_result(result, run_id):
     """The result, or ValueError."""
-    if not isinstance(result, dict) or set(result) != {"run_id", "state", "output", "script_sha256", "duration_ms"} \
+    if not isinstance(result, dict) or set(result) != {"run_id", "state", "output", "script_sha256", "duration_ms",
+                                                      "exit_code"} \
             or result["run_id"] != run_id or result["state"] not in POC_STATES \
             or not isinstance(result["output"], str) or len(result["output"]) > POC_OUTPUT:
         raise ValueError("Malformed PoC result")
-    digest, duration = result["script_sha256"], result["duration_ms"]
-    if digest is not None and (not isinstance(digest, str) or not protocol.SHA256.fullmatch(digest)) \
+    digest, duration, code = result["script_sha256"], result["duration_ms"], result["exit_code"]
+    if code is not None and (type(code) is not int or not -255 <= code <= 255) \
+            or digest is not None and (not isinstance(digest, str) or not protocol.SHA256.fullmatch(digest)) \
             or duration is not None and (type(duration) is not int or not 0 <= duration <= 10 ** 9):
         raise ValueError("Malformed PoC result")
     return result

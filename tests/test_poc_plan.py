@@ -20,7 +20,7 @@ HOSTILE = ['"""', "'''", "\\", "\\\\n", "\n__import__('os').system('id')\n", '""
 def plan(**over):
     value = {"schema": 1, "finding": "F" + "0" * 16, "class": "xss", "title": "Reflected XSS", "platform": "wordpress",
              "software": "Demo 1.0", "tested": "WordPress 6.8.1, PHP 8.3", "role": "anonymous", "login": None,
-             "rest_token": False, "check": "html_marker", "inputs": [], "preconditions": [],
+             "rest_token": False, "check": "html_marker", "inputs": [], "preconditions": [], "page_token": None,
              "request": {"method": "POST", "path": "wp-admin/admin-ajax.php", "query": {},
                          "body": {"action": "a", "q": "{{MARKER_TAG}}"}, "json": None}}
     value.update(over)
@@ -140,7 +140,56 @@ class Render(unittest.TestCase):
 
 def run_request(value=None, **over):
     value = value or plan()
-    return dict({"run_id": RUN_ID, "plan": value, "values": {}, "account": None, "folder": ""}, **over)
+    return dict({"run_id": RUN_ID, "plan": value, "values": {}, "account": None, "folder": "", "script": None},
+                **over)
+
+
+SOURCE = {"path": "wp-admin/admin.php?page=x", "kind": "script", "name": "nonce", "object": "myAjax"}
+
+
+def token_plan(source=SOURCE, value="{{TOKEN}}"):
+    request = dict(plan()["request"], body={"q": "{{MARKER_TAG}}", "_wpnonce": value})
+    return plan(request=request, page_token=source)
+
+
+class Token(unittest.TestCase):
+    def test_source_and_placeholder_come_together(self):
+        self.assertIsNone(poc_plan.validate_plan(token_plan()))
+        for path in ("", "?page=x", "shop/", "a.php?u=a:b"):
+            self.assertIsNone(poc_plan.validate_plan(token_plan(dict(SOURCE, path=path))), path)
+        self.assertIsNone(poc_plan.validate_plan(token_plan(dict(SOURCE, kind="field", object=None))))
+        self.assertIsNotNone(poc_plan.validate_plan(token_plan(None)))
+        self.assertIsNotNone(poc_plan.validate_plan(token_plan(value="x")))
+        self.assertNotIn("TOKEN", poc_plan.needed_inputs(token_plan()["request"], "html_marker"))
+        rendered = poc_plan.render(token_plan())
+        self.assertEqual(literal(rendered)[0], token_plan())
+
+    def test_hostile_sources(self):
+        bad = ["x", [], {}, dict(SOURCE, extra=1), dict(SOURCE, kind="header"), dict(SOURCE, kind=None),
+               dict(SOURCE, name=""), dict(SOURCE, name="a b"), dict(SOURCE, name="x" * 65), dict(SOURCE, name=1),
+               dict(SOURCE, object="1a"), dict(SOURCE, object="a.b"), dict(SOURCE, object="a" * 65),
+               dict(SOURCE, object=1), dict(SOURCE, kind="query")]
+        bad += [dict(SOURCE, path=path) for path in (
+            "/x", "//evil/", "http://evil/", "https:x", "javascript:x", "../x", "a/../b", "a/%2e%2e/b", "a?u=//evil",
+            "a?u=..", "a#f", "a\\b", "a b", "a\n", "a\x00", "\u00fc", "{{TOKEN}}", "x" * 301, None, 3)]
+        for source in bad:
+            self.assertIsInstance(poc_plan.validate_plan(token_plan(source)), str, source)
+
+
+class Script(unittest.TestCase):
+    def test_limits(self):
+        for good in ("print(1)\n", "a" * poc_plan.SCRIPT_LIMIT, "\u4e2d" * 1000 + "\r\n\t"):
+            self.assertIsNone(poc_plan.script_problem(good))
+            self.assertIsNone(poc_plan.validate_poc_request(run_request(script=good)))
+        for bad in ("", " \n\t", "a\x00b", "a\ud800", "a" * (poc_plan.SCRIPT_LIMIT + 1),
+                    "\u4e2d" * (poc_plan.SCRIPT_LIMIT // 3 + 1), 1, b"x", ["x"]):
+            self.assertIsInstance(poc_plan.script_problem(bad), str, repr(bad)[:40])
+            self.assertIsInstance(poc_plan.validate_poc_request(run_request(script=bad)), str)
+
+    def test_a_request_that_json_escapes_make_too_large(self):
+        script = "\x01" * poc_plan.SCRIPT_LIMIT
+        self.assertIsNone(poc_plan.script_problem(script))
+        self.assertIn("too large", poc_plan.validate_poc_request(run_request(script=script)))
 
 
 class Requests(unittest.TestCase):
@@ -179,7 +228,12 @@ class Results(unittest.TestCase):
         self.assertEqual(len(result["output"]), poc_plan.POC_OUTPUT)
         self.assertEqual(poc_plan.validate_poc_result(json.loads(json.dumps(result)), RUN_ID), result)
         self.assertEqual(poc_plan.make_poc_result(RUN_ID, "missing")["script_sha256"], None)
-        for bad in (None, dict(result, state="ok"), dict(result, run_id="b" * 32), dict(result, output=None),
+        for code in (0, 1, -9, 255):
+            self.assertEqual(poc_plan.make_poc_result(RUN_ID, "finished", exit_code=code)["exit_code"], code)
+        missing = {key: value for key, value in result.items() if key != "exit_code"}
+        for bad in (None, missing, dict(result, exit_code=256), dict(result, exit_code=True),
+                    dict(result, exit_code="0"), dict(result, state="ok"), dict(result, run_id="b" * 32),
+                    dict(result, output=None),
                     dict(result, output="x" * 20001), dict(result, script_sha256="z"), dict(result, duration_ms=-1),
                     dict(result, duration_ms=1.5), dict(result, extra=1)):
             with self.assertRaises(ValueError, msg=bad):

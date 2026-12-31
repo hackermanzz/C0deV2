@@ -1,5 +1,5 @@
 """Web side of the downloadable proof of concept: build the plan of a confirmed finding, apply the owner's values,
-keep them with the revision, and run the PoC in the kept sandbox through the broker.
+keep them and the owner's edited script with the revision, and run the PoC in the kept sandbox through the broker.
 
 The plan repeats the request that the dynamic test sent. No model writes anything here.
 """
@@ -21,7 +21,8 @@ RUN_TIMEOUT = 80  # seconds: gunicorn stops a request after 90
 REASONS = {
     "not_confirmed": "A proof of concept needs a finding that the dynamic test confirmed.",
     "server_proof": "The proof of this finding is visible only on the server, so a script cannot check it.",
-    "needs_token": "The request needs a nonce from a page. This version does not build such a proof of concept.",
+    "needs_token": "The request needs a nonce, and the test found no page that shows it. Run the dynamic test again "
+                   "if this result is from an earlier version.",
     "needs_content": "The test put its marker into content of the site. This version does not create content on a "
                      "target.",
     "no_record": "The record of the test is not complete. Run the dynamic test again.",
@@ -56,8 +57,6 @@ def _spec_problem(spec):
     used = [set(PLACEHOLDER.findall(param["value"])) for param in spec["params"]]
     if check not in poc_plan.CHECKS or any(names & SERVER_PLACEHOLDERS for names in used):
         return "server_proof"
-    if spec.get("nonce"):
-        return "needs_token"
     if any(names and param["location"] == "attribute" for names, param in zip(used, spec["params"])):
         return "needs_content"
     marker = poc_plan.CHECK_MARKERS.get(check)
@@ -73,6 +72,13 @@ def _build(finding, record, transcript):
     sent = next(item["request"] for item in reversed(transcript["requests"]) if item["label"] == "marker")
     if not sent["path"].startswith("/"):
         return _failed("no_record")
+    source, shortcode = None, None
+    if spec.get("nonce"):
+        found = transcript.get("page_token")  # the page where the test saw the nonce
+        if not found:
+            return _failed("needs_token")
+        source = {key: found[key] for key in ("path", "kind", "name", "object")}
+        shortcode = found.get("shortcode")
     login = None
     if spec["template"] not in (*TEMPLATES, PAGE_TEMPLATE):
         return _failed("no_record")
@@ -99,8 +105,8 @@ def _build(finding, record, transcript):
         "title": _clean(finding.get("title"), 200), "platform": platform,
         "software": _software(platform, environment), "tested": _tested(environment), "role": role, "login": login,
         "rest_token": spec["template"] == "rest_route" and login is not None, "request": request, "check": check,
-        "inputs": poc_plan.needed_inputs(request, check),
-        "preconditions": _preconditions(spec, role, folder_note),
+        "inputs": poc_plan.needed_inputs(request, check), "page_token": source,
+        "preconditions": _preconditions(spec, role, folder_note, shortcode),
     }
     if poc_plan.validate_plan(plan):
         return _failed("no_record")
@@ -120,7 +126,9 @@ def _wordpress_request(spec, sent):
             path += "?p=" + quote(post)
         shortcode_post = (0, path)
     sandbox = SimpleNamespace(pretty_permalinks=path.startswith("/wp-json/"))
-    request = confirm_harness.build_request(sandbox, spec, {}, {"cookies": {}, "nonces": {}}, "marker",
+    # The harness puts the session's nonce into the request. Here the script reads it from a page of the target.
+    nonces = {spec["nonce"]["action"]: "{{TOKEN}}"} if spec.get("nonce") else {}
+    request = confirm_harness.build_request(sandbox, spec, {}, {"cookies": {}, "nonces": nonces}, "marker",
                                             shortcode_post)
     return {key: request[key] for key in ("method", "path", "query", "body", "json")}
 
@@ -173,9 +181,12 @@ def _role_note(role):
     return "The target needs an account with the role %s. Give it with --user." % role
 
 
-def _preconditions(spec, role, folder_note):
+def _preconditions(spec, role, folder_note, token_shortcode):
     """What a target needs that the test created in the sandbox."""
     notes = [folder_note] if folder_note else []
+    if token_shortcode:
+        notes.append("A published page of the target has the shortcode [%s]. Give its path with --token-page."
+                     % token_shortcode)
     if role == "registered":
         notes.append(REGISTERS_NOTE)
     elif role != "anonymous":
@@ -216,12 +227,13 @@ def sandbox_account(plan, record):
                  for item in sandbox.get("logins") or () if item.get("role") == plan["role"]), None)
 
 
-def poc_request(run_id, plan, values, account, folder):
-    """The run request for the sandbox. Values that the edited plan no longer uses are left out."""
+def poc_request(run_id, plan, values, account, folder, script=None):
+    """The run request for the sandbox. Values that the edited plan no longer uses are left out. `script` is the
+    owner's edited text; None runs the file of the plan."""
     existing = plan["login"] is not None and not plan["login"]["registers"]
     return {"run_id": run_id, "plan": plan,
             "values": {name: values[name] for name in plan["inputs"] if name in (values or {})},
-            "account": account if existing else None, "folder": folder or ""}
+            "account": account if existing else None, "folder": folder or "", "script": script}
 
 
 # The owner's values ------------------------------------------------------------------------------------------
@@ -229,7 +241,8 @@ def poc_request(run_id, plan, values, account, folder):
 def edit_plan(base, form):
     """The base plan with the values of the form. Raises ValueError with a sentence for the owner.
 
-    Form keys: method, path, role (WordPress only) and field_<group>_<index>, in the field order of the base plan.
+    Form keys: method, path, token_path, role (WordPress only) and field_<group>_<index>, in the field order of the
+    base plan.
     Fields are never added or removed."""
     plan = json.loads(json.dumps(base))
     request = plan["request"]
@@ -245,6 +258,11 @@ def edit_plan(base, form):
         for group in ("body", "json"):
             request["query"].update(request[group] or {})
             request[group] = None
+    if plan["page_token"] is not None:
+        if form.get("token_path") is not None:
+            plan["page_token"]["path"] = form.get("token_path")
+        if not any("{{TOKEN}}" in value for value in poc_plan.request_values(request)):
+            plan["page_token"] = None  # the owner removed the nonce from the request
     role = form.get("role")
     if plan["platform"] == "wordpress" and role is not None and role != plan["role"]:
         rest = request["path"].startswith("wp-json/") or "rest_route" in request["query"]
@@ -267,7 +285,9 @@ def _base_digest(base):
 
 
 def read_pocs(folder):
-    """{finding id: {"base", "plan", "check"}} or {}."""
+    """{finding id: {"base", "plan", "check", "script", "script_base", "script_check"}} or {}.
+
+    Entries of an earlier version do not have the script keys."""
     try:
         path = Path(folder) / POCS_NAME
         if path.is_symlink():
@@ -293,29 +313,62 @@ def current_plan(base, entry):
     return base, False
 
 
-def current_check(base, entry):
-    """The last run in the sandbox of a PoC of this base plan, or None."""
-    check = entry.get("check") if _matches(base, entry) else None
+def _check(check):
     return check if isinstance(check, dict) and check.get("state") in poc_plan.POC_STATES else None
 
 
-def save_poc(store, name, owner, finding, base, plan=_UNSET, check=_UNSET):
-    """Save the given part. A new base plan drops the earlier edit and check."""
+def current_check(base, entry):
+    """The last run in the sandbox of a PoC of this base plan, or None."""
+    return _check(entry.get("check")) if _matches(base, entry) else None
+
+
+def current_script(base, entry):
+    """(the owner's edited script or None, outdated). Outdated: the base plan changed after the edit."""
+    script = entry.get("script") if isinstance(entry, dict) else None
+    if script is None or poc_plan.script_problem(script):
+        return None, False
+    return script, entry.get("script_base") != _base_digest(base)
+
+
+def current_script_check(base, entry):
+    """The last run of the edited script since the base plan changed, or None."""
+    return _check(entry.get("script_check")) if _matches(base, entry) else None
+
+
+def save_poc(store, name, owner, finding, base, plan=_UNSET, check=_UNSET, script=_UNSET, script_check=_UNSET):
+    """Save the given parts. A new base plan drops the earlier plan and checks, but keeps the edited script.
+
+    script=None removes the edit and its check. Raises ValueError when the edited scripts fill the file."""
     def build(path):
         found = read_pocs(path.parent)
+        digest = _base_digest(base)
         entry = found.pop(finding, None)
+        old = entry if isinstance(entry, dict) else {}
         if not _matches(base, entry):
-            entry = {"base": _base_digest(base), "plan": None, "check": None}
+            entry = {"base": digest, "plan": None, "check": None, "script": old.get("script"),
+                     "script_base": old.get("script_base"), "script_check": None}
         if plan is not _UNSET:
             entry["plan"] = plan
         if check is not _UNSET:
             entry["check"] = check
+        if script is not _UNSET:
+            if script is None:
+                entry.update(script=None, script_base=None, script_check=None)
+            elif script != entry.get("script"):  # an unchanged text keeps the base that it was edited from
+                entry.update(script=script, script_base=digest)
+        if script_check is not _UNSET:
+            entry["script_check"] = script_check
         found[finding] = entry
         while True:
             data = json.dumps({"schema": 1, "findings": found}, separators=(",", ":")).encode("utf-8")
-            if len(data) <= POCS_FILE_LIMIT or len(found) == 1:
+            if len(data) <= POCS_FILE_LIMIT:
                 return data
-            del found[next(iter(found))]  # the finding that was not saved for the longest time
+            # The finding that was not saved for the longest time goes first, but never one with an edited script.
+            oldest = next((key for key, value in found.items() if key != finding
+                           and not (isinstance(value, dict) and value.get("script"))), None)
+            if oldest is None:
+                raise ValueError("The edited scripts of this revision are too large. Reset one of them first.")
+            del found[oldest]
 
     store.update_private_artifact(name, owner, POCS_NAME, build)
 

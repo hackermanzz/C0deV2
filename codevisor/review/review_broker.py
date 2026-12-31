@@ -16,7 +16,7 @@ from codevisor.sandbox.confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_TIM
                               START_MAX_REQUEST,
                               validate_result, validate_run_request, validate_start_request,
                               validate_start_result)
-from codevisor.sandbox.poc_plan import validate_poc_request, validate_poc_result
+from codevisor.sandbox.poc_plan import POC_MAX_REQUEST, validate_poc_request, validate_poc_result
 from codevisor.review.codex_link import send_request
 from codevisor.review.review_protocol import (CLAUDE_CODE_OPUS_PROVIDER, CLAUDE_CODE_PROVIDER, CLAUDE_CODE_TIMEOUT, CODEX_TIMEOUT, MAX_BYTES,
                              MODEL_TIMEOUT, SYSTEM, parse_reviews, response_schema, valid_models, validate_facts)
@@ -333,7 +333,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.do_confirm("start", validate_start_request, validate_start_result, START_MAX_REQUEST)
             return
         if self.path == "/confirm/poc":
-            self.do_confirm("poc", validate_poc_request, validate_poc_result)
+            self.do_confirm("poc", validate_poc_request, validate_poc_result, POC_MAX_REQUEST)
             return
         if self.path == "/confirm/close":
             self.do_confirm_close()

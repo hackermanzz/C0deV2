@@ -97,7 +97,7 @@ def plan(check="html_marker", method="GET", query=None, **over):
     inputs = {"file_read": ["MARKER_FILE", "EXPECT"], "differential_content": ["POST_ID", "EXPECT"]}.get(check, [])
     return dict({"schema": 1, "finding": "F" + "0" * 16, "class": "xss", "title": "A title", "platform": "standalone",
                  "software": "Standalone application", "tested": "PHP 8.3", "role": "anonymous", "login": None,
-                 "rest_token": False,
+                 "rest_token": False, "page_token": None,
                  "request": {"method": method, "path": "page.php",
                              "query": defaults[check] if query is None else query, "body": None, "json": None},
                  "check": check, "inputs": inputs, "preconditions": []}, **over)
@@ -373,6 +373,49 @@ class Registration(PocCase):
         self.assertResult("reproduced", code, output)
         self.assertIn("sent, can have stored data: 'POST ", output)
         self.assertIn("markers to search for: cvm", output)
+
+
+class PageToken(PocCase):
+    NONCE = "a1b2c3d4e5"
+    SOURCE = {"path": "form.php", "kind": "field", "name": "nonce", "object": None}
+
+    def setUp(self):
+        super().setUp()
+        self.page(lambda request: (200, [], '<input name=nonce value=%s>' % self.NONCE), "/form.php")
+        self.page(lambda request: (200, [], request["body"]["q"] if request["body"].get("nonce") == self.NONCE else "-"))
+        self.data = plan(method="POST", query={}, page_token=self.SOURCE)
+        self.data["request"]["body"] = {"q": "{{MARKER_TAG}}", "nonce": "{{TOKEN}}"}
+
+    def test_token_of_a_page(self):
+        code, output = self.run_poc(self.data, "--yes")
+        self.assertResult("reproduced", code, output)
+        self.assertEqual([hit["path"] for hit in self.server.hits], ["/form.php", "/page.php", "/page.php"])
+        self.assertNotIn(self.NONCE, output)
+
+    def test_token_in_the_query_is_not_printed(self):
+        self.page(lambda request: (302, [("Location", "/x?n=" + request["query"]["nonce"])], ""))
+        data = plan("redirect", method="POST", query={"nonce": "{{TOKEN}}", "to": "{{MARKER_URL}}"},
+                    page_token=self.SOURCE)
+        code, output = self.run_poc(data, "--yes")
+        self.assertResult("not reproduced", code, output)
+        self.assertNotIn(self.NONCE, output)
+
+    def test_token_page_option(self):
+        self.page(lambda request: (200, [], '<input name=nonce value=%s>' % self.NONCE), "/other/page")
+        code, output = self.run_poc(self.data, "--yes", "--token-page", "other/page?x=1")
+        self.assertResult("reproduced", code, output)
+        self.assertEqual(self.server.hits[0]["query"], {"x": "1"})
+
+    def test_page_without_the_token(self):
+        code, output = self.run_poc(self.data, "--yes", "--token-page=gone.php")
+        self.assertResult("error", code, output)
+        self.assertIn("--token-page", output)
+        self.assertEqual([hit["method"] for hit in self.server.hits], ["GET"])
+
+    def test_bad_token_page(self):
+        for path in ("/a", "http://evil/a", "a//b", "../a", "file:a"):
+            self.assertResult("error", *self.run_poc(self.data, "--yes", "--token-page=" + path))
+        self.assertEqual(self.server.hits, [])
 
 
 class Options(PocCase):

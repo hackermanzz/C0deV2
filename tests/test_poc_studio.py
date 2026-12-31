@@ -2,12 +2,13 @@
 
 import json
 from copy import deepcopy
+from hashlib import sha256
 from unittest import TestCase
 from unittest.mock import patch
 
 from codevisor.sandbox import confirm_protocol as cp
 from codevisor.sandbox.finding_poc import POCS_NAME, REASONS, build_poc, read_pocs
-from codevisor.sandbox.poc_plan import make_poc_result, render, script_digest
+from codevisor.sandbox.poc_plan import SCRIPT_LIMIT, make_poc_result, render, script_digest
 from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME
 from tests import test_confirm_studio as studio_tests
 from tests.test_confirm_studio import TOKEN, entry, text
@@ -258,3 +259,195 @@ class PocStudioTests(TestCase):
             response = self.post("run", **self.values())
         self.assertEqual(response.status_code, 409)
         self.assertIn("was ended", response.get_data(as_text=True))
+
+    def test_panel_shows_the_token_page(self):
+        spec = poc_spec(nonce={"action": "a", "param": "n"})
+        for shortcode, command in ((None, False), ("form", True)):
+            self.confirm(spec=spec)
+            path = self.folder / cp.TRANSCRIPT_NAME
+            document = json.loads(path.read_bytes())
+            document["findings"][self.ident]["attempts"][0]["transcript"]["page_token"] = {
+                "path": "wp-admin/admin.php?page=x", "kind": "field", "name": "n", "object": None,
+                "shortcode": shortcode}
+            path.write_text(json.dumps(document))
+            panel = self.panel()
+            self.assertIn("Get the nonce from the page /wp-admin/admin.php?page=x.", text(panel))
+            field = panel.xpath(".//input[@name='token_path']")[0]
+            self.assertEqual(field.get("value"), "wp-admin/admin.php?page=x")
+            self.assertEqual("--token-page PATH" in text(panel.xpath(".//pre[contains(@class,'poc-command')]")[0]),
+                             command)
+        self.assertEqual(self.post("save", **self.values(token_path="page-two")).status_code, 303)
+        self.assertEqual(read_pocs(self.folder)[self.ident]["plan"]["page_token"]["path"], "page-two")
+
+
+class PocEditorTests(TestCase):
+    session = PocStudioTests.session
+    write_triage = PocStudioTests.write_triage
+    page = PocStudioTests.page
+    detail = PocStudioTests.detail
+    confirm = PocStudioTests.confirm
+    base = PocStudioTests.base
+    panel = PocStudioTests.panel
+    post = PocStudioTests.post
+    values = PocStudioTests.values
+
+    def setUp(self):
+        PocStudioTests.setUp(self)
+        self.editor_url = self.url + "/editor"
+        self.confirm()
+        self.generated = render(self.base())
+        self.record = self.folder / ".findings-confirm.json"
+        self.record.write_bytes(b"unchanged")
+
+    def send(self, action, script=None, client=None, token=TOKEN):
+        data = {"action": action}
+        if script is not None:
+            data["script"] = script
+        return (client or self.client).post(self.editor_url, data=data,
+                                            headers={"X-Codevisor-Request-Token": token})
+
+    def editor(self):
+        return self.page(self.editor_url)
+
+    def shown(self):
+        return area(self.editor().xpath("//textarea")[0])
+
+    def fake_run(self, state="finished", output="hello", exit_code=3):
+        sent = []
+
+        def run(path, request):
+            sent.append(request)
+            digest = script_digest(request["plan"]) if request["script"] is None \
+                else sha256(request["script"].encode()).hexdigest()
+            return make_poc_result(request["run_id"], state, output, digest, 1500, exit_code)
+        return sent, patch("codevisor.web.app.run_poc", run)
+
+    def test_page_shows_the_generated_script(self):
+        page = self.editor()
+        self.assertEqual(area(page.xpath("//textarea")[0]), self.generated)
+        content = text(page.xpath("//main")[0])
+        self.assertIn("The script runs only in the sandbox of this finding. It cannot reach the internet.", content)
+        self.assertIn("Operator run. It does not change the result of the finding.", content)
+        self.assertEqual(page.xpath("//*[@id='poc-editor']/@data-open"), ["true"])
+        self.assertEqual(page.xpath("//*[@id='poc-editor']/@data-edited"), ["false"])
+        self.assertIsNotNone(page.xpath("//*[@id='poc-edited']")[0].get("hidden"))
+        self.assertNotIn("Verified", content)
+        self.assertTrue(self.panel().xpath(f".//a[contains(@href,'/poc/editor')]"))
+
+    def test_owner_and_token(self):
+        other = self.session("someone-else")
+        self.assertEqual(other.get(self.editor_url).status_code, 403)
+        self.assertEqual(self.send("save", "x", client=other).status_code, 403)
+        self.assertEqual(self.send("save", "x", token="wrong").status_code, 403)
+        self.assertEqual(self.client.post(self.editor_url, data={"action": "save"}).status_code, 403)
+        self.assertEqual(self.client.post(self.editor_url, data={"action": "save", "script": "x = 1",
+                                                                 "request_token": TOKEN}).status_code, 200)
+
+    def test_save_download_and_reset(self):
+        response = self.send("save", "print(1)\r\nprint(2)\r\n")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((response.json["ok"], response.json["saved"], response.json["edited"]), (True, True, True))
+        self.assertEqual(self.shown(), "print(1)\nprint(2)\n")
+        download = self.client.get(self.url + "?version=edited")
+        self.assertEqual(download.data, b"print(1)\nprint(2)\n")
+        self.assertEqual(download.headers["Content-Disposition"],
+                         f"attachment; filename=poc-{self.ident}-edited.py")
+        self.assertEqual(download.headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(self.client.get(self.url).data, self.generated.encode())
+        panel = text(self.panel())
+        self.assertIn("Edited script", panel)
+        response = self.send("reset")
+        self.assertEqual((response.json["script"], response.json["edited"]), (self.generated, False))
+        self.assertEqual(self.shown(), self.generated)
+        self.assertNotIn("Edited script", text(self.panel()))
+        self.assertEqual(self.client.get(self.url + "?version=edited").status_code, 409)
+        # The generated text is not an edit.
+        self.assertFalse(self.send("save", self.generated.replace("\n", "\r\n")).json["edited"])
+
+    def test_hostile_script_and_output_stay_text(self):
+        hostile = "\n</textarea><script>alert(1)</script>"
+        sent, fake = self.fake_run(output=hostile)
+        with fake:
+            response = self.send("run", hostile)
+        self.assertEqual(response.mimetype, "application/json")
+        self.assertEqual(response.json["output"], hostile)
+        data = self.client.get(self.editor_url).data
+        self.assertNotIn(b"<script>alert(1)</script>", data)
+        self.assertEqual(self.shown(), hostile)
+        self.assertEqual(self.editor().xpath("//*[@id='poc-output']")[0].text_content(), hostile)
+
+    def test_run_of_an_edit_is_never_verified(self):
+        sent, fake = self.fake_run("finished", "done", 0)
+        with fake:
+            response = self.send("run", "print('x')\r\n")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((sent[0]["script"], sent[0]["run_id"]), ("print('x')\n", RUN))
+        expected = {"ok": True, "state": "finished", "exit_code": 0, "output": "done", "duration_ms": 1500,
+                    "saved": True, "edited": True}
+        self.assertEqual({key: response.json[key] for key in expected}, expected)
+        self.assertTrue(response.json["time"])
+        content = text(self.editor().xpath("//main")[0])
+        self.assertIn("The script ended.", content)
+        self.assertIn("1.5 s", content)
+        self.assertNotIn("Verified", content)
+        self.assertNotIn("Verified in the sandbox", text(self.panel()))
+        self.assertEqual(self.record.read_bytes(), b"unchanged")
+
+    def test_edit_removes_the_badge_of_the_generated_file(self):
+        sent, fake = self.fake_run("reproduced", "RESULT: reproduced", 0)
+        with fake:
+            self.assertEqual(self.send("run", self.generated).status_code, 200)
+        self.assertIsNone(sent[0]["script"], "the unchanged text is the generated file")
+        self.assertIn("Verified in the sandbox", text(self.panel()))
+        self.assertEqual(self.send("save", "x = 1").status_code, 200)
+        self.assertIn("Not verified", text(self.panel()))
+
+    def test_edit_stays_when_the_test_changes(self):
+        self.send("save", "x = 1")
+        self.confirm(spec=poc_spec(action="other"))
+        self.confirm(spec=poc_spec(params=[{"name": "p", "value": "{{MARKER_TAG}}", "location": "query"}]))
+        page = self.editor()
+        self.assertEqual(area(page.xpath("//textarea")[0]), "x = 1")
+        self.assertIsNone(page.xpath("//*[@id='poc-outdated']")[0].get("hidden"))
+        self.assertTrue(self.send("save", "x = 1").json["outdated"])
+        self.assertFalse(self.send("save", "x = 2").json["outdated"])
+
+    def test_refused_text(self):
+        cases = (("", 409, "empty"), ("  \n ", 409, "empty"), ("a\x00", 409, "NUL"),
+                 ("#" * (SCRIPT_LIMIT + 1), 413, "larger"))
+        for script, status, word in cases:
+            response = self.send("save", script)
+            self.assertEqual((response.status_code, response.json["ok"], response.json["saved"]),
+                             (status, False, False), word)
+            self.assertIn(word, response.json["message"])
+        self.assertEqual(self.send("save", "#" * (4 * SCRIPT_LIMIT)).status_code, 413)
+        self.assertEqual(self.send("save", "#" * SCRIPT_LIMIT).status_code, 200)
+        self.assertEqual(self.send("delete").status_code, 400)
+
+    def test_run_refusals_keep_the_saved_text(self):
+        for outcome, status, word in (("busy", 409, "another test"), ("unavailable", 409, "not running"),
+                                      ("failed", 503, "could not run")):
+            with patch("codevisor.web.app.run_poc", lambda path, request: outcome):
+                response = self.send("run", "x = 1")
+            self.assertEqual((response.status_code, response.json["ok"], response.json["saved"]),
+                             (status, False, True), outcome)
+            self.assertIn(word, response.json["message"])
+        with patch("codevisor.web.app.close_sandbox", lambda path, run: "closed"):
+            self.client.post(f"/studio/wp/confirm/{self.ident}/end", data={"request_token": TOKEN})
+        with patch("codevisor.web.app.run_poc", lambda path, request: self.fail("run in an ended sandbox")):
+            response = self.send("run", "x = 2")
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("was ended", response.json["message"])
+        page = self.editor()
+        self.assertEqual(page.xpath("//*[@id='poc-editor']/@data-open"), ["false"])
+        self.assertIn("Run needs an open sandbox.", text(page.xpath("//main")[0]))
+        self.assertEqual(self.send("save", "x = 3").status_code, 200)
+        self.assertEqual(self.client.get(self.url + "?version=edited").data, b"x = 3")
+        self.assertEqual(self.record.read_bytes(), b"unchanged")
+
+    def test_no_editor_without_a_proof_of_concept(self):
+        self.confirm(result="not_reproduced")
+        self.assertEqual(self.client.get(self.editor_url).status_code, 409)
+        response = self.send("run", "x = 1")
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json["message"], REASONS["not_confirmed"])

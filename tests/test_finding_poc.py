@@ -151,12 +151,6 @@ class Wordpress(Built):
     def test_reasons(self):
         for name in ("cvm-sqli", "cvm-ssrf", "cvm-unserialize", "cvm-file-write", "cvm-authz", "cvm-csrf"):
             self.assertEqual(build(name)[0]["reason"], "server_proof", name)
-        nonce = set_("nonce", {"action": "a", "param": "_wpnonce"})
-
-        def logged(finding, spec):
-            spec["role"] = "subscriber"
-            nonce(finding, spec)
-        self.assertEqual(build("cvm-xss", logged)[0]["reason"], "needs_token")
         finding, spec = fixture("cvm-xss")
         record, transcript = wordpress(spec)
         for result in ("not_reproduced", "not_testable", None):
@@ -194,6 +188,66 @@ class Wordpress(Built):
         self.assertTrue(plan["title"].startswith('a """ __import__("os") b'))
         self.assertLessEqual(len(plan["title"]), 200)
         self.assertEqual(plan["software"], "n m")
+
+
+PAGE_TOKEN = {"path": "?p=9", "kind": "script", "name": "nonce", "object": "myAjax", "shortcode": "cvm_form"}
+NONCE = {"action": "cvm_act", "param": "security"}
+
+
+class Nonce(Built):
+    def build(self, name="cvm-xss", change=None, token=PAGE_TOKEN, **options):
+        def with_nonce(finding, spec):
+            spec["nonce"] = NONCE
+            if change:
+                change(finding, spec)
+        finding, spec = fixture(name, with_nonce)
+        record, transcript = wordpress(spec, **options)
+        if token is not None:
+            transcript["page_token"] = token
+        return finding_poc.build_poc(finding, record, transcript)
+
+    def test_ajax_post_and_get(self):
+        plan = self.check(self.build())
+        self.assertEqual(plan["request"]["body"]["security"], "{{TOKEN}}")
+        self.assertEqual(plan["page_token"], {"path": "?p=9", "kind": "script", "name": "nonce", "object": "myAjax"})
+        self.assertIn("shortcode [cvm_form]. Give its path with --token-page.", plan["preconditions"][0])
+        plan = self.check(self.build(change=set_("method", "GET"), token=dict(PAGE_TOKEN, shortcode=None)))
+        self.assertEqual((plan["request"]["query"]["security"], plan["request"]["body"]), ("{{TOKEN}}", None))
+        self.assertNotIn("--token-page", json.dumps(plan["preconditions"]))
+
+    def test_rest_with_a_nonce_parameter(self):
+        def change(finding, spec):
+            finding["class"] = "xss"
+            spec["oracle"] = {"kind": "html_marker", "compare_role": None, "observe": None}
+            spec["params"][0]["value"] = "{{MARKER_TAG}}"
+        built = self.build("cvm-rest-authz", change, pretty=True)
+        plan = self.check(built)
+        self.assertEqual(plan["request"]["json"], {"value": "{{MARKER_TAG}}", "security": "{{TOKEN}}"})
+        self.assertTrue(plan["rest_token"])
+
+    def test_without_a_page_that_shows_the_nonce(self):
+        for token in (None, {}):
+            self.assertEqual(self.build(token=token)["reason"], "needs_token")
+        for token in ("x", {"path": "a"}, dict(PAGE_TOKEN, path="//evil/"), dict(PAGE_TOKEN, path="http://evil/"),
+                      dict(PAGE_TOKEN, kind="other"), dict(PAGE_TOKEN, name=None), dict(PAGE_TOKEN, object="a b")):
+            self.assertEqual(self.build(token=token)["reason"], "no_record", token)
+        hostile = self.check(self.build(token=dict(PAGE_TOKEN, shortcode='a\u202e\n"""')))
+        self.assertIn('[a """]', hostile["preconditions"][0])
+        self.assertIsNone(self.check(build("cvm-xss")[0])["page_token"])
+
+    def test_token_path_edits(self):
+        base = self.build()["plan"]
+        plan = finding_poc.edit_plan(base, {"token_path": "contact/?a=1"})
+        self.assertEqual((plan["page_token"]["path"], base["page_token"]["path"]), ("contact/?a=1", "?p=9"))
+        for path in ("/x", "http://evil/", "a/../b", "//evil"):
+            with self.assertRaises(ValueError, msg=path):
+                finding_poc.edit_plan(base, {"token_path": path})
+        index = list(base["request"]["body"]).index("security")
+        self.assertIsNone(finding_poc.edit_plan(base, {"field_body_%d" % index: "fixed"})["page_token"])
+        plain = build("cvm-xss")[0]["plan"]
+        self.assertIsNone(finding_poc.edit_plan(plain, {"token_path": "a"})["page_token"])
+        with self.assertRaises(ValueError):
+            finding_poc.edit_plan(plain, {"field_body_0": "{{TOKEN}}{{MARKER_TAG}}"})
 
 
 ENTRY = {"id": "E1", "kind": "script", "hook": None, "route": None, "methods": None, "unauthenticated": True,
@@ -375,11 +429,71 @@ class Storage(unittest.TestCase):
         self.assertNotIn("F%016d" % 1, found)
 
 
+class EditedScript(unittest.TestCase):
+    setUp = Storage.setUp
+    save = Storage.save
+    entry = Storage.entry
+
+    def test_save_reset_and_check(self):
+        check = {"state": "finished", "exit_code": 3, "output": "o", "script_sha256": "0" * 64, "run_id": RUN_ID,
+                 "duration_ms": 1, "time": 2.0}
+        self.assertEqual(finding_poc.current_script(self.base, None), (None, False))
+        self.save(script="print(1)\n", script_check=check)
+        self.assertEqual(finding_poc.current_script(self.base, self.entry()), ("print(1)\n", False))
+        self.assertEqual(finding_poc.current_script_check(self.base, self.entry()), check)
+        self.save(plan=None, check=None)
+        self.assertEqual(self.entry()["script"], "print(1)\n")
+        self.save(script=None)
+        self.assertEqual((self.entry()["script"], self.entry()["script_check"]), (None, None))
+
+    def test_a_changed_base_keeps_the_script_and_marks_it(self):
+        other = dict(self.base, title="Another test")
+        self.save(script="print(1)", plan=None, check={"state": "error"}, script_check={"state": "finished"})
+        self.assertEqual(finding_poc.current_script(other, self.entry()), ("print(1)", True))
+        self.assertIsNone(finding_poc.current_script_check(other, self.entry()))
+        self.save(base=other, check={"state": "timeout"})
+        self.assertEqual((self.entry()["script"], self.entry()["script_check"]), ("print(1)", None))
+        self.save(base=other, script="print(1)")
+        self.assertEqual(finding_poc.current_script(other, self.entry()), ("print(1)", True), "not edited")
+        self.save(base=other, script="print(2)")
+        self.assertEqual(finding_poc.current_script(other, self.entry()), ("print(2)", False))
+
+    def test_entries_of_the_earlier_version(self):
+        path = self.folder / finding_poc.POCS_NAME
+        old = {"base": finding_poc._base_digest(self.base), "plan": None, "check": {"state": "reproduced"}}
+        path.write_text(json.dumps({"schema": 1, "findings": {self.ident: old}}))
+        self.assertEqual(finding_poc.current_script(self.base, self.entry()), (None, False))
+        self.assertIsNone(finding_poc.current_script_check(self.base, self.entry()))
+        self.assertEqual(finding_poc.current_check(self.base, self.entry()), {"state": "reproduced"})
+        self.save(script="x = 1")
+        self.assertEqual(finding_poc.current_script(self.base, self.entry()), ("x = 1", False))
+        for script in (1, "", "a\x00", "x" * (poc_plan.SCRIPT_LIMIT + 1)):
+            self.assertEqual(finding_poc.current_script(self.base, {"script": script}), (None, False))
+
+    def test_the_size_limit_never_drops_an_edited_script(self):
+        big = "x" * poc_plan.SCRIPT_LIMIT
+        with patch.object(finding_poc, "POCS_FILE_LIMIT", 3 * poc_plan.SCRIPT_LIMIT):
+            self.save(ident="F%016d" % 1, plan=None)
+            self.save(ident="F%016d" % 2, script=big)
+            self.save(ident="F%016d" % 3, script=big)
+            self.assertEqual(len(finding_poc.read_pocs(self.folder)), 3)
+            with self.assertRaises(ValueError):
+                self.save(ident="F%016d" % 4, script=big)
+        self.assertEqual(sorted(finding_poc.read_pocs(self.folder)), ["F%016d" % n for n in (1, 2, 3)])
+        # Room for what is there: the next entry pushes out the one without a script.
+        with patch.object(finding_poc, "POCS_FILE_LIMIT", (self.folder / finding_poc.POCS_NAME).stat().st_size):
+            self.save(ident="F%016d" % 4, plan=None)
+        self.assertEqual(sorted(finding_poc.read_pocs(self.folder)), ["F%016d" % n for n in (2, 3, 4)])
+
+
 class Run(unittest.TestCase):
     def test_statuses(self):
         request = finding_poc.poc_request(RUN_ID, build("cvm-xss")[0]["plan"], {"EXPECT": "unused"},
                                           {"user": "cvm_a", "password": "x"}, "")
-        self.assertEqual((request["values"], request["account"]), ({}, None))
+        self.assertEqual((request["values"], request["account"], request["script"]), ({}, None, None))
+        edited = finding_poc.poc_request(RUN_ID, request["plan"], {}, None, "", "print(1)")
+        self.assertEqual(edited["script"], "print(1)")
+        self.assertIsNone(poc_plan.validate_poc_request(edited))
         result = poc_plan.make_poc_result(RUN_ID, "reproduced", "RESULT: reproduced", "0" * 64, 3)
         for reply, expected in (((200, result), result), ((200, {"state": "reproduced"}), "failed"),
                                 ((200, dict(result, run_id="b" * 32)), "failed"), ((503, None), "busy"),
