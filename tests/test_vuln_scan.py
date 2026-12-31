@@ -53,7 +53,7 @@ class FacadeTests(TestCase):
     def test_merges_engines_and_counts(self):
         report = self.report
         self.assertEqual(report["schema"], 1)
-        self.assertEqual(report["engines"], {"taint": 6, "entry_points": 2})
+        self.assertEqual(report["engines"], {"taint": 7, "entry_points": 2})
         classes = {item["class"] for item in report["findings"]}
         self.assertIn("sqli", classes)
         self.assertIn("missing_authorization", classes)
@@ -147,6 +147,22 @@ class SarifTests(TestCase):
             self.assertNotIn(fragment, text)
 
 
+class PackageTests(TestCase):
+    def test_composer_packages_of_an_application_are_left_out(self):
+        bad = b"<?php echo $_GET['a'];"
+        sources = [("a.php", bad), ("lib/vendor/autoload.php", b"<?php"), ("lib/vendor/x/y.php", bad),
+                   ("lib/vendor/composer/autoload_real.php", b"<?php"), ("vendor/own.php", bad)]
+        paths = lambda report: sorted(f["sink"]["path"] for f in report["findings"])
+        report = run_scan(sources, tables={})
+        self.assertEqual(paths(report), ["a.php", "vendor/own.php"])
+        self.assertIn("The Composer packages in lib/vendor/ were not analysed.", report["limitations"])
+        table = b"<?php $cw = array(" + b"600," * 20000 + b");"
+        report = run_scan([("a.php", bad), ("font.php", table), ("big.php", table + b" echo $_GET['b'];")], tables={})
+        self.assertEqual(paths(report), ["a.php", "big.php"])
+        self.assertIn("1 large file(s) that hold only data were not analysed.", report["limitations"])
+        self.assertEqual(len(paths(run_scan(sources))), 3)  # a plugin: its packages are a part of it
+
+
 class CliTests(TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -166,7 +182,7 @@ class CliTests(TestCase):
         self.assertIn("Coverage: 2 files", out)
         code, out, _ = run_cli(str(self.project), "--format", "json", "--fail-on", "none")
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)["engines"], {"taint": 6, "entry_points": 2})
+        self.assertEqual(json.loads(out)["engines"], {"taint": 7, "entry_points": 2})
         target = self.root / "out.sarif"
         code, out, _ = run_cli(str(self.project), "--format", "sarif", "--output", str(target), "--fail-on", "low")
         self.assertEqual((code, out), (1, ""))

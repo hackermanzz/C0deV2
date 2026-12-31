@@ -239,13 +239,19 @@ def is_testable(finding, standalone=False):
     return bool(testable_entries(finding, standalone)) and bool(oracles_for(finding, standalone))
 
 
+PAGE_ROUTE = re.compile(r"(?!.*\.\.)[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}")
+
+
 def finding_digest(finding, page=None):
     """Bounded subset of a finding that the worker sends to the helper. `page` is {"id", "path"}: the entry of a
-    standalone application that the test requests, with its file in the archive."""
+    standalone application that the test requests, with its file in the archive, and "route" if the web server does
+    not serve that file."""
     entries = [{key: entry.get(key) for key in ("id", "kind", "hook", "route", "methods", "unauthenticated")}
                for entry in testable_entries(finding, page is not None)][:8]
     if page is not None:
-        entries = [dict(entry, path=page["path"]) for entry in entries if entry["id"] == page["id"]]
+        # `route`: the URL of a page that only a front controller includes.
+        entries = [dict(entry, path=page["path"], route=page.get("route")) for entry in entries
+                   if entry["id"] == page["id"]]
     return {"id": finding["id"], "class": finding.get("class"), "rule": finding.get("rule"),
             "title": str(finding.get("title", ""))[:200], "entries": entries,
             "sink": {"path": (finding.get("sink") or {}).get("path"),
@@ -992,7 +998,7 @@ def _is_login(item, roles, name):
 APP_KEYS = {"php", "php_source", "web_root", "url_path", "siblings", "database", "env", "sql_file", "sql_mode",
             "sql_server"}
 DATABASE_KEYS = {"host", "port", "user", "password", "name"}
-PHP_SOURCES = ("operator", "sql file", "default")
+PHP_SOURCES = ("operator", "sql file", "composer", "default")
 DB_HOST = re.compile(r"(?=.{1,120}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*")
 DB_NAME = re.compile(r"[A-Za-z0-9_$-]{1,64}")
 RESERVED_DATABASES = ("mysql", "sys", "information_schema", "performance_schema")
@@ -1040,8 +1046,12 @@ def database_problem(database):
 def validate_app(app):
     """Return None when the start plan of a standalone application is acceptable, else a short reason."""
     try:
-        if not isinstance(app, dict) or set(app) != APP_KEYS:
+        if not isinstance(app, dict) or set(app) - {"config_copy"} != APP_KEYS:
             return "The start plan has unexpected keys."
+        copy = app.get("config_copy")  # a sample configuration file that also gets the name of the real one
+        if copy is not None and not (isinstance(copy, dict) and set(copy) == {"from", "to"} and all(
+                _archive_path(path) and path.lower().endswith(".php") for path in copy.values())):
+            return "The configuration file is not usable."
         if app["php"] not in PHP_CHOICES or app["php_source"] not in PHP_SOURCES:
             return "Unknown PHP version."
         if not _archive_path(app["web_root"], empty=True) or type(app["siblings"]) is not bool:

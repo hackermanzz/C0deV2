@@ -3,7 +3,8 @@
 A guard is an earlier ``if`` that stops the page. It can be in the same block, in the top level of an included
 file, or in the top level of a called project function. ``session_keys`` tells which conditions need a session.
 ``guest_keys`` tells which keys a visitor gets without a login. ``php8_open_checks`` finds the login checks that
-work on PHP 7 and stop nobody on PHP 8.
+work on PHP 7 and stop nobody on PHP 8. ``url_open_checks`` finds the login checks that the URL can skip, and
+``redirect_open_checks`` those that redirect and do not stop.
 """
 
 from __future__ import annotations
@@ -25,6 +26,9 @@ WRITES = frozenset({"assignment_expression", "augmented_assignment_expression",
                     "reference_assignment_expression"})
 MAX_GUARD_DEPTH = 3  # includes and calls that are followed to find a guard
 MAX_VALUE_DEPTH = 40
+LOCATION = re.compile(rb"(?i)['\"]\s*location\s*:")
+URL_TEXT = re.compile(rb"\$_SERVER\s*\[\s*['\"](?:PHP_SELF|REQUEST_URI|PATH_INFO|QUERY_STRING)['\"]\s*\]")
+ROOT = "\0root/"  # start of an include path that is known from the project folder
 
 
 def _text(node):
@@ -134,38 +138,84 @@ def included(project, f, node, page):
 
     A relative path is looked for next to the including file, then next to the page.
     """
-    value = _strip(node.named_children[0])
-    anchored = False
-    if value.type == "binary_expression" and _operator(value) == ".":
-        left = value.child_by_field_name("left")
-        directory = _text(left) == "__DIR__" or _function(left) == "dirname" and "__FILE__" in _text(left) \
-            and _text(left).count("(") == 1
-        if not directory:
-            return None
-        anchored, value = True, value.child_by_field_name("right")
-    text = project.string_value(f, value)
-    if not text or text.startswith("/") and not anchored:
+    text = _path_text(project, f, _strip(node.named_children[0]))
+    if not text:
         return None
-    for base in (f.path,) if anchored else (f.path, page):
-        path = posixpath.normpath(posixpath.join(posixpath.dirname(base), text.lstrip("/")))
+    if text.startswith(ROOT):
+        bases = ("",)
+    elif text.startswith("/"):
+        return None
+    else:
+        bases = (posixpath.dirname(f.path), posixpath.dirname(page))
+    for base in bases:
+        path = posixpath.normpath(posixpath.join(base, text.removeprefix(ROOT).lstrip("/")))
         if path in project.files:
             return path if project.files[path].valid else None
     return None
 
 
+def _path_text(project, f, node, depth=0):
+    """The text of an include path, or None. ``ROOT`` stands for the folder of the uploaded project."""
+    if depth > MAX_VALUE_DEPTH:
+        return None
+    if node.type == "binary_expression" and _operator(node) == ".":
+        parts = [_path_text(project, f, _strip(node.child_by_field_name(side)), depth + 1) for side in ("left", "right")]
+        return None if None in parts else "".join(parts)
+    text = _text(node)
+    if node.type == "name":
+        if text == "__FILE__":
+            return ROOT + f.path
+        if text == "__DIR__":
+            return ROOT + posixpath.dirname(f.path)
+        if text in ("DIRECTORY_SEPARATOR", "DS"):
+            return "/"
+    if _function(node) == "dirname":
+        arguments = [_strip(_named(item)[-1]) for item in _named(node.child_by_field_name("arguments"))]
+        path = _path_text(project, f, arguments[0], depth + 1) if arguments else None
+        levels = _text(arguments[1]) if len(arguments) > 1 else "1"
+        if path is None or not path.startswith(ROOT) or not levels.isdigit():
+            return None
+        path = path.removeprefix(ROOT)
+        for _ in range(int(levels)):
+            path = posixpath.dirname(path)
+        return ROOT + path
+    return project.string_value(f, node)
+
+
 def _called(project, f, node):
     """The unit of the one project function that a call runs, or None."""
+    units = set(_definitions(project, f, node))
+    return units.pop() if len(units) == 1 else None
+
+
+def _definitions(project, f, node):
+    """The units of the project functions with the name that a call uses."""
     name = _function(node)
     if not name:
-        return None
+        return []
     namespace = f.namespace_at(node.start_byte)
     spelled = _text(node.child_by_field_name("function"))
     candidates = [name] if spelled.startswith("\\") or not namespace else ["%s\\%s" % (namespace, name), name]
     for candidate in candidates:
         units = project.functions.get(php_fold(candidate))
         if units:
-            return units[0] if len(set(units)) == 1 else None
-    return None
+            return units
+    return []
+
+
+def _included_files(project, path):
+    """The file and all files that it includes. Read once per file."""
+    if path not in project.included_files:
+        found, pending = {path}, [path]
+        while pending:
+            f = project.files[pending.pop()]
+            for node in _walk(f.root) if f.valid else ():
+                target = included(project, f, node, path) if node.type in INCLUDES else None
+                if target is not None and target not in found:
+                    found.add(target)
+                    pending.append(target)
+        project.included_files[path] = found
+    return project.included_files[path]
 
 
 def stops(body, returns=True):
@@ -231,7 +281,7 @@ def session_keys(project, conditions, guest=frozenset(), php7=False):
     """
     needed = set()
     for f, condition, want, values in conditions:
-        if b"_SESSION" not in f.data:
+        if b"_SESSION" not in f.data and b"(" not in condition.text:  # a called function can read the session
             continue
         value, keys = _value(project, f, condition, guest=guest, php7=php7)
         if value is _UNKNOWN or not keys:
@@ -246,6 +296,15 @@ def session_keys(project, conditions, guest=frozenset(), php7=False):
         if holds != want:
             needed |= keys
     return sorted(needed)
+
+
+def _never(project, conditions):
+    """True when a condition is false for each visitor, for example ``PHP_SAPI === 'cli'``."""
+    for f, condition, want, values in conditions:
+        value, keys = _value(project, f, condition) if values is None else (_UNKNOWN, set())
+        if value is not _UNKNOWN and not keys and _truthy(value) != want:
+            return True
+    return False
 
 
 def guest_keys(project, php7=False):
@@ -264,14 +323,15 @@ def guest_keys(project, php7=False):
             node, page_code = stack.pop()
             page_code = page_code and node.type not in FUNCTION_NODES
             stack.extend((child, page_code) for child in node.named_children)
-            login = login or _reads_password(project, f, node)
+            login = login or reads_password(project, f, node)
             if page_code and node.type in WRITES:
                 key = _session_read(project, f, node.child_by_field_name("left"))[1]
                 if key is not None and not (node.type == "assignment_expression"
                                             and _empty_constant(project, f, node.child_by_field_name("right"))):
                     found.append((key, node))
         if not login:
-            writes += [(key, conditions(project, f, node)) for key, node in found]
+            writes += [(key, needed) for key, needed in ((key, conditions(project, f, node)) for key, node in found)
+                       if not _never(project, needed)]
     guest = set()
     while True:  # a page can set a key behind a guest key
         new = {key for key, needed in writes if key not in guest
@@ -281,7 +341,7 @@ def guest_keys(project, php7=False):
         guest |= new
 
 
-def _reads_password(project, f, node):
+def reads_password(project, f, node):
     """True when the node reads a password field of the request."""
     if node.type == "subscript_expression":
         base = node
@@ -384,6 +444,68 @@ def php8_open_checks(project):
     return pages
 
 
+def url_open_checks(project):
+    """[(file, condition node, keys)] of the login checks that a visitor can skip with the URL.
+
+    Such a check has an exception for some pages, for example
+    ``!$_SESSION['id'] && strpos($_SERVER['PHP_SELF'], 'index.php') === false``. PHP_SELF contains the text that
+    follows the file name in the URL, so ``page.php/index.php`` runs ``page.php`` and meets the exception.
+    """
+    guest = guest_keys(project)
+    found = []
+    for f in project.files.values():
+        for node in _walk(f.root) if f.valid and b"_SESSION" in f.data and URL_TEXT.search(f.data) else ():
+            if node.type not in ("if_statement", "else_if_clause") or not _turns_away(node, False):
+                continue
+            condition = node.child_by_field_name("condition")
+            parts, stack = [], [condition]
+            while stack:
+                part = _strip(stack.pop())
+                if part.type == "binary_expression" and _operator(part) in ("&&", "and"):
+                    stack += [part.child_by_field_name("left"), part.child_by_field_name("right")]
+                else:
+                    parts.append((part, *_value(project, f, part, guest=guest)))
+            keys = set().union(*(keys for _, value, keys in parts if value is not _UNKNOWN))
+            if keys and all(value is _UNKNOWN or _truthy(value) for _, value, _ in parts) \
+                    and any(value is _UNKNOWN and URL_TEXT.search(part.text) for part, value, _ in parts):
+                found.append((f, condition, sorted(keys)))
+    return found
+
+
+def redirect_open_checks(project):
+    """[(file, condition node, keys)] of the login checks that send a redirect and do not stop the code behind them.
+
+    ``header('Location: ...')`` does not end a PHP page. Without ``exit``, a visitor gets the code after the check.
+    """
+    guest = guest_keys(project)
+    found = []
+    for f in project.files.values():
+        for node in _walk(f.root) if f.valid and b"_SESSION" in f.data else ():
+            if node.type != "if_statement" or any(c.type in ("else_clause", "else_if_clause") for c in node.named_children):
+                continue
+            body, condition = node.child_by_field_name("body"), node.child_by_field_name("condition")
+            keys = session_keys(project, [(f, condition, False, None)], guest)
+            if keys and any(_function(n) == "header" and LOCATION.search(n.text) for n in _walk(body)) \
+                    and not any(_exits(n) or n.type in ("return_statement", "throw_expression") for n in _walk(body)) \
+                    and (_runs_after(node) or _in_function(node)):
+                found.append((f, condition, keys))
+    return found
+
+
+def _in_function(node):
+    while node is not None and node.type not in FUNCTION_NODES:
+        node = node.parent
+    return node is not None
+
+
+def _runs_after(node):
+    """True when page code follows a statement."""
+    sibling = node.next_named_sibling
+    while sibling is not None and sibling.type in ("comment", "text_interpolation", "php_tag"):
+        sibling = sibling.next_named_sibling
+    return sibling is not None
+
+
 def _walk(root, skip=frozenset()):
     """The nodes below ``root`` in source order, without the nodes of the types in ``skip``."""
     stack = [root]
@@ -406,7 +528,30 @@ def _turns_away(branch, want):
                for body in bodies)
 
 
-def _value_node(node):
+def _last_writes(project, f, scope):
+    """{variable name: its assignments and ``foreach`` loops in the scope, in source order}. Read once per scope."""
+    key = f.path, scope.start_byte, scope.end_byte
+    writes = project.scope_writes.get(key)
+    if writes is None:
+        writes = project.scope_writes[key] = {}
+        stack = [scope]
+        while stack:
+            current = stack.pop()
+            names = ()
+            if current.type == "foreach_statement":
+                names = {name for c in _named(current)[1:2] for name in re.findall(r"\$\w+", _text(c))}
+            elif current.type in WRITES:
+                left = current.child_by_field_name("left")
+                while left is not None and left.type == "subscript_expression":
+                    left = left.children[0]
+                names = (_text(left).lstrip("&"),) if left is not None else ()
+            for name in names:
+                writes.setdefault(name, []).append(current)
+            stack.extend(c for c in reversed(current.named_children) if c.type not in FUNCTION_NODES)
+    return writes
+
+
+def _value_node(project, f, node):
     """For a variable, the right side of its last assignment when that one always runs. Else the node."""
     while True:
         node = _strip(node)
@@ -415,19 +560,8 @@ def _value_node(node):
         scope = node
         while scope.parent is not None and scope.type not in FUNCTION_NODES:
             scope = scope.parent
-        last, stack = None, [scope]
-        while stack:
-            current = stack.pop()
-            left = current.child_by_field_name("left") if current.type in WRITES else None
-            if current.type == "foreach_statement":
-                left = next((c for c in _named(current)[1:2] if _text(node) in re.findall(r"\$\w+", _text(c))), None)
-            while left is not None and left.type == "subscript_expression":
-                left = left.children[0]
-            if left is not None and current.end_byte <= node.start_byte \
-                    and (current.type == "foreach_statement" or _text(left).lstrip("&") == _text(node)) \
-                    and (last is None or current.start_byte > last.start_byte):
-                last = current
-            stack.extend(c for c in current.named_children if c.type not in FUNCTION_NODES)
+        last = next((write for write in reversed(_last_writes(project, f, scope).get(_text(node), ()))
+                     if write.end_byte <= node.start_byte), None)
         if last is None or last.type != "assignment_expression" or not _always_before(last, node):
             return node
         node = last.child_by_field_name("right")
@@ -477,8 +611,8 @@ def _value(project, f, node, depth=0, guest=frozenset(), php7=False):
     unknown = _UNKNOWN, set()
     if depth > MAX_VALUE_DEPTH:
         return unknown
-    node = _value_node(node)
-    value = lambda item: _value(project, f, item, depth + 1, guest, php7)
+    node = _value_node(project, f, node)
+    value = lambda item, file=f: _value(project, file, item, depth + 1, guest, php7)
     kind = node.type
     if kind in ("string", "encapsed_string"):
         text = project.string_value(f, node)
@@ -490,6 +624,8 @@ def _value(project, f, node, depth=0, guest=frozenset(), php7=False):
         return _text(node).lower() == "true", set()
     if kind == "null":
         return None, set()
+    if _text(node) in ("PHP_SAPI", "php_sapi_name()"):
+        return "apache2handler", set()  # a visitor never runs a page on the command line
     if kind == "subscript_expression":
         read, key = _session_read(project, f, node)
         if not read or key is None or key in guest or _sets_session_key(project, f, node, key):
@@ -552,7 +688,47 @@ def _value(project, f, node, depth=0, guest=frozenset(), php7=False):
             # count(null) is a fatal error on PHP 8, so such a check does not open there: no PHP 7 value.
             return (0, keys) if inner is None and not php7 else unknown
         return _apply((name,), inner), keys
-    return unknown
+    # Two files can each define the function, for example one for phones. The file that is included defines it. When
+    # that is not known, the definitions must agree.
+    results, units = [], _definitions(project, f, node) if name else []
+    if len(units) > 1:
+        units = [unit for unit in units if unit[0] in _included_files(project, f.path)] or units
+    for unit in units:
+        key = unit, frozenset(guest), php7
+        if key not in project.returned:
+            project.returned[key] = unknown  # for a function that calls itself
+            project.returned[key] = _returned(project, unit, value)
+        results.append(project.returned[key])
+    if not results or any(found != results[0][0] or type(found) is not type(results[0][0]) for found, _ in results):
+        return unknown
+    return results[0][0], set.intersection(*(keys for _, keys in results))
+
+
+def _returned(project, unit, value):
+    """What a project function returns when it only reads values, for example ``return isset($_SESSION['id']);``."""
+    declaration = project.values.unit_node(unit)
+    body = declaration.child_by_field_name("body") if declaration is not None else None
+    f = project.files[unit[0]]
+    statements, decided = _named(body) if body is not None else [], set()
+    while statements:
+        statement = statements.pop(0)
+        if statement.type == "return_statement" and statement.named_children:
+            found, keys = value(statement.named_children[0], f)
+            return (found, keys | decided) if found is not _UNKNOWN else (_UNKNOWN, set())
+        if statement.type == "if_statement":
+            found, keys = value(statement.child_by_field_name("condition"), f)
+            others = [item for item in statement.named_children if item.type in ("else_clause", "else_if_clause")]
+            if found is _UNKNOWN or any(item.type == "else_if_clause" for item in others):
+                break
+            decided |= keys
+            branch = statement if _truthy(found) else others[0] if others else None
+            branch = branch.child_by_field_name("body") if branch is not None else None
+            if branch is not None:
+                statements = (_named(branch) if branch.type == "compound_statement" else [branch]) + statements
+        elif statement.type != "global_declaration" and not (
+                statement.type == "expression_statement" and _function(_strip(statement.named_children[0])) == "session_start"):
+            break
+    return _UNKNOWN, set()
 
 
 # -- PHP values ---------------------------------------------------------------

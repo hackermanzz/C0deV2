@@ -21,7 +21,7 @@ from codevisor.sandbox import confirm_environment as environment
 from codevisor.sandbox import confirm_plugin as plugin
 from codevisor.sandbox import confirm_sandbox as sandbox_module
 from codevisor.sandbox.confirm_link import ADDRESS, ConfirmLink
-from codevisor.sandbox.confirm_protocol import (CONFIRM_TIMEOUT, LIMITS, MAX_OBSERVATIONS, MAX_OPEN_SANDBOXES, PAGE_TEMPLATE,
+from codevisor.sandbox.confirm_protocol import (CONFIRM_TIMEOUT, LIMITS, MAX_OBSERVATIONS, MAX_OPEN_SANDBOXES, PAGE_ROUTE, PAGE_TEMPLATE,
                               RUN_ID, make_result, make_start_result, schema_label, validate_run_request, validate_sandbox, validate_start_request,
                               validate_transcript)
 from codevisor.sandbox.confirm_standalone import StandaloneSandbox, site_files, site_target
@@ -255,6 +255,9 @@ class Helper:
         app, entry = request["app"], next(item for item in request["finding"]["entries"]
                                           if item["id"] == request["spec"]["entry_id"])
         target = site_target(entry["path"], app)
+        route = entry.get("route")
+        if (target is None or not target.startswith("html/")) and isinstance(route, str) and PAGE_ROUTE.fullmatch(route):
+            target = "html/" + route
         if target is None or not target.startswith("html/"):
             raise Outcome("not_testable", "no_request", "The web server of the application does not serve the page %s"
                           % entry["path"][-200:])

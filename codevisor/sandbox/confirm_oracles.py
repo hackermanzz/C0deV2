@@ -280,6 +280,7 @@ _SENT = re.compile(r"^(?:\d{6}[ \t]+\d{1,2}:\d\d:\d\d)?[ \t]+(\d+) ([A-Z][A-Za-z
 # entry starts on the same line.
 _REFUSED = re.compile(r"\d{4}-\d\d-\d\d +\d{1,2}:\d\d:\d\d (\d+) [^\n]*? ERROR (\d+): ")
 STATEMENT_SHOWN = 2000
+NO_SUCH_NAME = (1049, 1054, 1109, 1146)  # no such database, column, table of the statement, table
 
 
 def _flat(text):
@@ -364,7 +365,8 @@ def _refusal(item):
 
 def query_accepted(obs):
     """Confirmed only when the value leaves its string in the finding's own statement and the database accepts that
-    statement, and when it accepts the same statement with a neutral value too."""
+    statement, and when it accepts the same statement with a neutral value too. For a value in the name of a table
+    or column, an error about the shortened name is the acceptance."""
     token, place = obs["marker"], "%s line %d" % (obs["statement"]["path"][-120:], obs["statement"]["line"])
     neutral, marked = page_statements(obs, "neutral"), page_statements(obs, "attack")
     if not marked and not neutral:
@@ -381,6 +383,13 @@ def query_accepted(obs):
                              "evidence." % place,)
         return ("not_testable", "statement_refused", "The database did not accept the statement at %s with a neutral "
                 "value%s." % (place, ", " + _refusal(refused) if refused else ""))
+    changed = next((item for item in outside if item["error"] and item["error"]["code"] in NO_SUCH_NAME
+                    and obs["attack"]["value"] in item["error"]["message"]), None)
+    if changed:
+        # The database looks for a name only after it read the whole statement, so its new structure was accepted.
+        return CONFIRMED + ("The value ended the name of a table or column in the statement at %s and added a comment. "
+                            "The database read the changed statement and looked for the shorter name (%s)."
+                            % (place, _refusal(changed)),)
     if refused:
         return "not_testable", "statement_refused", "%s at %s (%s)." % (
             "The value left its place, but the database refused the statement" if outside

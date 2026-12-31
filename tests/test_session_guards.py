@@ -107,6 +107,11 @@ class ExposureTests(unittest.TestCase):
             with self.subTest(include):
                 self.open(include + "\n" + SINK, auth=GUARD)
 
+    def test_include_path_from_the_folder_of_the_file(self):
+        for path in ("dirname(__FILE__) . DIRECTORY_SEPARATOR . 'auth.php'", "__DIR__ . '/inc/../auth.php'",
+                     "dirname(__FILE__, 2) . '/app/auth.php'", "dirname(__DIR__) . '/app/auth.php'"):
+            self.closed("include %s;\n%s" % (path, SINK), auth=GUARD)
+
     def test_include_loop_and_depth(self):
         self.open("include 'a.php';\n" + SINK, a="include 'b.php';", b="include 'a.php';")
         self.closed("include 'a.php';\n" + SINK, a="include 'b.php';", b="include 'c.php';", c=GUARD)
@@ -118,6 +123,82 @@ class ExposureTests(unittest.TestCase):
         self.closed("include 'f.php';\ncheck_login();\n" + SINK, f=check)
         self.open("include 'f.php';\n" + SINK, f=check)
         self.open("include 'f.php';\ncheck_login();\n" + SINK, f=check, g=check)
+
+    def test_login_check_whose_function_returns_a_session_value(self):
+        page = "include 'f.php';\nif(!is_admin()) " + EXIT + "\n$p = $_POST['db_password'];\n" + SINK
+        for body in ("return array_key_exists('level', $_SESSION) && $_SESSION['level'] === $GLOBALS['ADMIN'];",
+                     "global $x; session_start(); return isset($_SESSION['id']);",
+                     "if (isset($_SESSION['id'])) { return true; } return false;",
+                     "if (empty($_SESSION['id'])) { return false; } else { return $_GET['a']; }"):
+            self.closed(page, f="function is_admin() { %s }" % body)
+        for body in ("return isset($_SESSION['id']) || $_GET['a'];", "return load($_SESSION['id']);", "log(1); return false;",
+                     "if ($_GET['a']) { return true; } return isset($_SESSION['id']);", "return is_admin();", ""):
+            self.open(page, f="function is_admin() { %s }" % body)
+
+    def test_login_check_that_two_files_define(self):
+        page = "include 'f.php';\nif(!is_admin()) " + EXIT + "\n" + SINK
+        check = "function is_admin() { return isset($_SESSION['%s']); }"
+        self.closed(page, f=check % "id", mobile="function is_admin() { return true; }")
+        self.open(page, f="function is_admin() { return true; }", mobile=check % "id")
+        page = page.replace("'f.php'", "$_GET['a'] . '.php'")  # the file is not known
+        self.closed(page, f=check % "id", mobile=check % "id")
+        self.open(page, f=check % "id", mobile="function is_admin() { return true; }")
+        self.open(page, f=check % "id", mobile=check % "other")
+
+    def test_session_value_of_a_command_line_script(self):
+        for guard in ("if(PHP_SAPI !== 'cli') { exit; }", "if(php_sapi_name() != 'cli') die();"):
+            self.closed(GUARD + SINK, test=guard + "\n$_SESSION['id'] = 1;")
+        self.open(GUARD + SINK, test="if(PHP_SAPI === 'cli') { exit; }\n$_SESSION['id'] = 1;")
+
+    def test_login_check_that_cannot_be_proven(self):
+        likely = ("possibly_authenticated", False)
+        user = "$user = $_SESSION['user_id']; $row = load($user);"
+        exits = "function do_login() { %s if(!$row) { form(); } else { return; } exit; }" % user
+        asks = "class Auth { static function check_user() { %s return $row; } }" % user
+        page = "include 'f.php';\n%s\n" + SINK
+        self.assertEqual(reach(page % "do_login();", f=exits), likely)
+        self.assertEqual(reach(page % ("if(!Auth::check_user()) " + EXIT), f=asks), likely)
+        self.assertEqual(reach("include 'g.php';\n" + SINK, g="include 'f.php';\ndo_login();", f=exits), likely)
+        for call in ("if($_GET['a']) { do_login(); }", "", "Auth::check_user();"):
+            self.open(page % call, f=exits + asks)
+        self.open("include 'f.php';\n" + SINK + "\ndo_login();", f=exits)
+        for condition in ("Auth::check_user() === false", "$_GET['a'] || !Auth::check_user()"):
+            self.assertEqual(reach(page % ("if(%s) %s" % (condition, EXIT)), f=asks), likely, condition)
+        # A login page sends away a visitor who is logged in, and `&&` can have a part that the visitor chooses.
+        for condition in ("Auth::check_user()", "Auth::check_user() !== false", "!Auth::check_user() && $_GET['a']"):
+            self.open(page % ("if(%s) %s" % (condition, EXIT)), f=asks)
+        self.open(page % "do_login();\n$p = $_POST['password'];", f=exits)
+        early = {"f": exits + " function run($con) { %s }" % SINK, "top": "run($con);"}
+        self.open("include 'f.php';\ninclude 'top.php';\n$a = $_GET['a'];\ndo_login();\nrun($con);", **early)
+
+    def test_visitor_decides_a_part_of_the_check(self):
+        for part in ("strpos($_SERVER['PHP_SELF'], 'index.php') === false", "!isset($_GET['public'])"):
+            self.open("if(!$_SESSION['id'] && %s) %s\n%s" % (part, EXIT, SINK))
+
+    def test_part_that_only_runs_when_it_is_included(self):
+        for guard in ("defined('APP') || exit;", "if (!defined('APP')) { die('no'); }"):
+            part = "%s\n$con = mysqli_connect('h', 'u', 'p', 'd');\n%s" % (guard, SINK)
+            self.closed("$a = $_GET['a'];\n" + GUARD + "include 'part.php';", part=part)
+            self.open("$a = $_GET['a'];\ninclude 'part.php';\n" + GUARD, part=part)
+            found = run_scan(members("", part=part))["findings"]
+            self.assertEqual([f["reachability"]["exposure"] for f in found], ["unknown"])
+        self.open("include 'config.php';\ndefined('DB') || exit;\n" + SINK, config="define('DB', 1);")
+
+    def test_shared_function_that_sends_every_statement(self):
+        shared = "function run($sql) { global $con; return mysqli_query($con, $sql); }"
+        call = "run(\"SELECT a FROM t WHERE b='\" . $_GET['q'] . \"'\");"
+        found = run_scan(members("include 'h.php';\n$x = $_GET['x'];\n" + GUARD + call, h=shared,
+                                 other="include 'h.php';\n" + call))["findings"]
+        self.assertEqual({f["source"]["path"]: f["reachability"]["exposure"] for f in found},
+                         {"app/page.php": "authenticated", "app/other.php": "unauthenticated"})
+        self.assertEqual({len(f["reachability"]["entries"]) for f in found}, {1})
+
+    def test_helper_that_reads_the_request_for_every_page(self):
+        helper = "function arg($k) { return $_GET[$k]; }"
+        sink = "mysqli_query($con, \"SELECT a FROM t WHERE b='\" . arg('q') . \"'\");"
+        found = run_scan(members("include 'h.php';\n$x = $_GET['x'];\n" + GUARD + sink, h=helper,
+                                 other="include 'h.php';\n$x = $_GET['x'];\narg('z');"))["findings"]
+        self.assertEqual([f["reachability"]["exposure"] for f in found], ["authenticated"])
 
     def test_sink_in_a_function(self):
         function = "function run($con) { %s }\n" % SINK

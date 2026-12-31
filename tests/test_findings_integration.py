@@ -64,6 +64,20 @@ class FindingsIntegrationTests(TestCase):
         backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode=mode)
         return folder
 
+    def test_source_that_is_not_utf_8(self):
+        folder = self.root / "latin"
+        folder.mkdir()
+        archive = folder / "app.zip"
+        with ZipFile(archive, "w") as bundle:
+            bundle.writestr("page.php", "<?php // caf\xe9\nfunction f() { echo 'caf\xe9' . $_GET['a']; }\nf();\n".encode("latin-1"))
+            bundle.writestr("other.php", "<?php echo $_GET['b'];\n")
+        backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
+        found = {item["sink"]["path"]: item for item in self.report(folder)["findings"]}
+        self.assertEqual(set(found), {"source/page.php", "source/other.php"})
+        view = self.page("/studio/latin?view=findings&finding=" + found["source/page.php"]["id"])
+        link = next(iter(view.xpath("//article[@id='finding-detail']//a[contains(@href, 'view=source')]/@href")))
+        self.assertIn("function f() { echo 'caf\ufffd'", self.page(link).text_content())
+
     def page(self, url, client=None):
         response = (client or self.client).get(url)
         self.assertEqual(response.status_code, 200, url)
@@ -84,7 +98,7 @@ class FindingsIntegrationTests(TestCase):
                 publish.assert_called_once()
                 report = self.report(folder)
                 self.assertEqual((report["schema"], report["state"]), (1, "ready"))
-                self.assertEqual(report["engines"], {"taint": 6, "entry_points": 2})
+                self.assertEqual(report["engines"], {"taint": 7, "entry_points": 2})
                 self.assertIn("sqli", report["counts"]["by_class"])
                 finding = self.sqli(folder)
                 self.assertEqual(finding["sink"]["path"], "source/plugin.php")

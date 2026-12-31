@@ -4,7 +4,7 @@
                    [--fail-on high|medium|low|none] [--max-findings N] [--standalone]
 
 ``--standalone`` says that the target is a standalone PHP application. The scan then also reports stored
-cross-site scripting.
+cross-site scripting, and it leaves out the Composer packages.
 
 Static analysis only: PHP and VLD are never run. Exit status is 1 when a finding
 reaches ``--fail-on``, 2 for input errors and 0 otherwise.

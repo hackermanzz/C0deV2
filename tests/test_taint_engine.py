@@ -198,6 +198,14 @@ class SanitizerTests(unittest.TestCase):
         report, _ = scan("<?php\n" + code + "\n")
         self.assertEqual(report["findings"], [], code)
 
+    def test_prepared_statement_as_a_callable(self):
+        prepared = "$s = $db->prepare($_GET['q']); "
+        for callable_ in ("array($s, 'bind_param')", '[$s, "bind_result"]'):
+            report, _ = scan("<?php\n" + prepared + "call_user_func_array(%s, $a);\n" % callable_)
+            self.assertNotIn("code_injection", [f["class"] for f in report["findings"]], callable_)
+        report, _ = scan("<?php\ncall_user_func_array(array($_GET['c'], 'run'), $a);\n")
+        self.assertEqual([f["class"] for f in report["findings"]], ["code_injection"])
+
     def test_all_class_sanitizers(self):
         self.assertClean("$id = intval($_GET['i']);\nmysqli_query($c, \"SELECT $id\");")
         self.assertClean("$id = (int) $_GET['i'];\nmysqli_query($c, \"SELECT $id\");")
@@ -833,7 +841,7 @@ class Q {
 
     def test_engine_version_and_limitations(self):
         report, _ = scan("<?php\n")
-        self.assertEqual(report["engine_version"], 6)
+        self.assertEqual(report["engine_version"], 7)
         self.assertEqual(report["coverage"]["property_flows"], 0)
         self.assertFalse(any("only followed inside one method" in x for x in report["limitations"]))
 
@@ -1775,7 +1783,7 @@ class HookParameterSourceTests(unittest.TestCase):
 IP = "function ip($v){ return lookup($v); }\n"                          # true_if_safe
 BAD = "function bad($v){ return lookup($v); }\n"                        # false_if_safe
 MUST = "function must($v){ if (!lookup($v)) { wp_die(); } }\n"          # exits_if_unsafe
-CLEAN = "function clean($v){ return preg_replace('/[^0-9.]/', '', $v); }\n"  # returns_clean
+CLEAN = "function clean($v){ return str_replace('<', '', $v); }\n"                # returns_clean
 
 
 def as_files(code):
@@ -1815,6 +1823,39 @@ TRUE_IP = ("ip", "true_if_safe", 0, "xss")
 FALSE_BAD = ("bad", "false_if_safe", 0, "xss")
 EXITS_MUST = ("must", "exits_if_unsafe", 0, "xss")
 RETURNS_CLEAN = ("clean", "returns_clean", 0, "xss")
+
+
+class CodeIgniterTests(unittest.TestCase):
+    HEAD = "<?php defined('BASEPATH') or exit;\nclass C extends CI_Controller { function f() { %s } }\n"
+
+    def found(self, body, head=HEAD):
+        return sorted(f["rule"] for f in scan_project([("c.php", (head % body).encode())])["findings"])
+
+    def test_request_methods(self):
+        for call in ("$this->input->post('a')", "$this->input->get_post('a')", "$this->request->getGet('a')",
+                     "request()->getPost('a')"):
+            self.assertEqual(self.found("echo %s;" % call), ["php.xss.echo"], call)
+        self.assertEqual(self.found("echo $this->input->post('a', TRUE);"), [])
+        self.assertEqual(self.found("echo $this->other->post('a');"), [])
+
+    def test_only_in_codeigniter_projects(self):
+        self.assertEqual(self.found("echo $this->input->post('a');", "<?php class C { function f() { %s } }"), [])
+
+    def test_raw_condition(self):
+        rule = ["php.sqli.query_builder_where"]
+        self.assertEqual(self.found("$d = $this->input->get('d'); $this->b->where(\"day = '\" . $d . \"'\");"), rule)
+        self.assertEqual(self.found("$d = $this->input->get('d'); $this->b->where('day', $d);"), [])
+        self.assertEqual(self.found("$d = $this->input->get('d'); $this->b->where(['day' => $d]);"), [])
+
+
+class UploadConfidenceTests(unittest.TestCase):
+    def test_another_comparison_gives_low_confidence(self):
+        code = ("<?php $e = pathinfo($_FILES['f']['name'], PATHINFO_EXTENSION); $ok = 1;\n%s"
+                "if ($ok) { move_uploaded_file($_FILES['f']['tmp_name'], 'up/' . $_FILES['f']['name']); }")
+        for check, confidence in (("", "high"), ("if ($e != 'jpg' && $e != 'png') { $ok = 0; }\n", "low"),
+                                  ("if ($_FILES['f']['name'] == '') { $ok = 0; }\n", "high")):
+            found = scan_project([("u.php", (code % check).encode())])["findings"]
+            self.assertEqual([(f["class"], f["confidence"]) for f in found], [("file_upload", confidence)], check)
 
 
 class ReviewKindTests(unittest.TestCase):

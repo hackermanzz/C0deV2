@@ -11,14 +11,15 @@ mode: a value of the session is then set and not empty, and ``page_login`` finds
 
 from __future__ import annotations
 
+import posixpath
 import re
 import unicodedata
 from urllib.parse import quote
 
 from codevisor.analysis.entry_points import _Project, discover_entry_points
 from codevisor.analysis.hook_values import FUNCTION_NODES, _named, _strip
-from codevisor.analysis.page_conditions import (WRITES, _apply, _compare, _function, _number, _operator, _string,
-                                                _text, _truthy, conditions)
+from codevisor.analysis.page_conditions import (INCLUDES, WRITES, _apply, _compare, _function, _number, _operator,
+                                                _string, _text, _truthy, _value_node, conditions)
 from codevisor.analysis.project_type import _arguments, _nodes
 from codevisor.analysis.sql_statements import statement_reader
 from codevisor.sandbox.confirm_protocol import (FIELD_NAME, LIMITS, MANUAL_LIMITS, MAX_CONDITIONS, MAX_LOGIN_KEYS,
@@ -70,6 +71,27 @@ class PageRequests:
             self._logins = Logins(self, self.login_steps)
         return self._logins
 
+    def routed_url(self, path, url_for):
+        """The URL of a page that only a front controller includes, or None.
+
+        The front controller is a page of the web root that includes a file with a name from the request URL, for
+        example ``include "../controllers/{$name}.php"``. The URL ``name`` then runs the page.
+        """
+        for index, f in self.project.files.items():
+            base = url_for(index)
+            if base is None or not f.valid or b"REQUEST_URI" not in f.data:
+                continue
+            for node in _nodes(f.root):
+                if node.type not in INCLUDES:
+                    continue
+                pieces = _name_pieces(_value_node(self.project, f, node.named_children[0]))
+                if pieces is None or not _from_url(f, pieces[1]):
+                    continue
+                start = posixpath.normpath(posixpath.join(posixpath.dirname(index), pieces[0] + "x"))[:-1]
+                if path.startswith(start) and path.endswith(pieces[2]) and len(path) > len(start) + len(pieces[2]):
+                    return base[:len(base) - len(posixpath.basename(index))] + path[len(start):len(path) - len(pieces[2])]
+        return None
+
     def read_statement(self, path, start_byte):
         if self._reader is None:
             self._reader = statement_reader(self.project)
@@ -114,6 +136,68 @@ class PageRequests:
         if problem:
             raise _No("no_request", "The request is not usable. " + problem)
         return page, spec, None
+
+
+def _asks_for(condition, value):
+    """True for ``isset(value)`` and ``!empty(value)``."""
+    condition, wanted = _strip(condition), "isset"
+    if condition.type == "unary_op_expression" and _text(condition).startswith("!"):
+        condition, wanted = _strip(condition.named_children[-1]), "empty"
+    return _function(condition) == wanted and [_text(item) for item in _arguments(condition)] == [_text(value)]
+
+
+def _set_when_sent(block, right):
+    """True for the block of ``if (isset($_GET['a'])) { $a = $_GET['a']; }``: without the field, $a is empty."""
+    statement = block.parent
+    return statement is not None and statement.type == "if_statement" and _asks_for(
+        statement.child_by_field_name("condition"), right)
+
+
+def _or_empty(node):
+    """The field in ``$_GET['a'] ?? ''`` and in ``isset($_GET['a']) ? $_GET['a'] : ''``, else the node."""
+    value = _strip(node)
+    if value.type == "binary_expression" and _operator(value) == "??":
+        field, other = value.child_by_field_name("left"), value.child_by_field_name("right")
+    elif value.type == "conditional_expression" and value.child_by_field_name("body") is not None \
+            and _asks_for(value.child_by_field_name("condition"), value.child_by_field_name("body")):
+        field, other = value.child_by_field_name("body"), value.child_by_field_name("alternative")
+    else:
+        return node
+    return field if _text(_strip(other)).lower() in ("''", '""', "null") else node
+
+
+def _name_pieces(node):
+    """(text before, variable, text after) of a file name with exactly one variable in it, or None."""
+    node = _strip(node)
+    if node.type == "encapsed_string":
+        parts = list(node.named_children)
+    else:
+        parts = []
+        while node.type == "binary_expression" and _operator(node) == ".":
+            parts.insert(0, _strip(node.child_by_field_name("right")))
+            node = _strip(node.child_by_field_name("left"))
+        parts.insert(0, node)
+    texts, names = ["", ""], []
+    for part in parts:
+        if part.type == "variable_name":
+            names.append(_text(part))
+        elif part.type in ("string", "string_content"):
+            texts[min(len(names), 1)] += _text(part).strip("'") if part.type == "string" else _text(part)
+        elif not (part.type == "name" and _text(part) == "__DIR__" and not names):
+            return None
+    return (texts[0].lstrip("/") if texts[0].startswith("/") else texts[0], names[0], texts[1]) if len(names) == 1 else None
+
+
+def _from_url(f, name, depth=0):
+    """True when an assignment of the variable reads the path of the request URL, also through other variables."""
+    for node in _nodes(f.root) if depth < 4 else ():
+        if node.type != "assignment_expression" or _text(node.child_by_field_name("left")) != name:
+            continue
+        right = node.child_by_field_name("right")
+        if "REQUEST_URI" in _text(right) or any(_from_url(f, other, depth + 1) for other in {
+                _text(item) for item in _nodes(right) if item.type == "variable_name"} - {name}):
+            return True
+    return False
 
 
 class _No(Exception):
@@ -293,6 +377,7 @@ class _Page:
             if node.type == "error_suppression_expression":
                 node = node.named_children[0]
                 continue
+            node = _or_empty(node)
             if node.type != "variable_name" or _text(node).lstrip("$") in (*SOURCES, *UNSET, "_SERVER"):
                 return node
             before = [item for item in self.writes(_scope(node), _text(node).lstrip("$"))
@@ -301,9 +386,12 @@ class _Page:
                 return node
             statement = before[-1].parent
             block = statement.parent if statement.type == "expression_statement" else None
+            right = before[-1].child_by_field_name("right")
+            if len(before) == 1 and block is not None and _set_when_sent(block, right):
+                block = block.parent.parent  # the block of the `if`
             if block is None or not (block.start_byte <= node.start_byte and node.end_byte <= block.end_byte):
                 return node
-            node = before[-1].child_by_field_name("right")
+            node = _or_empty(right)
         return node
 
     def key(self, f, node):
@@ -431,6 +519,10 @@ class _Page:
             if item and item[0] == "field" and values and values[0] == "lit" and isinstance(values[1], tuple):
                 return self.require(item, lambda found: any(_compare(found, "==", v) for v in values[1]) == want,
                                     [_string(v) for v in values[1]], not want, state)
+        elif name == "strlen" and len(arguments) == 1 and _strip(arguments[0]).type == "binary_expression" \
+                and _operator(_strip(arguments[0])) in NEGATED:
+            # strlen($_SESSION['id'] == 0): the length of true is 1 and of false is 0, so it is the comparison itself.
+            return self.solve(f, arguments[0], want, state)
         elif name in TYPE_CHECKS and arguments:
             item = self.operand(f, arguments[0], state)
             self.need_keys(state, item)

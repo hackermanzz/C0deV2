@@ -1,5 +1,13 @@
 # Engineering status
 
+## 2026-12-30 · Standalone applications from upload to dynamic test
+
+Public applications ran through the full stack. More applications start without manual settings, and dynamic tests reach pages behind a front controller and values in table names. Login checks inside called functions are read. An account without a registration page is still the largest gap. [Results and open gaps](TESTING.md#public-applications-through-the-full-stack)
+
+## 2026-12-30 · Scanner checked on 59 public PHP applications
+
+The scan of standalone applications is faster, ranks better and has three new rules. Large applications that did not finish now finish, except ITFlow. The exposure `unauthenticated` is given to less than half as many findings, and a login check that the engine cannot prove is named in the finding. New: unrestricted file upload (CWE-434) and a login check that the URL can skip (CWE-288), and a login check that redirects without `exit` (CWE-698). CodeIgniter request methods are known. [Results and open gaps](TESTING.md#public-standalone-applications)
+
 ## 2026-12-29 · Saved projects stay available
 
 Projects stay available after a browser close, a Docker restart and `docker compose down`. Before, the owner ID was in a cookie that the browser deleted when it closed. `CODEVISOR_SECRET_KEY` is now optional. The Projects page has **Delete all projects**. See [Testing](TESTING.md#persistent-sessions).

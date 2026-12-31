@@ -29,6 +29,11 @@ class AppPlan(unittest.TestCase):
                       {**app(sql_file=None), "database": None}):
             self.assertIsNone(cp.validate_app(value), value)
 
+    def test_copy_of_a_sample_configuration(self):
+        self.assertIsNone(cp.validate_app(app(config_copy={"from": "a/c-sample.php", "to": "a/c.php"})))
+        for copy in ({"from": "a.php"}, {"from": "a.php", "to": "../b.php"}, {"from": "a.txt", "to": "b.php"}, "a.php"):
+            self.assertIsNotNone(cp.validate_app(app(config_copy=copy)), copy)
+
     def test_paths_stay_inside_the_archive(self):
         for path in ("../x", "/x", "a//b", "a/../b", "C:/x", "a\\b", "a/./b", "a\nb"):
             self.assertIsNotNone(cp.validate_app(app(web_root=path)), path)

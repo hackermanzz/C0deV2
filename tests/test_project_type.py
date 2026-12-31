@@ -228,6 +228,40 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual("app", connection["values"]["user"])
         self.assertNotIn("name", connection["values"])
 
+    def test_leftover_example_that_few_pages_include(self):
+        demo = CONNECT.replace(b"'shop'", b"'demo'")
+        pages = {f"p{number}.php": b"<?php include('inc/db.php');" for number in range(3)}
+        connection = self.connection({"inc/db.php": CONNECT, "demo.php": demo, **pages})
+        self.assert_resolved(connection, name="shop")
+        self.assertIn("Not used: demo.php", connection["reason"])
+        two = self.connection({"inc/db.php": CONNECT, "demo.php": demo, "a.php": b"<?php include('inc/db.php');",
+                               "b.php": b"<?php include('demo.php');"})
+        self.assertEqual("ask", two["state"])
+
+    def test_constructor_replaces_the_default_of_a_property(self):
+        db = (b"<?php class Db { private string $dsn = ''; private string $user = '';\n"
+              b"function __construct(string $h, string $n, string $u) { $this->dsn = \"mysql:host={$h};dbname={$n}\";"
+              b" $this->user = $u; }\nfunction open() { return new PDO($this->dsn, $this->user, '%s'); } }" % SECRET.encode())
+        connection = self.connection({"Db.php": db, "a.php": b"<?php $d = new Db('localhost', 'shop', 'app');"})
+        self.assert_resolved(connection, host="localhost", user="app", name="shop")
+
+    def test_sample_of_the_file_that_the_installer_writes(self):
+        sample = b"<?php define('H', 'localhost'); define('U', 'your_user'); define('N', 'your_db');"
+        files = {"index.php": PAGE + b" include 'inc/config.php'; mysqli_connect(H, U, '', N);",
+                 "inc/config-sample.php": sample, "install/run.php": b"<?php mysqli_connect($_POST['h'], $_POST['u']);",
+                 "shop.sql": b"CREATE TABLE a (id int);"}
+        app = detect(files)["app"]
+        self.assertEqual({"from": "inc/config-sample.php", "to": "inc/config.php"}, app["config_copy"])
+        self.assert_resolved(app["connection"], user="your_user", name="your_db")
+        without = {name: data for name, data in files.items() if name != "shop.sql"}
+        for other in (without, {**files, "inc/config.php": b"<?php define('H', $_ENV['x']);"}):
+            self.assertNotIn("config_copy", detect(other)["app"])
+
+    def test_php_version_that_composer_needs(self):
+        check = b"<?php if (!(PHP_VERSION_ID >= 80401)) { exit; }"
+        self.assertEqual("8.4", detect({"index.php": PAGE, "vendor/composer/platform_check.php": check})["app"]["php_minimum"])
+        self.assertNotIn("php_minimum", detect({"index.php": PAGE})["app"])
+
     def test_constants_in_different_files(self):
         one = b"<?php define('N','a'); mysqli_connect('localhost','u','',N);"
         connection = self.connection({"a.php": one, "b.php": one.replace(b"'a'", b"'b'")})
@@ -571,6 +605,15 @@ class SqlTests(unittest.TestCase):
     def test_best_match_wins(self):
         sql = self.sql({"a.sql": b"CREATE TABLE zzz (id int);", "b.sql": self.DUMP})
         self.assertEqual("b.sql", sql["file"])
+
+    def test_two_exports_of_one_database(self):
+        def dump(date, more=b""):
+            return b"-- Generation Time: %s\n" % date + self.DUMP + more
+        old, new = dump(b"Sep 01, 2023 at 01:51 PM"), dump(b"Nov 11, 2024 at 06:33 AM")
+        self.assertEqual("b/shop.sql", self.sql({"a/shop.sql": old, "b/shop.sql": new})["file"])
+        larger = dump(b"Sep 01, 2023 at 01:51 PM", b"CREATE TABLE extra (id int);")
+        self.assertEqual("a/shop.sql", self.sql({"a/shop.sql": larger, "b/shop.sql": new})["file"])
+        self.assertEqual("ask", self.sql({"a/shop.sql": old, "b/other.sql": new})["state"])
 
     def test_equal_files_ask(self):
         sql = self.sql({"a.sql": self.DUMP, "b.sql": self.DUMP})

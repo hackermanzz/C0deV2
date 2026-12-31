@@ -151,6 +151,8 @@ class Evaluator:
         self.project = project
         self._callers = None
         self._classes = None
+        self._short_classes = None
+        self._children = None
         self._defines = None
         self._assignments: dict = {}
         self._unit_nodes: dict = {}
@@ -693,7 +695,11 @@ class Evaluator:
         if not entries and "\\" in name:
             return None
         if not entries:
-            short = [v for k, v in self.classes().items() if k.rsplit("\\", 1)[-1] == name.lower()]
+            if self._short_classes is None:
+                self._short_classes = {}
+                for key, value in self.classes().items():
+                    self._short_classes.setdefault(key.rsplit("\\", 1)[-1], []).append(value)
+            short = self._short_classes.get(name.lower(), [])
             if len(short) == 1 and len(short[0]) == 1:
                 return short[0][0]
         return None
@@ -739,18 +745,22 @@ class Evaluator:
         return chain
 
     def _subclasses(self, cls: str) -> list:
+        if self._children is None:
+            self._children = {}
+            for entries in self.classes().values():
+                for entry in entries:
+                    if entry[2]:
+                        self._children.setdefault(self._qualified(entry[2]).lower(), []).append(entry)
         target = self._qualified(cls).lower()
         found, pending, seen = [], [target], {target}
         while pending and len(found) < 16:
-            current = pending.pop()
-            for entries in self.classes().values():
-                for entry in entries:
-                    if entry[2] and self._qualified(entry[2]).lower() == current and entry not in found:
-                        found.append(entry)
-                        name = self._entry_name(entry).lower()
-                        if name not in seen:
-                            seen.add(name)
-                            pending.append(name)
+            for entry in self._children.get(pending.pop(), ()):
+                if entry not in found:
+                    found.append(entry)
+                    name = self._entry_name(entry).lower()
+                    if name not in seen:
+                        seen.add(name)
+                        pending.append(name)
         return found[:16]
 
     def _class_constant(self, f, node, frame, depth) -> tuple:
@@ -795,6 +805,10 @@ class Evaluator:
             raise Unknown
         return self._property(cls, f.text(name_node).lstrip("$"), True, depth)
 
+    def _constructor_sets(self, entry, name: str):
+        """The value that the constructor always gives to a property. Hooks can register earlier: not read here."""
+        return None
+
     def _property(self, cls: str, name: str, static: bool, depth) -> tuple:
         def compute():
             groups = []
@@ -815,7 +829,7 @@ class Evaluator:
                                 continue
                             declared = True
                             default = element.child_by_field_name("default_value")
-                            if default is not None:
+                            if default is not None and not self._constructor_sets((cf, cnode, None), name):
                                 groups.append(self.eval(cf, default, Frame(late_static=owner), None, depth + 1))
                 stack = list(body.named_children)
                 while stack:

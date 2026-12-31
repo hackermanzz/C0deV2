@@ -239,6 +239,10 @@ class SandboxTests(unittest.TestCase):
                 pass
         self.assertEqual(caught.exception.reason, "sql_import_failed")
         self.assertIn("another database", str(caught.exception))
+        with self.assertRaises(cs.SandboxError) as caught:
+            with box(Docker(tables="0"), sql=b"CREATE DATABASE x;\nUSE `other`;\nCREATE TABLE a (b INT);"):
+                pass
+        self.assertIn("It uses the database other.", str(caught.exception))
         with box(Docker(tables="0"), sql=b"INSERT INTO a VALUES (1);"):
             pass
         for state in ("0\t" + cs.DB_LOG + "\tFILE\t0", "1\t/tmp/x.log\tFILE\t0", "1\t" + cs.DB_LOG + "\tNONE\t0",
@@ -565,6 +569,12 @@ class SiteFilesTests(unittest.TestCase):
 
     def test_web_root_only(self):
         self.assertEqual(self.files(self.MEMBERS), {"html/index.php": b"a\r\n\x00", "html/in/x y.php": b"b"})
+
+    def test_sample_configuration_gets_the_real_name(self):
+        copy = {"from": ROOT + "/config.sample.php", "to": ROOT + "/config.php"}
+        members = {**self.MEMBERS, copy["from"]: b"sample"}
+        self.assertEqual(self.files(members, config_copy=copy)["html/config.php"], b"sample")
+        self.assertEqual(self.files({**members, copy["to"]: b"own"}, config_copy=copy)["html/config.php"], b"own")
 
     def test_url_path_and_siblings(self):
         self.assertEqual(sorted(self.files(self.MEMBERS, url_path="shop", siblings=True)),

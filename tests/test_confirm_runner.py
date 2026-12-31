@@ -172,7 +172,8 @@ class Screenshot(unittest.TestCase):
         self.assertIn("cvm-0123456789abcdef{", page)
         self.assertIn('["%s"]' % self.TOKEN, page)
         self.assertNotIn("</script>\"", page)  # only marker-shaped tokens reach the script
-        self.assertTrue(runner.annotate("<p>x</p>", []).startswith('<base href="http://wp/"><p>'))
+        self.assertTrue(runner.annotate("<p>x</p>", []).startswith('<base href="http://wp/"><script>window.alert='))
+        self.assertTrue(runner.annotate("<p>x</p>", []).endswith("</script><p>x</p>"))
 
     def serve_pages(self):
         class Pages(BaseHTTPRequestHandler):

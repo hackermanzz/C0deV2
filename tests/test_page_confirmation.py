@@ -235,6 +235,22 @@ class QueryAcceptedTests(unittest.TestCase):
         # A prepared statement that the database refuses is only in the error log.
         self.assertEqual(self.decide("", "", both)[:2], ("not_testable", "statement_refused"))
 
+    def test_value_in_the_name_of_a_table(self):
+        def error(sql, message, code=1146):
+            return refused(sql, code, message)
+        plain, quoted = [["SELECT * FROM p_", "_s WHERE a=1"]], [["SELECT * FROM `p_", "` WHERE a=1"]]
+        for texts, neutral, attack, missing, code in (
+                (plain, "SELECT * FROM p_111_s WHERE a=1", "SELECT * FROM p_222/*%s*/_s WHERE a=1" % TOKEN, "Table 'd.p_222' doesn't exist", 1146),
+                (quoted, "SELECT * FROM `p_111` WHERE a=1", "SELECT * FROM `p_222`/*%s*/.`222` WHERE a=1" % TOKEN, "Unknown database 'p_222'", 1049)):
+            errors = (error(neutral, "Table 'd.p_111_s' doesn't exist"), error(attack, missing, code))
+            self.assertEqual(self.decide(sent(neutral), sent(attack), errors, texts=texts)[:2], oracles.CONFIRMED, attack)
+            syntax = (errors[0], error(attack, "You have an error in your SQL syntax near '222'", 1064))
+            self.assertEqual(self.decide(sent(neutral), sent(attack), syntax, texts=texts)[:2], ("not_testable", "statement_refused"))
+        safe = "SELECT * FROM `p_222``/*%s*/.``222` WHERE a=1" % TOKEN
+        errors = (error("SELECT * FROM `p_111` WHERE a=1", "Table 'd.p_111' doesn't exist"), error(safe, "Table 'd.p_222' doesn't exist"))
+        self.assertEqual(self.decide(sent("SELECT * FROM `p_111` WHERE a=1"), sent(safe), errors, texts=quoted)[:2],
+                         ("not_testable", "statement_refused"))
+
     def test_an_error_of_another_statement_or_connection_changes_nothing(self):
         errors = (refused("SELECT nope"), refused("SELECT nope") + refused(self.RAW, connection=99))
         self.assertEqual(self.decide(sent(select("111")), sent(self.RAW), errors)[:2], oracles.CONFIRMED)

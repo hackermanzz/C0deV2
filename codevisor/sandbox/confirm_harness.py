@@ -636,8 +636,9 @@ class Run:
 
 
 # The marker in the place where the neutral value stood. It ends the string, adds a comment with the token and starts
-# the string again. The database joins the strings, so the statement keeps its meaning.
-PAGE_VALUES = {"'": "%s'/*%s*/'", '"': '%s"/*%s*/"', "": "%s/*%s*/"}
+# the string again. The database joins the strings, so the statement keeps its meaning. In a name between backticks,
+# it ends the name and starts a second one after a dot: the statement stays correct, but no such name exists.
+PAGE_VALUES = {"'": "{0}'/*{1}*/'", '"': '{0}"/*{1}*/"', "`": "{0}`/*{1}*/.`{0}", "": "{0}/*{1}*/"}
 MISSING = (1146, 1054)  # no such table, no such column
 # Results that a missing table or column can cause.
 REPAIRABLE = ("statement_refused", "condition_unmet", "page_crashed")
@@ -906,7 +907,7 @@ class PageRun(Run):
         if kind == "query_accepted":
             seen = next(iter(confirm_oracles.page_statements(obs, "neutral")), {"sql": ""})
             form = PAGE_VALUES.get(confirm_oracles.value_place(seen["sql"], neutral), PAGE_VALUES["'"])
-            self.marker_values["MARKER_VALUE"] = form % (number, self.marker)
+            self.marker_values["MARKER_VALUE"] = form.format(number, self.marker)
         obs["marker_response"], obs["attack"] = self.recorded("marker", self.marker_request, number)
         return obs, self.judge(kind, obs)
 

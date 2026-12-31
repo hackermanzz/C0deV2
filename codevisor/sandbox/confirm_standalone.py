@@ -43,6 +43,7 @@ CHECK_SCRIPT = ('limit=$1; last=$2; shift 2; timeout -k 5 "$limit" mariadb --bat
 CHECK_SECONDS = 60  # for the whole schema check
 CHECK_STATEMENT_SECONDS = 2
 MAX_TABLES = 1000
+USES_DATABASE = re.compile(rb"^\s*USE\s+`?([\w$-]{1,64})`?\s*;", re.IGNORECASE | re.MULTILINE)
 CREATES_TABLE = re.compile(rb"\bCREATE\s+(?:OR\s+REPLACE\s+)?TABLE\b", re.I)
 
 
@@ -76,6 +77,9 @@ def site_files(members, app):
     if not any(name.startswith(prefix) and site_target(name, app) and data is not None
                for name, data in members.items()):
         raise SandboxError("The web root has no file in the upload", reason="unusable_archive")
+    copy = app.get("config_copy")
+    if copy and copy["to"] not in members and members.get(copy["from"]) is not None:
+        members = {**members, copy["to"]: members[copy["from"]]}
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as archive:
         for name in sorted(members):
@@ -239,8 +243,10 @@ class StandaloneSandbox(BaseSandbox):
             count = self._query(self._admin, password, "SELECT COUNT(*) FROM information_schema.tables WHERE "
                                 "table_schema=%s;\n" % _string(database["name"]), "The tables could not be listed")
             if count == "0":
-                raise SandboxError("The SQL file made no table in the database %s. It uses another database."
-                                   % database["name"], reason="sql_import_failed")
+                other = USES_DATABASE.search(self.sql)
+                raise SandboxError("The SQL file made no table in the database %s. It uses %s." % (
+                    database["name"], "the database %s" % other[1].decode() if other else "another database"),
+                    reason="sql_import_failed")
         self._require_query_log(password, "The SQL file changed the query log settings")
         self.log("SQL file imported (%d bytes)" % len(self.sql))
 
