@@ -1,0 +1,43 @@
+<section class="poc" aria-labelledby="poc">
+    <h5 id="poc">{{ icon('file') }} Proof of concept</h5>
+    {% if poc.reason %}<p><small>{{ poc.reason }}</small></p>
+    {% else %}
+    <p class="poc-badges">{% if poc.verified %}<span class="ai-badge confirm-confirmed">Verified in the sandbox</span>{% else %}<span class="ai-badge confirm-queued">Not verified</span>{% endif %}
+        {% if poc.edited %}<span class="chip warn">Edited</span>{% endif %}
+        {% if poc.script_edited %}<span class="chip warn">Edited script</span>{% endif %}</p>
+    <p class="ai-note"><small>One Python file with inert markers. Use it only on systems that you are authorised to test.</small></p>
+    <dl class="confirm-env">{% for label, value in poc.summary %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
+    <ol class="manual-steps">{% for text in poc.blocks %}<li>{{ text }}</li>{% endfor %}</ol>
+    {% if poc.preconditions %}<h6>Before you use it</h6><ul class="manual-setup">{% for text in poc.preconditions %}<li>{{ text }}</li>{% endfor %}</ul>{% endif %}
+    <p class="poc-actions"><a class="tool" href="{{ url_for('studio_poc_download', filename=filename, finding=finding.id) }}" download>{{ icon('download') }}<span>Download</span></a>
+        <a class="tool" href="{{ url_for('studio_poc_editor', filename=filename, finding=finding.id, **finding_filters) }}">{{ icon('source') }}<span>Open editor</span></a></p>
+    <p><small>Example command. The script asks for a password when it needs one.</small></p>
+    <pre class="transcript-code poc-command">{{ poc.command }}</pre>
+    <form method="post" class="poc-form" action="{{ url_for('studio_poc', filename=filename, finding=finding.id, **finding_filters) }}">
+        <input type="hidden" name="request_token" value="{{ request_token() }}">
+        <details><summary>Edit values</summary>
+            <p class="ai-note"><small>Keep the {{ '{{...}}' }} placeholders. The script fills them, and its check needs them.</small></p>
+            <label><span>Method</span> <select name="method" class="tool-select">{% for name in ['GET', 'POST', 'PUT', 'PATCH'] %}<option{% if name == poc.method %} selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>
+            <label><span>Path</span> <input name="path" value="{{ poc.path }}" maxlength="400" autocomplete="off" spellcheck="false"></label>
+            {% if poc.roles %}<label><span>Role</span> <select name="role" class="tool-select">{% for name in poc.roles %}<option{% if name == poc.role %} selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>{% endif %}
+            {% if poc.token_path is not none %}<label><span>Token page</span> <input name="token_path" value="{{ poc.token_path }}" maxlength="300" autocomplete="off" spellcheck="false"></label>{% endif %}
+            {# The browser drops the first line break after the textarea tag, so one is added before the value. #}
+            {% for field in poc.fields %}<label><span><code>{{ field.name }}</code> <small>{{ field.group }}</small></span> <textarea name="{{ field.input }}" rows="{{ field.rows }}" maxlength="512" spellcheck="false">
+{{ field.value }}</textarea></label>{% endfor %}
+            <button class="tool" name="action" value="save">{{ icon('check') }}<span>Save</span></button>
+        </details>
+        <p class="poc-actions">
+            <button class="tool primary" name="action" value="run"{% if not poc.open %} disabled{% endif %}>{{ icon('flask') }}<span>Run in sandbox</span></button>
+            <button class="tool" name="action" value="reset"{% if not poc.edited %} disabled{% endif %}>{{ icon('cross') }}<span>Reset</span></button>
+        </p>
+        {% if not poc.open %}<p><small>Run in sandbox needs an open sandbox. Run the dynamic test again to open one.</small></p>{% endif %}
+    </form>
+    {% if poc.check %}
+    <h6>Last run</h6>
+    <p><small>Operator run. It does not change the result of the finding.</small></p>
+    <p>{{ poc.check.text }} <small>{{ poc.check.time }}</small></p>
+    {% if not poc.current %}<p><small>This run used other values. Run the script again to verify the current file.</small></p>{% endif %}
+    <pre class="transcript-code">{{ poc.check.output }}</pre>
+    {% endif %}
+    {% endif %}
+</section>

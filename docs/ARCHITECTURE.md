@@ -375,6 +375,8 @@ The helper:
 
 A rejected spec, or a `compare_silent` result, goes back to Claude as a correctable reason. Each job allows 4 attempts. Results are installed after each finding through `RevisionStore.install_explorer_artifacts` as `.findings-confirm.json`, pinned to `.findings.json`. A changed report stops the job as `stale`.
 
+Docker host. The sandbox network uses the gateway mode `isolated`, so the host has no address on it. Docker Engine 28.0 added this mode. Version 27 refuses it, and an older version ignores it without an error. Thus the service reads the network after it creates it. If the network has a gateway, the run stops before a container starts, with a message to update Docker. `docker exec` and the relay do not use this path, so tests, **Open site** and PoC runs work as before.
+
 Sandbox. Each run gets an `--internal` network and three containers labelled `codevisor.confirm=<run>`:
 - MariaDB 11.4, with the general log in tmpfs.
 - WordPress, derived from the official `wordpress:<line>-php<ver>-apache` image, with WP-CLI and `wp core verify-checksums` at build time.
@@ -415,6 +417,23 @@ Evidence. Evidence is written to `confirmations/<revision>/<finding>/<UTC>-<run8
 - `logs/`
 
 The same folder level also holds `confirmations/<revision>/index.json`, which lists each run. Each start of a standalone application is also in this list, with `finding` set to `site` and `result` set to `open` or `failed`. Studio shows the compact result, the versions, observations, the spec summary, rejections and the evidence path. SARIF adds `properties["codevisor/confirmation"]`. No result hides a finding.
+
+### Downloadable proof of concept
+
+A confirmed finding can give one Python file that repeats the test against a target that the operator is authorised to test.
+
+- **No generated code.** The file is `poc_script.py`, a fixed and reviewed library, plus one data literal, the plan. No model writes a plan or code. This keeps the decision in the [roadmap](ROADMAP.md#alternatives-considered) against scripts that a model edits.
+- **Plan.** `finding_poc.build_poc` makes the plan from the saved spec and transcript. It has the login steps, the request with placeholders, the check and the preconditions. The WordPress login and the login of a standalone application use the same step format.
+- **Untrusted data.** The plan comes from uploaded code. `poc_plan.render` writes it as an ASCII-only Python literal, and nowhere else in the file.
+- **Checks.** The script decides only from HTTP answers: `html_marker`, `redirect`, `file_read` and `differential_content`. A control request with other values goes first. For `differential_content` it finds a page that repeats its input.
+- **Safe defaults.** The script needs `--target`, sends requests only to that address and follows no redirect. It asks before requests that can change data. It reads a password only from `POC_PASSWORD` or a prompt.
+- **Run in sandbox.** Studio sends the plan of the generated file, not its code. The broker and the sandbox service validate it, and the service renders the file itself. The file runs in a new container on the internal network of the kept sandbox: no capability, mount or published port, 60 seconds. The container is removed after each run.
+- **Nonce from a page.** After a confirmed test, the harness looks for the exact nonce of the session in pages of the sandbox: the start page, fixture posts, admin pages and one post for each shortcode of the plugin. It sends at most 25 GET requests and skips links with an action or a nonce. The plan stores where the nonce is, never its value. The script reads a new nonce there. `--token-page` gives another page.
+- **Script editor.** The operator can edit the full file in Studio and run it. This is operator code: no model writes it, and it runs only in the same locked container, never in a CodeVisor service. The state of such a run is "finished" with an exit code. It is never "reproduced", and a saved edit removes the "Verified" badge. Limits: 64 KiB of script, 60 seconds, the last 256 KiB of each output stream.
+- **Reach of a script.** It reaches the web, database, runner and relay containers of its sandbox. It does not reach the internet or the Docker host. Uploaded code in the sandbox has the same reach.
+- **Results stay separate.** A run is an "Operator run" and never changes the result of the finding. "Verified in the sandbox" needs the SHA-256 of the file that reproduced the finding. An edit changes the digest, so the badge goes away until the next run.
+
+Studio gives a reason and no file for: a finding that is not confirmed, a proof that only the server sees (SQL log, listener, probe, file write, state change), a nonce that no page of the test showed, and a marker in the content of the site.
 
 ### Standalone PHP applications
 

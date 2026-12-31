@@ -1,0 +1,51 @@
+{% extends 'studio_base.html' %}
+{% block title %}PoC editor · {{ filename|studio_name }}{% endblock %}
+{% block content %}
+{% include 'studio_bar.html' %}
+{% set here = dict(finding_filters, filename=filename, finding=finding_id) %}
+<main class="editor-page">
+    <h1>PoC editor</h1>
+    <p>{{ title }}</p>
+    <p class="ai-note"><small>The script runs only in the sandbox of this finding. It cannot reach the internet. Use it only on systems that you are authorised to test.</small></p>
+    <p id="poc-outdated" class="notice"{% if not outdated %} hidden{% endif %}>The test changed after this edit. Reset shows the new generated script.</p>
+    <noscript><p class="notice">The editor needs JavaScript.</p></noscript>
+    <div class="editor-actions">
+        <button type="button" id="poc-run" class="tool primary" title="Ctrl+Enter or Cmd+Enter" disabled>{{ icon('flask') }}<span>Run</span></button>
+        <button type="button" id="poc-save" class="tool" title="Ctrl+S or Cmd+S">{{ icon('check') }}<span>Save</span></button>
+        <button type="button" id="poc-reset" class="tool">{{ icon('cross') }}<span>Reset</span></button>
+        {% set generated = url_for('studio_poc_download', filename=filename, finding=finding_id) %}
+        <a id="poc-download" class="tool" href="{{ generated }}" data-generated="{{ generated }}" data-edit="{{ url_for('studio_poc_download', filename=filename, finding=finding_id, version='edited') }}" download>{{ icon('download') }}<span>Download</span></a>
+        <a class="tool" href="{{ url_for('studio_revision', view='findings', **here) }}#poc">Back to finding</a>
+        <span id="poc-edited" class="chip warn"{% if not edited %} hidden{% endif %}>Edited script</span>
+        <span id="poc-unsaved" class="chip" role="status" hidden>Unsaved changes</span>
+    </div>
+    {% if not open %}<p><small>Run needs an open sandbox. Run the dynamic test again to open one. Save and Download work without it.</small></p>{% endif %}
+    <p id="poc-message" class="editor-message" role="status" aria-live="polite"></p>
+    <div class="editor-grid">
+        <section aria-label="Script">
+            <div id="poc-editor" class="editor" data-url="{{ url_for('studio_poc_editor', **here) }}" data-open="{{ 'true' if open else 'false' }}" data-edited="{{ 'true' if edited else 'false' }}">
+                <div class="editor-gutter" aria-hidden="true"><pre class="editor-numbers"></pre></div>
+                <div class="editor-text">
+                    <pre class="editor-paint" aria-hidden="true"></pre>
+                    {# The browser drops the first line break after the textarea tag, so one is added before the value. #}
+                    <textarea aria-label="Script" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off">
+{{ script }}</textarea>
+                </div>
+            </div>
+            <p><small>Tab inserts 4 spaces and Shift+Tab removes them. Press Escape, then Tab, to leave the editor.</small></p>
+        </section>
+        <section class="editor-output" aria-label="Output">
+            <h2>Output</h2>
+            <p><small>Operator run. It does not change the result of the finding.</small></p>
+            <dl class="confirm-env">
+                <dt>State</dt><dd id="poc-result">{{ last.text if last else 'Not run.' }}</dd>
+                <dt>Exit code</dt><dd id="poc-exit">{{ last.exit_code if last and last.exit_code is not none else '-' }}</dd>
+                <dt>Duration</dt><dd id="poc-duration">{{ last.duration if last and last.duration else '-' }}</dd>
+                <dt>Time</dt><dd id="poc-time">{{ last.time if last and last.time else '-' }}</dd>
+            </dl>
+            <pre id="poc-output" class="transcript-code">{{ last.output if last else '' }}</pre>
+        </section>
+    </div>
+</main>
+<script defer src="{{ url_for('static', filename='poc_editor.js') }}"></script>
+{% endblock %}

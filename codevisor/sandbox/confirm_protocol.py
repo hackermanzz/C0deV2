@@ -933,7 +933,9 @@ def make_result(run_id, result, reason, detail="", *, environment=None, observat
 
 
 TRANSCRIPT_KEYS = {"spec", "values", "fixtures", "scripts", "steps", "requests", "oracle", "setup_log", "screenshots",
-                   "schema"}
+                   "schema", "page_token"}
+PAGE_TOKEN_KINDS = ("field", "script", "query")
+SCRIPT_OBJECT = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]{0,63}")
 SCREENSHOT_FILE = re.compile(r"screenshots/[0-9]{2}-[a-z0-9-]{1,40}\.png")
 
 
@@ -951,11 +953,24 @@ def validate_transcript(transcript):
             raise ValueError("Malformed transcript")
     if "setup_log" in transcript and not isinstance(transcript["setup_log"], str):
         raise ValueError("Malformed transcript")
+    if "page_token" in transcript:
+        _validate_page_token(transcript["page_token"])
     if transcript.get("schema") is not None:
         validate_schema_use(transcript["schema"])
     if len(json.dumps(transcript, separators=(",", ":"), default=str)) > TRANSCRIPT_LIMIT:
         raise ValueError("Transcript too large")
     return transcript
+
+
+def _validate_page_token(source):
+    """Where a page shows the nonce of the request: {path, kind, name, object, shortcode}."""
+    if not isinstance(source, dict) or set(source) != {"path", "kind", "name", "object", "shortcode"} \
+            or not (source["path"] == "" or _clean(source["path"], 300) and not source["path"].startswith("/")) \
+            or source["kind"] not in PAGE_TOKEN_KINDS \
+            or not isinstance(source["name"], str) or not PARAM_NAME.fullmatch(source["name"]) \
+            or not all(source[key] is None or isinstance(source[key], str) and pattern.fullmatch(source[key])
+                       for key, pattern in (("object", SCRIPT_OBJECT), ("shortcode", SHORTCODE))):
+        raise ValueError("Malformed page token")
 
 
 def validate_sandbox(sandbox):

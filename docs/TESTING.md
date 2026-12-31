@@ -13,6 +13,51 @@ docker run --rm --network none -e PYTHONPATH=/app codevisor:local python tests/b
 
 The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The pipeline tests use unittest skips when PHP/VLD is unavailable. Check the skip count before reporting a pass. Archive and VLD wrapper tests use only Python's standard library and can run individually on the host.
 
+## No access to the Docker host
+
+2026-12-31. Docker 29.10.2 on Linux.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,858 tests OK, 0 skips. 1,854 before the change |
+| Scan of the sandbox network for a listener on all host addresses, live | Before: found at the gateway address. After: not found in 28 of 28 WordPress sandboxes |
+| 14 WordPress fixtures, both variants, live | 28 of 28 expected results. This includes `cvm-ssrf` (listener), `cvm-sqli` (query log) and `cvm-file-write` |
+| Standalone fixtures, 39 findings in 5 applications, live | Same results with and without the block |
+| **Start sandbox** and a page through the relay, live | `connect-localhost`, `connect-loopback`, `sibling-files` and `login-tests` answer |
+| Script editor in Chromium, live | Run, edit, download and reset work |
+
+A first version of the check read the gateway with a template. Docker prints `invalid IP` for a missing gateway, so every sandbox stopped. The live run found this. The check now reads JSON.
+
+Not tested: Docker Desktop, a real Docker 27 or older (unit tests only), IPv6 networks (the test host has no IPv6), and the complete Compose stack. The stand-in images of the sections below were used.
+
+## Nonces and the script editor
+
+2026-12-31. Milestone 2 of roadmap item 34, and the script editor.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,854 tests OK, 0 skips. 1,800 before the change |
+| New fixture `cvm-nonce-xss`, live | Anonymous. The nonce is in the script of a shortcode. The test found the page, and the PoC reproduced. Sanitized variant with the same page: not reproduced |
+| Nonce on an admin page, live | Subscriber. The nonce is in a form field. The PoC logged in, read it and reproduced. Sanitized variant: not reproduced |
+| Editor, live in Chromium | Standalone fixture `login-tests`. Run of the generated file, edit, Ctrl+Enter, download, reload, reset. An edit removed the "Verified" badge and reset brought it back. No console error, no sideways scroll at 420 pixels |
+| Reach of an edited script, live | `wp`: yes. `example.com` and `1.1.1.1`: no. A listener on all addresses of the Docker host: yes, through the gateway of the internal network. IPv6 was not tested |
+| Containers | The `sandbox` and `review-broker` stages build and import. The Compose stack was not started. The stand-in images of the section below were used |
+
+## Downloadable proof of concept
+
+2026-12-30. Milestone 1 of roadmap item 34.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,800 tests OK, 0 skips. 1,703 before the change. No older test was removed |
+| WordPress fixtures, live | The PoC of the vulnerable variant reproduced for `cvm-xss`, `cvm-redirect`, `cvm-file-read`, `cvm-protected-search` and a REST route that needs a subscriber login. The same plan on the sanitized variant: not reproduced, 5 of 5 |
+| `cvm-shortcode-xss`, live | Confirmed by the test. Studio gives the reason that the marker is in site content |
+| Standalone fixture `login-tests`, `welcome.php`, live | Upload, scan, dynamic test, Studio, broker, sandbox service and PoC container in one chain. The PoC registered, logged in and reproduced. An edit to `welcome-safe.php` was not reproduced. The confirmation record did not change |
+| Containers | The `sandbox` and `review-broker` stages build, and their modules import. No container, network or volume of these runs stays |
+| Browser | The panel at 1400 and 420 pixels, in both themes. No sideways scroll and no console error |
+
+Limits of the live runs: WordPress 6.8, PHP 8.3 and 8.2. The sandbox images were local stand-ins, because the build machine could not reach all hosts: no WordPress checksum check, no Chromium and no `gd`. The Compose stack was not started. A standalone application in a URL folder has only unit tests.
+
 ## Public standalone applications
 
 2026-12-30. Taint engine version 7 compared with version 6 on 33 public PHP applications from GitHub and 26 free projects from phpgurukul.com (management systems, CMSs, shops). The sources are not in the repository.

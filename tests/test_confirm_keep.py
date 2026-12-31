@@ -45,6 +45,8 @@ class Docker:
             return 0, ("n1 %s\nnk %s\n" % (RUN_A, RUN_B)).encode(), b""
         if args[:2] == ["volume", "ls"]:
             return 0, b"", b""
+        if args[:2] == ["network", "inspect"]:
+            return 0, b'[{"Subnet":"172.18.0.0/16"}]\n', b""
         if args[0] == "inspect":
             return 0, b"172.30.0.3\n", b""
         if args[0] == "port":

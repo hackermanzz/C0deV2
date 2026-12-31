@@ -71,6 +71,8 @@ class Docker:
             return 0, b"c1\n", b""
         if args[:2] in (["network", "ls"], ["volume", "ls"]):
             return 0, b"x1\n", b""
+        if args[:2] == ["network", "inspect"]:
+            return 0, b'[{"Subnet":"172.18.0.0/16"}]\n', b""
         if args[0] == "inspect":
             return 0, b"172.20.0.2\n", b""
         if args[0] == "port":

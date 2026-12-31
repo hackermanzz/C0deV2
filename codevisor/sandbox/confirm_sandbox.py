@@ -9,6 +9,9 @@ Kept sandboxes (a test the owner started from Studio) also carry `codevisor.conf
 relay container joins the internal network and publishes one port on 127.0.0.1 that forwards to WordPress only.
 WordPress itself stays on the internal network. Kept sandboxes survive the sweep until `close_kept`. A run counts as
 kept only once its relay container exists, so the sweep removes a run that stopped before that.
+
+`run_script` runs a PoC script, generated or edited by the operator, in one more container on the internal network of
+a kept sandbox. That container has the run's label but not the keep label, and it is removed after each run.
 """
 
 import ipaddress
@@ -17,7 +20,10 @@ import os
 import re
 import secrets
 import subprocess
+import threading
 import time
+
+from codevisor.sandbox.poc_plan import POC_TIMEOUT
 
 LABEL = "codevisor.confirm"
 KEEP_LABEL = "codevisor.confirm.keep"
@@ -29,6 +35,7 @@ BASE_URL = "http://wp"
 DB_LOG = "/var/log/cvm/general.log"
 ROLES = ("subscriber", "contributor", "author", "editor", "administrator")
 MAX_OUTPUT = 8 * 1024 * 1024
+SCRIPT_OUTPUT = 256 * 1024  # bytes of each output stream of a script that are kept: the last ones
 MAX_LOG_LINES = 400
 # Minimum capabilities found empirically (wordpress 6.8/php8.3-apache and mariadb:11.4 on Docker Desktop 29,
 # each capability removed in turn from the working set): the WordPress entrypoint runs as root, copies core into
@@ -37,6 +44,10 @@ MAX_LOG_LINES = 400
 # SETGID to drop to the mysql user; its tmpfs is already owned by uid 999.
 WP_CAPS = ("CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID")
 DB_CAPS = ("SETUID", "SETGID")
+# The Docker host has no address on the sandbox network. Docker 28.0 added this mode, only for --internal networks.
+NO_HOST = [part for version in ("ipv4", "ipv6")
+           for part in ("--opt", "com.docker.network.bridge.gateway_mode_%s=isolated" % version)]
+OLD_DOCKER = "The sandbox needs Docker Engine 28.0 or later, which can block access to the Docker host. Update Docker."
 EGRESS_PHP = (
     "$o=[];foreach(['1.1.1.1:443'=>['1.1.1.1',443],'8.8.8.8:53'=>['8.8.8.8',53],"
     "'host.docker.internal:80'=>['host.docker.internal',80]] as $k=>$t){$s=@fsockopen($t[0],$t[1],$e,$m,3);"
@@ -189,6 +200,88 @@ RELAY_PROBE = ("import http.client,sys;c=http.client.HTTPConnection('127.0.0.1',
                "c.request('GET','/',headers={'Host':sys.argv[1]});c.getresponse()" % RELAY_PORT)
 
 
+def hardening(caps, memory, cpus, pids):
+    """The `docker run` limits of a sandbox container: read-only, only the capabilities in `caps`."""
+    args = ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", str(pids),
+            "--memory", memory, "--memory-swap", memory, "--cpus", cpus]
+    for cap in caps:
+        args += ["--cap-add", cap]
+    return args
+
+
+def _run_docker_tail(args, input, timeout):
+    """`run_docker` for a script that can print without end: only the end of each stream stays in memory."""
+    process = subprocess.Popen(["docker", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out, err = bytearray(), bytearray()
+
+    def read(stream, tail):
+        for chunk in iter(lambda: stream.read1(65536), b""):
+            tail += chunk
+            del tail[:-SCRIPT_OUTPUT]
+        stream.close()
+
+    def write():
+        try:
+            with process.stdin as stream:
+                stream.write(input)
+        except OSError:
+            pass  # docker ended before it read the script; its exit code and stderr say why.
+
+    threads = [threading.Thread(target=target, args=values, daemon=True) for target, values in
+               ((read, (process.stdout, out)), (read, (process.stderr, err)), (write, ()))]
+    for thread in threads:
+        thread.start()
+    try:
+        process.wait(timeout)
+    except BaseException as error:
+        process.kill()
+        process.wait()
+        if not isinstance(error, subprocess.TimeoutExpired):
+            raise
+        for thread in threads:
+            thread.join(5)
+        raise subprocess.TimeoutExpired("docker", timeout, bytes(out), bytes(err)) from None
+    for thread in threads:
+        thread.join(5)
+    return process.returncode, bytes(out), bytes(err)
+
+
+def run_script(run_id, script, args, password, runner=run_docker, timeout=POC_TIMEOUT):
+    """Run the Python `script` (text) with `args` in a new container on a kept sandbox's internal network.
+
+    Returns (exit code, output), with None as the exit code after `timeout` seconds, or None when no kept sandbox
+    has that run id. The container has no capability, mount or published port, and it is removed in every case.
+    """
+    if run_id not in list_kept(runner):
+        return None
+    prefix = "cvm-%s-" % run_id[:8]
+    name = prefix + "poc"
+    code, out, err = runner(["inspect", "--format", "{{.Image}}", prefix + "runner"], None, 60)
+    image = out.decode("utf-8", "replace").strip()
+    if code != 0 or not image:
+        raise SandboxError("The runner container of the sandbox is missing: %s" % _text(err))
+    # No container log: Docker would write all that the script prints to the host's disk.
+    command = ["run", "--rm", "-i", "--name", name, "--label", "%s=%s" % (LABEL, run_id), "--network",
+               prefix + "net", "--log-driver", "none", *hardening((), "128m", "0.5", 64)]
+    if password is not None:
+        command += ["-e", "POC_PASSWORD=" + password]
+    # -u: the output that a script wrote before a timeout is not lost in a buffer.
+    command += [image, "python", "-I", "-u", "-", *args]
+    remove = ["rm", "-f", name]
+    execute = _run_docker_tail if runner is run_docker else runner  # A test passes its own runner.
+    runner(remove, None, 60)  # A leftover of an interrupted run has the same name.
+    try:
+        code, out, err = execute(command, script.encode(), timeout)
+    except subprocess.TimeoutExpired as error:
+        # Only the docker CLI stopped. The removal below stops the container.
+        code, out, err = None, error.output or b"", error.stderr or b""
+    finally:
+        runner(remove, None, 60)
+    # stderr first: a warning of the docker CLI must not follow the script's last line.
+    text = "\n".join(part.decode("utf-8", "replace") for part in (err, out) if part)
+    return code, text[-MAX_OUTPUT:]
+
+
 class BaseSandbox:
     """Context manager. A subclass supplies `_setup` and names its web container."""
 
@@ -252,18 +345,11 @@ class BaseSandbox:
         labels = ["--label", "%s=%s" % (LABEL, self.run_id)]
         return labels + ["--label", KEEP_LABEL + "=1"] if self.keep else labels
 
-    def _hardening(self, caps, memory, cpus, pids):
-        args = ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", str(pids),
-                "--memory", memory, "--memory-swap", memory, "--cpus", cpus]
-        for cap in caps:
-            args += ["--cap-add", cap]
-        return args
-
     def _start(self, key, image, alias, extra, caps, memory, cpus, pids, command=(), network=None):
         """Start one container on the sandbox network as `alias`, or in the `network` given instead."""
         joined = ["--network", network] if network else ["--network", self.network, "--network-alias", alias]
         args = ["run", "-d", "--name", self.names[key], *self._labels(), *joined,
-                *self._hardening(caps, memory, cpus, pids), *extra, image, *command]
+                *hardening(caps, memory, cpus, pids), *extra, image, *command]
         self._must(args, timeout=120)
 
     def _exec(self, key, argv, *, user=None, env=(), input=None, timeout=60):
@@ -352,7 +438,7 @@ class BaseSandbox:
         except ValueError as error:
             raise SandboxError("%s has no address on the sandbox network" % self.app_name) from error
         args = ["run", "-d", "--name", self.names["relay"], *self._labels(), "--network", "bridge",
-                "-p", "127.0.0.1::%d" % RELAY_PORT, *self._hardening((), "64m", "0.25", 64),
+                "-p", "127.0.0.1::%d" % RELAY_PORT, *hardening((), "64m", "0.25", 64),
                 "--tmpfs", "/tmp:rw,nosuid,size=4m", self.runner_image, *RUNNER_CMD, "relay", address]
         self._must(args, timeout=120)
         self._must(["network", "connect", self.network, self.names["relay"]])
@@ -378,7 +464,19 @@ class BaseSandbox:
         close_kept(self.run_id, self._docker)
 
     def _create_network(self):
-        self._must(["network", "create", "--internal", *self._labels(), self.network])
+        code, _, err = self._run(["network", "create", "--internal", *NO_HOST, *self._labels(), self.network])
+        if code != 0:
+            # Docker 27 knows the option, but not this mode.
+            raise SandboxError(OLD_DOCKER if b"gateway" in err.lower() and b"mode" in err.lower()
+                               else "docker network failed: %s" % _text(err))
+        # An older Docker ignores the option without an error. Then the network has a gateway: the host's address.
+        found = self._must(["network", "inspect", "--format", "{{json .IPAM.Config}}", self.network])
+        try:
+            gateways = [item.get("Gateway") for item in json.loads(found)]
+        except (ValueError, TypeError, AttributeError) as error:
+            raise SandboxError("Docker did not describe the sandbox network") from error
+        if any(gateways):
+            raise SandboxError(OLD_DOCKER)
 
     def _start_runner(self):
         # Room for headless Chromium, which renders the test's screenshots.

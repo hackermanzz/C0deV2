@@ -180,6 +180,7 @@
                 <dt>Not vulnerable if</dt><dd>{{ confirm_manual.safe_if }}</dd></dl>
         </details>
         {% endif %}
+        {% if ran and poc %}{% include 'studio_finding_poc.html' %}{% endif %}
         {% if latest and latest.screenshots %}
         <details class="confirm-screenshots" open><summary>Screenshots from the test ({{ latest.screenshots|length }})</summary>
             <p class="ai-note"><small>Pages the sandbox rendered in a headless browser during attempt {{ latest.attempt }}. The marker is highlighted in yellow; only the picture is marked, not the site. Pictures never decide the result.</small></p>
