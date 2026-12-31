@@ -13,6 +13,23 @@ docker run --rm --network none -e PYTHONPATH=/app codevisor:local python tests/b
 
 The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The pipeline tests use unittest skips when PHP/VLD is unavailable. Check the skip count before reporting a pass. Archive and VLD wrapper tests use only Python's standard library and can run individually on the host.
 
+## No access to the Docker host
+
+2026-12-31. Docker 29.10.2 on Linux.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,858 tests OK, 0 skips. 1,854 before the change |
+| Scan of the sandbox network for a listener on all host addresses, live | Before: found at the gateway address. After: not found in 28 of 28 WordPress sandboxes |
+| 14 WordPress fixtures, both variants, live | 28 of 28 expected results. This includes `cvm-ssrf` (listener), `cvm-sqli` (query log) and `cvm-file-write` |
+| Standalone fixtures, 39 findings in 5 applications, live | Same results with and without the block |
+| **Start sandbox** and a page through the relay, live | `connect-localhost`, `connect-loopback`, `sibling-files` and `login-tests` answer |
+| Script editor in Chromium, live | Run, edit, download and reset work |
+
+A first version of the check read the gateway with a template. Docker prints `invalid IP` for a missing gateway, so every sandbox stopped. The live run found this. The check now reads JSON.
+
+Not tested: Docker Desktop, a real Docker 27 or older (unit tests only), IPv6 networks (the test host has no IPv6), and the complete Compose stack. The stand-in images of the sections below were used.
+
 ## Nonces and the script editor
 
 2026-12-31. Milestone 2 of roadmap item 34, and the script editor.

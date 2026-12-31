@@ -1,5 +1,9 @@
 # Engineering status
 
+## 2026-12-31 · Sandboxes cannot reach the Docker host
+
+Uploaded code and proof of concept scripts could reach a service of the Docker host that listens on all addresses. The sandbox network now has no host address. Dynamic tests need Docker Engine 28.0 or later. With an older version they stop with a message. A sandbox that was open before the update keeps its old network until **End**. [Design](ARCHITECTURE.md#dynamic-confirmation) · [Tests](TESTING.md#no-access-to-the-docker-host)
+
 ## 2026-12-31 · Nonces and a live script editor for proofs of concept
 
 A proof of concept can now read a WordPress nonce from a page of the target. **Open editor** in the finding panel opens the full script. The operator can edit it, run it in the kept sandbox and download it. A confirmation from an earlier version needs a new dynamic test before its proof of concept can use a nonce. [Design](ARCHITECTURE.md#downloadable-proof-of-concept) · [Tests](TESTING.md#nonces-and-the-script-editor)

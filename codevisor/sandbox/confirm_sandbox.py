@@ -44,6 +44,10 @@ MAX_LOG_LINES = 400
 # SETGID to drop to the mysql user; its tmpfs is already owned by uid 999.
 WP_CAPS = ("CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID")
 DB_CAPS = ("SETUID", "SETGID")
+# The Docker host has no address on the sandbox network. Docker 28.0 added this mode, only for --internal networks.
+NO_HOST = [part for version in ("ipv4", "ipv6")
+           for part in ("--opt", "com.docker.network.bridge.gateway_mode_%s=isolated" % version)]
+OLD_DOCKER = "The sandbox needs Docker Engine 28.0 or later, which can block access to the Docker host. Update Docker."
 EGRESS_PHP = (
     "$o=[];foreach(['1.1.1.1:443'=>['1.1.1.1',443],'8.8.8.8:53'=>['8.8.8.8',53],"
     "'host.docker.internal:80'=>['host.docker.internal',80]] as $k=>$t){$s=@fsockopen($t[0],$t[1],$e,$m,3);"
@@ -460,7 +464,19 @@ class BaseSandbox:
         close_kept(self.run_id, self._docker)
 
     def _create_network(self):
-        self._must(["network", "create", "--internal", *self._labels(), self.network])
+        code, _, err = self._run(["network", "create", "--internal", *NO_HOST, *self._labels(), self.network])
+        if code != 0:
+            # Docker 27 knows the option, but not this mode.
+            raise SandboxError(OLD_DOCKER if b"gateway" in err.lower() and b"mode" in err.lower()
+                               else "docker network failed: %s" % _text(err))
+        # An older Docker ignores the option without an error. Then the network has a gateway: the host's address.
+        found = self._must(["network", "inspect", "--format", "{{json .IPAM.Config}}", self.network])
+        try:
+            gateways = [item.get("Gateway") for item in json.loads(found)]
+        except (ValueError, TypeError, AttributeError) as error:
+            raise SandboxError("Docker did not describe the sandbox network") from error
+        if any(gateways):
+            raise SandboxError(OLD_DOCKER)
 
     def _start_runner(self):
         # Room for headless Chromium, which renders the test's screenshots.

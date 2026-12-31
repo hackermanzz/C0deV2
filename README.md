@@ -82,7 +82,7 @@ Runtime data is not in Git: `uploads/user_upload/` (revisions), `confirmations/`
 
 ## Quick start
 
-Requirements: Docker Desktop or Docker Engine with Compose v2. The `accounts` service needs Linux amd64.
+Requirements: Docker Desktop or Docker Engine with Compose v2. Dynamic tests need Docker Engine 28.0 or later (`docker version`). The `accounts` service needs Linux amd64.
 
 1. Build and start the stack.
 

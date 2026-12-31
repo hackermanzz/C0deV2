@@ -5,18 +5,21 @@ from codevisor.sandbox import confirm_sandbox as cs
 
 
 class FakeDocker:
-    def __init__(self, fail_on=None, egress_open=False):
+    def __init__(self, fail_on=None, egress_open=False, network=b'[{"Subnet":"172.18.0.0/16"}]\n', error=b"boom"):
         self.calls, self.fail_on, self.egress_open = [], fail_on, egress_open
+        self.network, self.error = network, error
         self.created = []
 
     def __call__(self, args, input=None, timeout=60):
         self.calls.append(list(args))
         if self.fail_on and self.fail_on(args):
-            return 1, b"", b"boom"
+            return 1, b"", self.error
         if args[0] == "ps":
             return 0, b"c1\nc2\n", b""
         if args[:2] == ["network", "ls"]:
             return 0, b"n1\n", b""
+        if args[:2] == ["network", "inspect"]:
+            return 0, self.network, b""
         if args[:2] == ["volume", "ls"]:
             return 0, b"v1\n", b""
         if args[0] == "exec":
@@ -65,6 +68,43 @@ class SandboxTests(unittest.TestCase):
         aliases = {c[c.index("--network-alias") + 1] for c in runs}
         self.assertEqual(aliases, {"db", "wp", "cvm-listener"})
         self.assertIn("rm", [c[0] for c in fake.calls])
+
+    def test_the_docker_host_has_no_address_on_the_network(self):
+        fake = FakeDocker()
+        with make(fake):
+            pass
+        network = next(c for c in fake.calls if c[:2] == ["network", "create"])
+        for version in ("ipv4", "ipv6"):
+            option = "com.docker.network.bridge.gateway_mode_%s=isolated" % version
+            self.assertEqual(network[network.index(option) - 1], "--opt")
+
+    def test_a_docker_that_cannot_block_the_host_starts_nothing(self):
+        create = lambda args: args[:2] == ["network", "create"]
+        refuses = FakeDocker(fail_on=create, error=b'invalid gateway mode: unknown gateway mode isolated')
+        ignores = FakeDocker(network=b'[{"Subnet":"172.18.0.0/16","Gateway":"172.18.0.1"}]\n')
+        for fake in (refuses, ignores):
+            with self.subTest(network=fake.network):
+                with self.assertRaisesRegex(cs.SandboxError, "Docker Engine 28.0 or later"):
+                    with make(fake):
+                        pass
+                self.assertEqual(self.runs(fake), [])
+                self.assertTrue([c for c in fake.calls if c[:2] == ["network", "rm"]])
+
+    def test_an_unreadable_network_description_starts_nothing(self):
+        for answer in (b"", b"null", b"[1]"):
+            fake = FakeDocker(network=answer)
+            with self.subTest(answer=answer):
+                with self.assertRaisesRegex(cs.SandboxError, "did not describe"):
+                    with make(fake):
+                        pass
+                self.assertEqual(self.runs(fake), [])
+
+    def test_another_network_error_keeps_its_text(self):
+        fake = FakeDocker(fail_on=lambda args: args[:2] == ["network", "create"],
+                          error=b"all predefined address pools have been fully subnetted")
+        with self.assertRaisesRegex(cs.SandboxError, "address pools"):
+            with make(fake):
+                pass
 
     def test_teardown_on_setup_failure(self):
         fake = FakeDocker(fail_on=lambda a: a[0] == "run" and "wp" in a[a.index("--name") + 1])

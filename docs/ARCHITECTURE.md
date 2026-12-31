@@ -375,6 +375,8 @@ The helper:
 
 A rejected spec, or a `compare_silent` result, goes back to Claude as a correctable reason. Each job allows 4 attempts. Results are installed after each finding through `RevisionStore.install_explorer_artifacts` as `.findings-confirm.json`, pinned to `.findings.json`. A changed report stops the job as `stale`.
 
+Docker host. The sandbox network uses the gateway mode `isolated`, so the host has no address on it. Docker Engine 28.0 added this mode. Version 27 refuses it, and an older version ignores it without an error. Thus the service reads the network after it creates it. If the network has a gateway, the run stops before a container starts, with a message to update Docker. `docker exec` and the relay do not use this path, so tests, **Open site** and PoC runs work as before.
+
 Sandbox. Each run gets an `--internal` network and three containers labelled `codevisor.confirm=<run>`:
 - MariaDB 11.4, with the general log in tmpfs.
 - WordPress, derived from the official `wordpress:<line>-php<ver>-apache` image, with WP-CLI and `wp core verify-checksums` at build time.
@@ -428,7 +430,7 @@ A confirmed finding can give one Python file that repeats the test against a tar
 - **Run in sandbox.** Studio sends the plan of the generated file, not its code. The broker and the sandbox service validate it, and the service renders the file itself. The file runs in a new container on the internal network of the kept sandbox: no capability, mount or published port, 60 seconds. The container is removed after each run.
 - **Nonce from a page.** After a confirmed test, the harness looks for the exact nonce of the session in pages of the sandbox: the start page, fixture posts, admin pages and one post for each shortcode of the plugin. It sends at most 25 GET requests and skips links with an action or a nonce. The plan stores where the nonce is, never its value. The script reads a new nonce there. `--token-page` gives another page.
 - **Script editor.** The operator can edit the full file in Studio and run it. This is operator code: no model writes it, and it runs only in the same locked container, never in a CodeVisor service. The state of such a run is "finished" with an exit code. It is never "reproduced", and a saved edit removes the "Verified" badge. Limits: 64 KiB of script, 60 seconds, the last 256 KiB of each output stream.
-- **Reach of a script.** It reaches the web, database, runner and relay containers of its sandbox. It does not reach the internet. It can reach a service of the Docker host that listens on all addresses, through the gateway of the internal network. Uploaded code in the sandbox has the same reach.
+- **Reach of a script.** It reaches the web, database, runner and relay containers of its sandbox. It does not reach the internet or the Docker host. Uploaded code in the sandbox has the same reach.
 - **Results stay separate.** A run is an "Operator run" and never changes the result of the finding. "Verified in the sandbox" needs the SHA-256 of the file that reproduced the finding. An edit changes the digest, so the badge goes away until the next run.
 
 Studio gives a reason and no file for: a finding that is not confirmed, a proof that only the server sees (SQL log, listener, probe, file write, state change), a nonce that no page of the test showed, and a marker in the content of the site.
