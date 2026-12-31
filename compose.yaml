@@ -37,6 +37,8 @@ services:
       CODEVISOR_ACCOUNT_SOCKET: /run/account-control/login.sock
       # Optional. Without it, the service makes a key at the first start and keeps it in web-state.
       SECRET_KEY: ${CODEVISOR_SECRET_KEY:-}
+      # Optional. 1 gives every browser the same saved projects.
+      CODEVISOR_SHARED_OWNER: ${CODEVISOR_SHARED_OWNER:-}
     volumes:
       - revisions:/app/uploads/user_upload
       # The session key. Only this service can read it; the worker reads untrusted uploads.

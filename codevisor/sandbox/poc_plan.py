@@ -2,7 +2,7 @@
 
 A PoC is the reviewed library source in poc_script.py plus one data literal, the plan. The plan comes from uploaded
 source code, so it is untrusted data: it is validated here and appears in the file only inside that literal. A run
-request can also carry a script that the operator edited; it runs only in the locked PoC container. The web service,
+request can also carry a script of the operator, with or without a plan; it runs only in the locked PoC container. The web service,
 the broker and the sandbox service import this module; it needs only the standard library and confirm_protocol.
 """
 
@@ -180,14 +180,14 @@ def validate_plan(plan):
         return "The PoC plan is malformed."
 
 
-def _literal(value, pad=""):
+def literal(value, pad=""):
     """A readable Python literal of plan data with sorted keys. ascii() escapes every string into pure ASCII."""
     inner = pad + "    "
     if isinstance(value, dict) and value:
-        rows = ["%s%s: %s," % (inner, ascii(key), _literal(value[key], inner)) for key in sorted(value)]
+        rows = ["%s%s: %s," % (inner, ascii(key), literal(value[key], inner)) for key in sorted(value)]
         return "{\n%s\n%s}" % ("\n".join(rows), pad)
     if isinstance(value, list) and value:
-        rows = ["%s%s," % (inner, _literal(item, inner)) for item in value]
+        rows = ["%s%s," % (inner, literal(item, inner)) for item in value]
         return "[\n%s\n%s]" % ("\n".join(rows), pad)
     return ascii(value)
 
@@ -200,7 +200,7 @@ def render(plan):
     source = SCRIPT.read_text(encoding="utf-8")
     if source.splitlines().count(PLAN_LINE.strip()) != 1 or PLAN_LINE not in source:
         raise ValueError("The PoC library has no single plan line.")
-    return source.replace(PLAN_LINE, "\nPLAN = %s\n" % _literal(plan))
+    return source.replace(PLAN_LINE, "\nPLAN = %s\n" % literal(plan))
 
 
 def script_digest(plan):
@@ -230,24 +230,25 @@ def validate_poc_request(request):
         if not isinstance(request["run_id"], str) or not protocol.RUN_ID.fullmatch(request["run_id"]):
             return "The PoC request does not name a sandbox."
         plan, values, account, folder = (request[key] for key in ("plan", "values", "account", "folder"))
-        problem = validate_plan(plan)
+        # Only an operator's script can run without a plan: a finding without a confirmed test has none.
+        problem = validate_plan(plan) if plan is not None or request["script"] is None else None
         if problem:
             return problem
-        if not isinstance(values, dict) or set(values) != set(plan["inputs"]):
+        if not isinstance(values, dict) or set(values) != set(plan["inputs"] if plan else ()):
             return "The values of the PoC run do not fit the plan."
         for name, value in values.items():
             if not value or not clean_text(value, protocol.LIMITS["param_value"]) \
                     or name == "POST_ID" and not re.fullmatch(r"[0-9]{1,20}", value) \
                     or name == "MARKER_FILE" and not value.startswith("/"):
                 return "The value of %s is not usable." % name
-        if plan["login"] is not None and not plan["login"]["registers"]:
+        if plan and plan["login"] is not None and not plan["login"]["registers"]:
             if not isinstance(account, dict) or set(account) != {"user", "password"} \
                     or not protocol.APP_LOGIN_NAME.fullmatch(account["user"]) \
                     or not protocol.LOGIN_PASSWORD.fullmatch(account["password"]):
                 return "The PoC run needs a test account of the sandbox."
         elif account is not None:
             return "The PoC run uses no existing account."
-        if folder != "" and (plan["platform"] != "standalone" or not protocol.SITE_PATH.fullmatch(folder)):
+        if folder != "" and (plan and plan["platform"] != "standalone" or not protocol.SITE_PATH.fullmatch(folder)):
             return "The folder of the PoC run is not usable."
         if request["script"] is not None:
             problem = script_problem(request["script"])

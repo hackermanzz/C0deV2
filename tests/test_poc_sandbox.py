@@ -210,6 +210,13 @@ class HelperPoc(unittest.TestCase):
             self.assertEqual((run[0], run[1]), (command("--target=http://wp/", "--yes"), script.encode()))
             self.assertEqual(result["script_sha256"], hashlib.sha256(script.encode()).hexdigest())
 
+    def test_a_custom_script_without_a_plan(self):
+        fake = Docker((0, b"RESULT: reproduced\n", b""))
+        result = self.run_poc(fake, dict(request(script="x = 1", folder="shop/"), plan=None))
+        self.assertEqual((result["state"], result["exit_code"]), ("finished", 0))
+        self.assertEqual(fake.calls[-2][:2], (command("--target=http://wp/shop/", "--yes"), b"x = 1"))
+        self.assertEqual(self.run_poc(Docker(), dict(request(), plan=None))["state"], "error")
+
     def test_a_custom_script_that_does_not_end_by_itself(self):
         own = request(script="x = 1")
         fake = Docker(subprocess.TimeoutExpired("docker", 60, output=b"part\n"))

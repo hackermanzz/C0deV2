@@ -1,6 +1,8 @@
 <section class="poc" aria-labelledby="poc">
     <h5 id="poc">{{ icon('file') }} Proof of concept</h5>
     {% if poc.reason %}<p><small>{{ poc.reason }}</small></p>
+    <p><small>You can write your own script for this finding. It is saved with the finding.</small>{% if poc.script_edited %} <span class="chip warn">Edited script</span>{% endif %}</p>
+    <p class="poc-actions"><a class="tool" href="{{ url_for('studio_poc_editor', filename=filename, finding=finding.id, **finding_filters) }}">{{ icon('source') }}<span>Open editor</span></a></p>
     {% else %}
     <p class="poc-badges">{% if poc.verified %}<span class="ai-badge confirm-confirmed">Verified in the sandbox</span>{% else %}<span class="ai-badge confirm-queued">Not verified</span>{% endif %}
         {% if poc.edited %}<span class="chip warn">Edited</span>{% endif %}

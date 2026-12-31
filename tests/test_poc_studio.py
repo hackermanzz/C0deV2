@@ -92,13 +92,16 @@ class PocStudioTests(TestCase):
             response = self.post("run", **self.values(**changes))
         return response, sent
 
-    def test_no_panel_without_a_test(self):
-        self.assertFalse(self.detail().xpath("//*[@class='poc']"))
-        self.document["findings"] = {self.ident: entry(None, None, "queued")}
-        self.state["active"] = True
-        self.assertFalse(self.detail().xpath("//*[@class='poc']"))
+    def test_panel_without_a_test_opens_the_editor(self):
+        for state in ("none", "queued"):
+            if state == "queued":
+                self.document["findings"] = {self.ident: entry(None, None, "queued")}
+                self.state["active"] = True
+            panel = self.panel()
+            self.assertIn(REASONS["not_confirmed"], text(panel))
+            self.assertEqual(len(panel.xpath(".//a[contains(@href,'/poc/editor')]")), 1)
 
-    def test_each_reason_is_one_sentence_without_actions(self):
+    def test_each_reason_is_one_sentence_with_only_the_editor(self):
         cases = {
             "not_confirmed": dict(result="not_reproduced"),
             "server_proof": dict(spec=poc_spec(oracle={"kind": "query_log"})),
@@ -112,11 +115,12 @@ class PocStudioTests(TestCase):
                 self.confirm(**arguments)
                 panel = self.panel()
                 self.assertIn(REASONS[reason], text(panel))
-                self.assertFalse(panel.xpath(".//form|.//a"))
-                response = self.client.get(self.url)
+                self.assertFalse(panel.xpath(".//form"))
+                self.assertEqual([link.get("href").split("?")[0] for link in panel.xpath(".//a")],
+                                 [self.url + "/editor"])
+                response = self.post("save")
                 self.assertEqual(response.status_code, 409)
                 self.assertIn(REASONS[reason].split(".")[0], response.get_data(as_text=True))
-                self.assertEqual(self.post("save").status_code, 409)
 
     def test_broken_records_never_break_the_page(self):
         for spec in ({"template": "wp_ajax"}, poc_spec(params=7), poc_spec(oracle="x"), poc_spec(fixtures=None)):
@@ -326,7 +330,7 @@ class PocEditorTests(TestCase):
         page = self.editor()
         self.assertEqual(area(page.xpath("//textarea")[0]), self.generated)
         content = text(page.xpath("//main")[0])
-        self.assertIn("The script runs only in the sandbox of this finding. It cannot reach the internet.", content)
+        self.assertIn("The script runs only in an open sandbox of this project. It cannot reach the internet.", content)
         self.assertIn("Operator run. It does not change the result of the finding.", content)
         self.assertEqual(page.xpath("//*[@id='poc-editor']/@data-open"), ["true"])
         self.assertEqual(page.xpath("//*[@id='poc-editor']/@data-edited"), ["false"])
@@ -445,9 +449,72 @@ class PocEditorTests(TestCase):
         self.assertEqual(self.client.get(self.url + "?version=edited").data, b"x = 3")
         self.assertEqual(self.record.read_bytes(), b"unchanged")
 
-    def test_no_editor_without_a_proof_of_concept(self):
+    def test_a_finding_without_a_test_has_a_starter_script(self):
+        self.document["findings"] = {}
+        page = self.editor()
+        starter = self.shown()
+        compile(starter, "starter", "exec")
+        self.assertIn(self.ident, starter)
+        self.assertIn("This finding has no generated proof of concept.", text(page.xpath("//main")[0]))
+        self.assertEqual(page.xpath("//*[@id='poc-editor']/@data-open"), ["false"])
+        self.assertEqual(self.client.get(self.url).data, starter.encode())
+        answer = self.send("save", "x = 1").json
+        self.assertEqual((answer["ok"], answer["edited"], answer["outdated"]), (True, True, False))
+        self.assertEqual(self.shown(), "x = 1")
+        self.assertIn("Edited script", text(self.panel()))
+        self.assertEqual(self.client.get(self.url + "?version=edited").data, b"x = 1")
+        with patch("codevisor.web.app.run_poc", lambda path, request: self.fail("run without a sandbox")):
+            response = self.send("run", "x = 1")
+        self.assertEqual((response.status_code, response.json["saved"]), (409, True))
+        self.assertIn("No sandbox is open", response.json["message"])
+        self.assertEqual(self.send("reset").json["script"], starter)
+
+    def test_a_saved_script_is_only_for_its_finding(self):
+        self.document["findings"] = {}
+        self.send("save", "x = 1")
+        self.assertNotEqual(area(self.page(f"/studio/wp/finding/{self.ids[1]}/poc/editor").xpath("//textarea")[0]),
+                            "x = 1")
+
+    def test_a_saved_script_stays_when_a_later_test_confirms(self):
+        confirmed = self.document["findings"]
+        self.document["findings"] = {}
+        self.send("save", "x = 1")
+        self.document["findings"] = confirmed
+        page = self.editor()
+        self.assertEqual(area(page.xpath("//textarea")[0]), "x = 1")
+        self.assertIsNone(page.xpath("//*[@id='poc-outdated']")[0].get("hidden"))
+        self.assertEqual(self.send("reset").json["script"], self.generated)
+
+    def test_run_in_the_sandbox_of_a_test_that_did_not_confirm(self):
         self.confirm(result="not_reproduced")
-        self.assertEqual(self.client.get(self.editor_url).status_code, 409)
-        response = self.send("run", "x = 1")
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.json["message"], REASONS["not_confirmed"])
+        starter = self.shown()
+        for script in (starter, "x = 1"):
+            sent, fake = self.fake_run("finished", "done", 0)
+            with fake:
+                response = self.send("run", script)
+            self.assertEqual((response.status_code, response.json["state"]), (200, "finished"))
+            self.assertEqual(sent, [{"run_id": RUN, "plan": None, "values": {}, "account": None, "folder": "",
+                                     "script": script}])
+            self.assertIn("The script ended.", text(self.editor().xpath("//main")[0]))
+        self.assertEqual(self.record.read_bytes(), b"unchanged")
+
+    def test_run_in_the_project_sandbox(self):
+        site = {"sandbox": {"state": "open", "url": URL, "path": "shop/", "logins": [], "run_id": "d" * 32},
+                "environment": {"url_path": "shop"}}
+        self.document["findings"] = {}
+        with patch("codevisor.web.app.read_site", lambda folder: site):
+            self.assertIn("Run uses the project sandbox.", text(self.editor().xpath("//main")[0]))
+            sent, fake = self.fake_run()
+            with fake:
+                self.assertEqual(self.send("run", "x = 1").status_code, 200)
+            self.assertEqual((sent[0]["run_id"], sent[0]["folder"]), ("d" * 32, "shop/"))
+            self.confirm()  # the sandbox of the finding's own test goes first
+            sent, fake = self.fake_run()
+            with fake:
+                self.assertEqual(self.send("run", "x = 1").status_code, 200)
+            self.assertEqual(sent[0]["run_id"], RUN)
+            with patch("codevisor.web.app.sandbox_running", lambda path, run_id: False):
+                self.assertEqual(self.send("run", "x = 1").status_code, 409)
+
+    def test_unknown_finding_has_no_editor(self):
+        self.assertEqual(self.client.get("/studio/wp/finding/F0000000000000000/poc/editor").status_code, 404)

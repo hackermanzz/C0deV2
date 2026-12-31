@@ -1,11 +1,13 @@
 """Web side of the downloadable proof of concept: build the plan of a confirmed finding, apply the owner's values,
-keep them and the owner's edited script with the revision, and run the PoC in the kept sandbox through the broker.
+keep them and the owner's script with the revision, and run the PoC in the kept sandbox through the broker.
 
-The plan repeats the request that the dynamic test sent. No model writes anything here.
+The plan repeats the request that the dynamic test sent. A finding without a plan gets a starter script for the owner to
+edit; its base plan is None. No model writes anything here.
 """
 
 from hashlib import sha256
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -30,6 +32,8 @@ REASONS = {
 SERVER_PLACEHOLDERS = {"MARKER_SQL", "MARKER_WRITE", "MARKER_SERIALIZED", "MARKER_VALUE"}
 REGISTERS_NOTE = "The script registers a new account through the pages of the application. Remove it after the test."
 _UNSET = object()
+STARTER = Path(__file__).with_name("poc_starter.py")
+REQUEST_FIELD = re.compile(r"""\$_(GET|POST|REQUEST|COOKIE)\[['"]([^'"\]]{1,128})['"]\]""")
 
 
 def _failed(reason):
@@ -114,6 +118,30 @@ def _build(finding, record, transcript):
     values = {name: used["MARKER" if name == "EXPECT" else name] for name in plan["inputs"]}
     return {"plan": plan, "values": values, "account": sandbox_account(plan, record), "folder": folder,
             "reason": None}
+
+
+def starter_script(finding, web_root):
+    """The script that the editor shows for a finding without a plan. The page and the field are a first guess.
+
+    `web_root` is the page folder of a standalone application, or None when no page address is known."""
+    source, sink = finding.get("source") or {}, finding.get("sink") or {}
+    method, field = "GET", None
+    found = REQUEST_FIELD.search(str(source.get("label") or ""))
+    if found:
+        method, field = "POST" if found[1] == "POST" else "GET", found[2]
+    root = "/".join(part for part in ("source", web_root) if part) + "/"
+    path = str(source.get("path") or "")
+    request = {"method": method, "path": path[len(root):] if web_root is not None and path.startswith(root) else ""}
+    if field:
+        group = {"POST": "body", "COOKIE": "cookies"}.get(found[1], "query")
+        request[group] = {field: "cvm-test"}
+    place = lambda item: "%s:%s" % (item.get("path"), (item.get("span") or {}).get("start_line"))
+    about = {"id": finding["id"], "title": _clean(finding.get("title"), 200),
+             "source": _clean(place(source), 400), "sink": _clean(place(sink), 400)}
+    text = STARTER.read_text(encoding="utf-8")
+    for name, value in (("FINDING", about), ("REQUEST", request)):
+        text = text.replace("\n%s = None\n" % name, "\n%s = %s\n" % (name, poc_plan.literal(value)))
+    return text
 
 
 def _wordpress_request(spec, sent):
@@ -229,7 +257,10 @@ def sandbox_account(plan, record):
 
 def poc_request(run_id, plan, values, account, folder, script=None):
     """The run request for the sandbox. Values that the edited plan no longer uses are left out. `script` is the
-    owner's edited text; None runs the file of the plan."""
+    owner's edited text; None runs the file of the plan. Without a plan there must be a script."""
+    if plan is None:
+        return {"run_id": run_id, "plan": None, "values": {}, "account": None, "folder": folder or "",
+                "script": script}
     existing = plan["login"] is not None and not plan["login"]["registers"]
     return {"run_id": run_id, "plan": plan,
             "values": {name: values[name] for name in plan["inputs"] if name in (values or {})},

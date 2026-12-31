@@ -171,6 +171,27 @@ class RevisionStoreTests(unittest.TestCase):
         self.assertEqual(json.loads(second.stdout)["examined"], 0)
         self.submit(b"x" * 100)
 
+    def test_share_moves_published_revisions_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = RevisionStore(root)
+            for source, owner in (("first.zip", "a"), ("second.zip", "b"), ("waiting.zip", "a")):
+                store.submit(source, owner, 1, lambda path: path.write_bytes(b"x"), lambda *_: None)
+            folders = {path.name.split("-")[0]: path for path in root.iterdir() if path.name != ".revision-store"}
+            for name, owner in (("first", "a"), ("second", "b")):
+                store.publish(folders[name].name.rsplit("-", 1)[1], folders[name], owner)
+
+            command = [sys.executable, "-m", "codevisor.pipeline.revision_store", "share", "--root", directory]
+            moved = [json.loads(subprocess.run(command, capture_output=True, text=True, check=True).stdout)["moved"]
+                     for _ in range(2)]
+            self.assertEqual(moved, [[folders["first"].name, folders["second"].name], []])
+            self.assertEqual((folders["second"] / ".owner").read_text(), "shared")
+            self.assertFalse((folders["waiting"] / ".owner").exists())
+            self.assertTrue(store.delete(folders["first"].name, "shared"))
+            with store._locked_index() as db:
+                rows = dict(db.execute("SELECT source, owner FROM revisions"))
+            self.assertEqual(rows, {"second.zip": "shared", "waiting.zip": "a"})
+
     def test_cleanup_recovers_index_after_marker_is_published(self):
         revision_id, source = self.submit()
         with suppress(WorkerTerminated), self.store.process(source, "owner", revision_id):

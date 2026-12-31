@@ -1,5 +1,9 @@
 # Engineering status
 
+## 2027-01-01 · Script editor for every finding
+
+**Open editor** is now in the panel of every finding, also without a confirmed test. The editor starts with a script that has the page and the field from the code. The operator completes it, saves it with the finding and runs it in an open sandbox. A standalone application can use its project sandbox. A run never changes the result of the finding. Not built: a run for a WordPress finding that has no dynamic test. [Design](ARCHITECTURE.md#downloadable-proof-of-concept) · [Tests](TESTING.md#script-editor-for-every-finding)
+
 ## 2026-12-31 · Sandboxes cannot reach the Docker host
 
 Uploaded code and proof of concept scripts could reach a service of the Docker host that listens on all addresses. The sandbox network now has no host address. Dynamic tests need Docker Engine 28.0 or later. With an older version they stop with a message. A sandbox that was open before the update keeps its old network until **End**. [Design](ARCHITECTURE.md#dynamic-confirmation) · [Tests](TESTING.md#no-access-to-the-docker-host)

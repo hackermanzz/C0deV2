@@ -30,6 +30,17 @@ A first version of the check read the gateway with a template. Docker prints `in
 
 Not tested: Docker Desktop, a real Docker 27 or older (unit tests only), IPv6 networks (the test host has no IPv6), and the complete Compose stack. The stand-in images of the sections below were used.
 
+## Script editor for every finding
+
+2027-01-01.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,903 tests OK |
+| Fixture `login-tests`, rebuilt Compose stack, live | A finding without a test opened the editor. The starter script and an own script ran in the project sandbox. The own script was saved for that finding only. It reached the application and not the internet |
+
+Not tested live: an unconfirmed WordPress finding (unit tests only).
+
 ## Nonces and the script editor
 
 2026-12-31. Milestone 2 of roadmap item 34, and the script editor.

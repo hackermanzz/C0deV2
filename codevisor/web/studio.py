@@ -467,7 +467,8 @@ def poc_view(finding_id, built, entry, sandbox):
 
     `built` is the result of build_poc, `entry` the saved edit and run, `sandbox` the view of the kept sandbox."""
     if built["reason"]:
-        return {"reason": POC_REASONS.get(built["reason"], POC_REASONS["no_record"])}
+        return {"reason": POC_REASONS.get(built["reason"], POC_REASONS["no_record"]),
+                "script_edited": current_script(None, entry)[0] is not None}
     base = built["plan"]
     plan, edited = current_plan(base, entry)
     run = current_check(base, entry)

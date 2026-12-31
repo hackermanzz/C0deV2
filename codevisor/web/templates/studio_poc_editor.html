@@ -6,7 +6,8 @@
 <main class="editor-page">
     <h1>PoC editor</h1>
     <p>{{ title }}</p>
-    <p class="ai-note"><small>The script runs only in the sandbox of this finding. It cannot reach the internet. Use it only on systems that you are authorised to test.</small></p>
+    <p class="ai-note"><small>The script runs only in an open sandbox of this project. It cannot reach the internet. Use it only on systems that you are authorised to test.</small></p>
+    {% if starter %}<p class="notice">This finding has no generated proof of concept. The editor starts with a script for you to complete. Its page and field are a first guess from the code.</p>{% endif %}
     <p id="poc-outdated" class="notice"{% if not outdated %} hidden{% endif %}>The test changed after this edit. Reset shows the new generated script.</p>
     <noscript><p class="notice">The editor needs JavaScript.</p></noscript>
     <div class="editor-actions">
@@ -19,11 +20,13 @@
         <span id="poc-edited" class="chip warn"{% if not edited %} hidden{% endif %}>Edited script</span>
         <span id="poc-unsaved" class="chip" role="status" hidden>Unsaved changes</span>
     </div>
-    {% if not open %}<p><small>Run needs an open sandbox. Run the dynamic test again to open one. Save and Download work without it.</small></p>{% endif %}
+    {% if not sandbox %}<p><small>Run needs an open sandbox. Run the dynamic test of this finding, or press Start sandbox in the project panel of a standalone application. Save and Download work without it.</small></p>
+    {% elif sandbox.of == 'project' %}<p><small>Run uses the project sandbox. Changes that the script makes stay there until you press End.</small></p>
+    {% else %}<p><small>Run uses the sandbox of this finding's dynamic test.</small></p>{% endif %}
     <p id="poc-message" class="editor-message" role="status" aria-live="polite"></p>
     <div class="editor-grid">
         <section aria-label="Script">
-            <div id="poc-editor" class="editor" data-url="{{ url_for('studio_poc_editor', **here) }}" data-open="{{ 'true' if open else 'false' }}" data-edited="{{ 'true' if edited else 'false' }}">
+            <div id="poc-editor" class="editor" data-url="{{ url_for('studio_poc_editor', **here) }}" data-open="{{ 'true' if sandbox else 'false' }}" data-edited="{{ 'true' if edited else 'false' }}">
                 <div class="editor-gutter" aria-hidden="true"><pre class="editor-numbers"></pre></div>
                 <div class="editor-text">
                     <pre class="editor-paint" aria-hidden="true"></pre>

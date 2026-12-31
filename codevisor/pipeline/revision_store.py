@@ -12,7 +12,8 @@ import stat
 import time
 from uuid import uuid4
 
-from codevisor.pipeline.settings import REDIS_URL, STORAGE_OWNER_LIMIT_BYTES, STORAGE_TOTAL_LIMIT_BYTES, UPLOAD_FOLDER
+from codevisor.pipeline.settings import (REDIS_URL, SHARED_OWNER, STORAGE_OWNER_LIMIT_BYTES, STORAGE_TOTAL_LIMIT_BYTES,
+                                         UPLOAD_FOLDER)
 
 if os.name == "nt":
     import msvcrt
@@ -309,6 +310,18 @@ class RevisionStore:
             db.execute("DELETE FROM revisions WHERE name = ?", (name,))
         return True
 
+    def share(self):
+        """Give every published revision to the shared owner. Returns the names of the moved revisions."""
+        moved = []
+        with self._locked_index() as db:
+            for directory in sorted(self.root.iterdir()):
+                if directory.is_symlink() or _published_owner(directory) in (None, SHARED_OWNER):
+                    continue
+                publish_owner(directory, SHARED_OWNER)
+                db.execute("UPDATE revisions SET owner = ? WHERE name = ?", (SHARED_OWNER, directory.name))
+                moved.append(directory.name)
+        return moved
+
     def can_prepare_explorer(self, name, owner):
         return _published_owner(self.root / name) == owner
 
@@ -453,7 +466,15 @@ def main(argv=None):
     cleanup.add_argument("--root", type=Path, default=Path(UPLOAD_FOLDER))
     cleanup.add_argument("--limit", type=int, default=100)
     cleanup.add_argument("--min-age-seconds", type=int, default=3600)
+    share = commands.add_parser("share", help="Move all saved projects to the shared owner")
+    share.add_argument("--root", type=Path, default=Path(UPLOAD_FOLDER))
     args = parser.parse_args(argv)
+    if args.command == "share":
+        try:
+            print(json.dumps({"moved": RevisionStore(args.root).share()}))
+        except (OSError, sqlite3.Error) as error:
+            parser.exit(1, f"Share failed: {error}\n")
+        return 0
     if not 1 <= args.limit <= 1000 or args.min_age_seconds < 0:
         parser.error("limit must be between 1 and 1000 and minimum age must be nonnegative")
     try:

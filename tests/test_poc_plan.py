@@ -186,6 +186,14 @@ class Script(unittest.TestCase):
             self.assertIsInstance(poc_plan.script_problem(bad), str, repr(bad)[:40])
             self.assertIsInstance(poc_plan.validate_poc_request(run_request(script=bad)), str)
 
+    def test_a_script_without_a_plan(self):
+        own = dict(run_request(script="x = 1"), plan=None)
+        self.assertIsNone(poc_plan.validate_poc_request(own))
+        self.assertIsNone(poc_plan.validate_poc_request(dict(own, folder="shop/")))
+        for change in ({"script": None}, {"script": ""}, {"values": {"EXPECT": "x"}}, {"account": ACCOUNT},
+                       {"folder": "../"}, {"folder": "http://evil/"}, {"plan": {}}, {"plan": False}):
+            self.assertIsInstance(poc_plan.validate_poc_request(dict(own, **change)), str, change)
+
     def test_a_request_that_json_escapes_make_too_large(self):
         script = "\x01" * poc_plan.SCRIPT_LIMIT
         self.assertIsNone(poc_plan.script_problem(script))

@@ -9,7 +9,8 @@ from datetime import timedelta
 from hashlib import sha256
 from hmac import digest
 from pathlib import Path, PurePosixPath
-from codevisor.pipeline.settings import REDIS_URL, STORAGE_OWNER_LIMIT_BYTES, STORAGE_TOTAL_LIMIT_BYTES, UPLOAD_FOLDER
+from codevisor.pipeline.settings import (REDIS_URL, SHARED_OWNER, STORAGE_OWNER_LIMIT_BYTES, STORAGE_TOTAL_LIMIT_BYTES,
+                                         UPLOAD_FOLDER)
 from flask import (
     Flask,
     Response,
@@ -46,6 +47,7 @@ app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=365)
 # Status polls must not send the cookie again: a late reply could replace a newer session.
 app.config["SESSION_REFRESH_EACH_REQUEST"] = False
+app.config["SHARED_OWNER"] = os.environ.get("CODEVISOR_SHARED_OWNER") == "1"
 app.config["ISOLATED_WORKER"] = os.environ.get("CODEVISOR_ISOLATED_WORKER") == "1"
 LOOPBACK_HOSTS = ["127.0.0.1", "localhost"]
 if app.config["ISOLATED_WORKER"]:
@@ -79,7 +81,7 @@ from codevisor.sandbox import confirm_protocol
 from codevisor.sandbox.finding_poc import (REASONS as POC_REASONS, build_poc, current_check, current_plan,
                                            current_script, current_script_check, edit_plan, poc_request,
                                            read_pocs, run_poc, sandbox_account,
-                                           save_poc)
+                                           save_poc, starter_script)
 from codevisor.sandbox.poc_plan import SCRIPT_LIMIT, render, script_problem, validate_poc_request
 from codevisor.sandbox.site_sandbox import (CHOICES, effective_type, enqueue_site, project_for, read_record, read_site,
                                             save_choice, site_active, site_plan)
@@ -184,6 +186,19 @@ def request_token():
 PROJECT_FORM_LIMIT = 128 * 1024
 # The PoC editor: a script of SCRIPT_LIMIT bytes, with up to three bytes for one byte in a form.
 EDITOR_FORM_LIMIT = 3 * SCRIPT_LIMIT + 4096
+
+
+@app.before_request
+def apply_shared_owner():
+    """With the shared owner setting, every browser has the same owner ID. Without it, no session keeps that ID."""
+    if request.endpoint == "static":
+        return
+    if app.config["SHARED_OWNER"]:
+        if session.get("owner") != SHARED_OWNER:
+            session["owner"] = SHARED_OWNER
+            session.permanent = True
+    elif session.get("owner") == SHARED_OWNER:
+        session.pop("owner")
 
 
 @app.before_request
@@ -1047,7 +1062,7 @@ def confirm_panel(folder, confirmation, finding):
     attempts = confirm_attempts_view(transcripts)
     return {"confirm_sandbox": sandbox, "confirm_attempts": attempts,
             "confirm_manual": confirm_manual_view((record or {}).get("spec"), attempts, sandbox),
-            "poc": poc_panel(folder, finding, record, transcripts, sandbox) if record else None}
+            "poc": poc_panel(folder, finding, record, transcripts, sandbox)}
 
 
 def build_finding_poc(finding, record, transcripts):
@@ -1072,6 +1087,14 @@ def poc_panel(folder, finding, record, transcripts, sandbox):
 
 def owned_poc(filename, finding):
     """(folder, record, build result) of one finding's proof of concept; 404/409 aborts."""
+    folder, _, record, built = owned_script(filename, finding)
+    if built["reason"]:
+        abort(409, description=POC_REASONS.get(built["reason"], POC_REASONS["no_record"]))
+    return folder, record, built
+
+
+def owned_script(filename, finding):
+    """(folder, finding, record, build result) for the script editor, which needs no plan; 404 aborts."""
     folder = owned_revision_folder(filename)
     if not FINDING_ID.match(finding):
         abort(404)
@@ -1080,30 +1103,33 @@ def owned_poc(filename, finding):
     if item is None:
         abort(404)
     record = confirmation_for(filename, folder, report)["findings"].get(finding)
-    built = build_finding_poc(item, record, read_transcripts(folder).get(finding))
-    if built["reason"]:
-        abort(409, description=POC_REASONS.get(built["reason"], POC_REASONS["no_record"]))
-    return folder, record, built
+    return folder, item, record, build_finding_poc(item, record, read_transcripts(folder).get(finding))
 
 
 @app.get("/studio/<filename>/finding/<finding>/poc")
 def studio_poc_download(filename, finding):
-    """The proof of concept as one Python file, with the saved values; ?version=edited gives the edited script."""
-    folder, _, built = owned_poc(filename, finding)
+    """The proof of concept as one Python file, with the saved values; ?version=edited gives the edited script.
+
+    A finding without a plan gives its starter script."""
+    folder, item, _, built = owned_script(filename, finding)
     entry, suffix = read_pocs(folder).get(finding), ""
     if request.args.get("version") == "edited":
         script, suffix = current_script(built["plan"], entry)[0], "-edited"
         if script is None:
             abort(409, description="No edited script is saved.")
     else:
-        script = generated_script(current_plan(built["plan"], entry)[0])
+        script = generated_script(folder, item, current_plan(built["plan"], entry)[0])
     response = Response(script, mimetype="text/x-python")
     response.headers["Content-Disposition"] = "attachment; filename=poc-%s%s.py" % (finding, suffix)
     return response
 
 
-def generated_script(plan):
+def generated_script(folder, finding, plan):
+    """The file of the plan, or the starter script of a finding without a plan."""
     try:
+        if plan is None:
+            app_facts = (project_record(folder) or {}).get("app") or {}
+            return starter_script(finding, (app_facts.get("web_root") or "") if set_to_standalone(folder) else None)
         return render(plan)
     except (OSError, ValueError):
         abort(409, description=POC_REASONS["no_record"])
@@ -1136,18 +1162,31 @@ def studio_poc(filename, finding):
             abort(409, description=str(error))
         store_poc(filename, finding, base, plan=None if plan == base else plan)
         if action == "run":
-            result = run_in_sandbox(filename, folder, finding, record, built, plan)
+            run_id = kept_sandbox_run(filename, folder, finding)
+            if run_id is None:
+                abort(409, description="The sandbox for this finding was ended.")
+            message = poc_request(run_id, plan, built["values"], sandbox_account(plan, record), built["folder"])
+            result = run_in_sandbox(message)
             store_poc(filename, finding, base, check=saved_run(result))
     return redirect(url_for("studio_revision", filename=filename, view="findings", finding=finding,
                             **finding_filters()) + "#poc", code=303)
 
 
-def run_in_sandbox(filename, folder, finding, record, built, plan, script=None):
-    """Run the generated file, or the operator's script, in the kept sandbox. Returns the result; 409/503 aborts."""
-    run_id = kept_sandbox_run(filename, folder, finding)
-    if run_id is None:
-        abort(409, description="The sandbox for this finding was ended.")
-    message = poc_request(run_id, plan, built["values"], sandbox_account(plan, record), built["folder"], script)
+def script_sandbox(folder, record):
+    """The open sandbox for a run of the editor: that of the finding's test, or else that of the project.
+
+    Returns {"run_id", "of" ("test" or "project"), "folder" (URL folder of the application)} or None."""
+    closed = read_closed_sandboxes(folder)
+    for of, holder in (("test", record), ("project", read_site(folder))):
+        view = confirm_sandbox_view(holder, closed, kept_running(holder, closed))
+        if view and view["state"] == "open":
+            url_path = (holder.get("environment") or {}).get("url_path")
+            return {"run_id": holder["sandbox"].get("run_id"), "of": of, "folder": url_path + "/" if url_path else ""}
+    return None
+
+
+def run_in_sandbox(message):
+    """Send one run request to the sandbox service. Returns the result; 409/503 aborts."""
     problem = validate_poc_request(message)
     if problem:
         abort(409, description=problem)
@@ -1169,18 +1208,17 @@ def saved_run(result):
 
 @app.get("/studio/<filename>/finding/<finding>/poc/editor")
 def studio_poc_editor(filename, finding):
-    """The full script of the proof of concept in an editor, with the output of its last run."""
-    folder, record, built = owned_poc(filename, finding)
+    """The full script of a finding in an editor, with the output of its last run. Every finding has an editor."""
+    folder, item, record, built = owned_script(filename, finding)
     base, entry = built["plan"], read_pocs(folder).get(finding)
     edit, outdated = current_script(base, entry)
-    script = edit if edit is not None else generated_script(current_plan(base, entry)[0])
+    script = edit if edit is not None else generated_script(folder, item, current_plan(base, entry)[0])
     run = current_check(base, entry) if edit is None else current_script_check(base, entry)
-    closed = read_closed_sandboxes(folder)
-    sandbox = confirm_sandbox_view(record, closed, kept_running(record, closed))
+    sandbox = script_sandbox(folder, record)
     return render_template("studio_poc_editor.html", filename=filename, mode="editor", finding_id=finding,
-                           title=base["title"], script=script, edited=edit is not None, outdated=outdated,
+                           title=item["title"], starter=base is None, script=script, edited=edit is not None, outdated=outdated,
                            last=poc_run_view(run),
-                           open=bool(sandbox) and sandbox["state"] == "open", finding_filters=finding_filters())
+                           sandbox=sandbox, finding_filters=finding_filters())
 
 
 @app.post("/studio/<filename>/finding/<finding>/poc/editor")
@@ -1188,12 +1226,12 @@ def studio_poc_editor_action(filename, finding):
     """Save, run or reset the operator's script. Answers JSON. A run changes no result of the finding."""
     answer = {"ok": True, "saved": False}
     try:
-        folder, record, built = owned_poc(filename, finding)
+        folder, item, record, built = owned_script(filename, finding)
         action, base = request.form.get("action"), built["plan"]
         if action not in {"save", "run", "reset"}:
             abort(400, description="Reload the editor.")
         plan = current_plan(base, read_pocs(folder).get(finding))[0]
-        generated = generated_script(plan)
+        generated = generated_script(folder, item, plan)
         if action == "reset":
             store_poc(filename, finding, base, script=None, script_check=None)
             return jsonify(ok=True, saved=True, edited=False, script=generated,
@@ -1207,11 +1245,17 @@ def studio_poc_editor_action(filename, finding):
         outdated = current_script(base, read_pocs(folder).get(finding))[1]
         answer.update(saved=True, edited=edit is not None, outdated=outdated, message="Saved.")
         if action == "run":
-            result = run_in_sandbox(filename, folder, finding, record, built, plan, edit)
+            sandbox = script_sandbox(folder, record)
+            if sandbox is None:
+                abort(409, description="No sandbox is open. It was ended, it stopped, or none was started.")
+            message = poc_request(sandbox["run_id"], plan, built["values"],
+                                  sandbox_account(plan, record) if plan else None,
+                                  built["folder"] if plan else sandbox["folder"], script if plan is None else edit)
+            result = run_in_sandbox(message)
             run = {**saved_run(result), "exit_code": result["exit_code"]}
             # The generated file verifies the finding's proof of concept. A run of an edit is kept apart.
             if edit is None:
-                store_poc(filename, finding, base, check=saved_run(result))
+                store_poc(filename, finding, base, check=run)
             else:
                 store_poc(filename, finding, base, script_check=run)
             view = poc_run_view(run)

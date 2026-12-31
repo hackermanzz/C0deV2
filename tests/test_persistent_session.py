@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from codevisor.pipeline.revision_store import publish_owner
+from codevisor.pipeline.revision_store import RevisionStore, publish_owner
 from codevisor.web.app import app
 from tests.http_support import request_headers
 
@@ -53,6 +53,21 @@ class PersistentSessionTests(unittest.TestCase):
         with self.browser.session_transaction() as session:
             self.assertEqual(session["owner"], "earlier-owner")
         self.assertNotIn("Set-Cookie", self.browser.get("/connect/status").headers)
+
+    def test_the_shared_owner_setting_shows_all_browsers_the_same_projects(self):
+        request_headers(self.browser)
+        self.publish(self.browser, "earlier-project")
+        self.assertEqual(RevisionStore(self.root).share(), ["earlier-project"])
+        self.assertNotIn(b"earlier-project", self.browser.get("/").data)
+
+        visitor = app.test_client()
+        with patch.dict(app.config, {"SHARED_OWNER": True}):
+            self.assertIn(b"earlier-project", self.browser.get("/").data)
+            self.assertIn(b"earlier-project", visitor.get("/").data)
+            self.assertIsNotNone(visitor.get_cookie("session").expires)
+            self.assertNotIn("Set-Cookie", visitor.get("/connect/status").headers)
+            self.assertEqual(app.test_client().post("/projects/delete-all").status_code, 403)
+        self.assertNotIn(b"earlier-project", visitor.get("/").data)
 
     def test_delete_all_removes_only_the_projects_of_this_browser(self):
         visitor = app.test_client()

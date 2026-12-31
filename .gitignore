@@ -9,3 +9,6 @@ dump.rdb
 confirmations/
 inputs/dependencies/*.zip
 .pytest_cache/
+
+# Local Compose settings
+.env

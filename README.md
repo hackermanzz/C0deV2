@@ -98,6 +98,7 @@ Settings:
 |---|---|---|
 | `CODEVISOR_PORT` | `6969` | Host port of the web service |
 | `CODEVISOR_SECRET_KEY` | Made at the first start | Session key, 32 characters or more. The `web-state` volume keeps the last key |
+| `CODEVISOR_SHARED_OWNER` | Off | Set `1` to show the same saved projects in every browser on this computer |
 | `CODEVISOR_GRAPH_RENDERER` | `dotgraph` | Set `python_viz` for interactive graphs |
 | `CODEVISOR_WORKER_MEMORY` | `4g` | Memory limit of the worker. A large application needs more than 1 GiB |
 | `CODEVISOR_DOCKER_GID` | `0` | Group of the Docker socket for the sandbox service. On Linux, use `stat -c %g /var/run/docker.sock` |
@@ -108,6 +109,8 @@ Settings:
 
 - Projects stay available after you close the browser, restart Docker or run `docker compose down`.
 - Use the same browser and the same address. `localhost` and `127.0.0.1` have separate sessions.
+- To see the same projects in every browser and at both addresses, set `CODEVISOR_SHARED_OWNER=1`. Then any local browser or program that opens the app can read and delete all projects. All projects use one owner quota, so also increase `STORAGE_OWNER_LIMIT_BYTES`.
+- To move the projects that you saved before this setting, wait until no job runs. Then run the `share` command below. It cannot be undone, so make a backup of the `revisions` volume first.
 - The session cookie is valid for one year. Each page renews it.
 - To delete projects, choose **Delete** or **Delete all projects** on the Projects page.
 - These actions also remove access to the projects: clear the browser cookies, or run `docker compose down --volumes`.
@@ -116,6 +119,12 @@ Named volumes keep revisions, the session key, queue state and account sign-ins.
 
 ```sh
 docker compose run --rm cleanup --limit 100 --min-age-seconds 3600
+```
+
+To move all saved projects to the shared owner:
+
+```sh
+docker compose run --rm --entrypoint python cleanup -m codevisor.pipeline.revision_store share
 ```
 
 ## Optional services
@@ -194,7 +203,7 @@ See [docs/TESTING.md](docs/TESTING.md) for smoke tests, browser tests, benchmark
 - Uploaded code is data. Static analysis only compiles it (`php -l` with VLD). It never runs it.
 - The worker, broker, queue and sandbox service have no network. All containers drop Linux capabilities, use a read-only root file system and run as a non-root user.
 - Uploaded code runs only in a dynamic test, in a disposable WordPress sandbox with no outside network.
-- Each revision belongs to the browser session that uploaded it. Every route checks the owner.
+- Each revision belongs to the browser session that uploaded it, unless `CODEVISOR_SHARED_OWNER=1`. Every route checks the owner.
 - Model output is validated against a fixed schema before Studio shows it.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and threat boundaries.

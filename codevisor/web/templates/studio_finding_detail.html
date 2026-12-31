@@ -239,6 +239,7 @@
         {% elif confirm_action and confirm_action.reason=='untestable' %}<p><small>{{ 'The dynamic test for stored cross-site scripting is not built yet.' if finding.stored else 'This finding has no entry point or check that dynamic confirmation supports.' }}</small></p>
         {% else %}<p>Not run for this finding.</p>{% endif %}
         {% if confirm_action and not confirm_action.show and confirm_action.reason == 'provider' %}<p><small>Dynamic confirmation runs only for revisions reviewed with Claude.</small></p>{% endif %}
+        {% if not ran and poc %}{% include 'studio_finding_poc.html' %}{% endif %}
         <p class="ai-note"><small>Confirmed means the effect was observed in a disposable sandbox with no network. Not reproduced is not a safety verdict: the test may have missed the right settings or data.</small></p>
     </section>
     {% endif %}

@@ -1,8 +1,12 @@
 """The web side of the proof of concept: building a plan from a test record, editing, storing and running it."""
 
 import copy
+import http.server
 import json
+import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -504,6 +508,66 @@ class Run(unittest.TestCase):
             self.assertEqual(call.call_args[0], ("/s", "POST", "/confirm/poc", request, {},
                                                  cp.CONFIRM_MAX_RESPONSE, 80))
         self.assertEqual(finding_poc.run_poc(None, request), "unavailable")
+
+
+class StarterScript(unittest.TestCase):
+    def finding(self, **changes):
+        span = {"start_line": 3}
+        return {"id": "F" + "0" * 16, "title": "OS command injection", "class": "cmdi",
+                "source": {"path": "source/app/a b.php", "span": span, "label": "$_POST['from']"},
+                "sink": {"path": "source/app/lib.php", "span": span}, **changes}
+
+    def request(self, finding, web_root):
+        names = {}
+        exec(compile(finding_poc.starter_script(finding, web_root), "starter", "exec"), names)
+        return names["REQUEST"]
+
+    def test_request_from_the_source_of_the_finding(self):
+        self.assertEqual(self.request(self.finding(), "app"),
+                         {"method": "POST", "path": "a b.php", "body": {"from": "cvm-test"}})
+        self.assertEqual(self.request(self.finding(), "")["path"], "app/a b.php")
+        self.assertEqual(self.request(self.finding(), None)["path"], "")
+        self.assertEqual(self.request(self.finding(), "other")["path"], "")
+        for label, group in (("$_GET['q']", "query"), ("$_REQUEST['q']", "query"), ("$_COOKIE['q']", "cookies")):
+            source = dict(self.finding()["source"], label=label)
+            self.assertEqual(self.request(self.finding(source=source), "app"),
+                             {"method": "GET", "path": "a b.php", group: {"q": "cvm-test"}})
+        self.assertEqual(self.request(self.finding(source=None, sink=None), "app"), {"method": "GET", "path": ""})
+
+    def test_uploaded_text_stays_data(self):
+        hostile = 'x"""\nraise SystemExit(9)\n#\nREQUEST = None\n'
+        source = {"path": "source/app/" + hostile, "span": {}, "label": "$_GET['\nraise SystemExit(9)\n']"}
+        script = finding_poc.starter_script(self.finding(title=hostile, source=source), "app")
+        self.assertTrue(script.isascii())
+        self.request(self.finding(title=hostile, source=source), "app")
+        self.assertNotIn("\nraise SystemExit", script)
+
+    def test_the_starter_sends_the_request_and_prints_the_answer(self):
+        seen = []
+
+        class Page(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(302)
+                self.send_header("Location", "/next")
+                self.end_headers()
+                self.wfile.write(b"cvm-test")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Page)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        script = finding_poc.starter_script(self.finding(), "app")
+        done = subprocess.run([sys.executable, "-I", "-", "--target=http://127.0.0.1:%d/shop/" % server.server_port,
+                               "--yes"], input=script, capture_output=True, text=True, timeout=30)
+        thread.join(30)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(seen, [("/shop/a%20b.php", b"from=cvm-test")])
+        self.assertIn("HTTP 302", done.stdout)
+        self.assertIn("cvm-test", done.stdout)
 
 
 if __name__ == "__main__":
