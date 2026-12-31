@@ -7,8 +7,8 @@
 {% set position = listed.index(finding.id) if finding.id in listed else -1 %}
 {% set triage_busy = triage_state and triage_state.state in ['queued','running'] %}
 {% set ran = cview and cview.key in ['confirmed','not_reproduced','not_testable','harness_error'] %}
-{% macro schema_needs(use) %}{% if use.additions %}<p>{{ 'This finding needs these additions to the supplied database:' if use.label else 'The test added these to its copy of the supplied database:' }}</p>
-<ul class="schema-additions">{% for item in use.additions %}<li>{{ 'Column' if item.column else 'Table' }} <code>{{ item.name }}</code> <small>needed at {% for place in item.places %}<code>{{ place }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</small></li>{% endfor %}</ul>{% endif %}
+{% macro schema_needs(use) %}{% if use.additions %}{% set count = use.additions|length %}{% set word = 'addition' if count == 1 else 'additions' %}<details class="schema-needs"><summary>{% if use.label %}This finding needs {{ count }} {{ word }} to the supplied database{% else %}The test made {{ count }} {{ word }} to its copy of the supplied database{% endif %}</summary>
+<ul class="schema-additions">{% for item in use.additions %}<li>{{ 'Column' if item.column else 'Table' }} <code>{{ item.name }}</code> <small>needed at {% for place in item.places %}<code>{{ place }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</small></li>{% endfor %}</ul></details>{% endif %}
 {% if use.guessed_type %}<p class="schema-guess">The test stored the value in a guessed column. The real column can have a different type, and that can block the flaw.</p>{% endif %}{% endmacro %}
 {% macro database_evidence(rows) %}<ul class="confirm-database">{% for row in rows %}
 <li><strong>{{ row.label }}</strong>: {{ row.answer }} {% if row.sql is not none %}<pre class="transcript-code">{{ row.sql }}</pre>{% endif %}</li>{% endfor %}</ul>{% endmacro %}
@@ -131,7 +131,7 @@
         {% set latest = confirm_attempts|selectattr('ran')|list|last if confirm_attempts|selectattr('ran')|list else none %}
         {% if cview.access %}<p class="confirm-access">{{ cview.access.line }}{% if cview.access.source %} {{ cview.access.source }}{% endif %}</p>{% endif %}
         {% if crec.reason in confirm_reasons %}<p>{{ (page_test and page_reasons.get(crec.reason)) or confirm_reasons[crec.reason] }}</p>{% endif %}
-        {% if project and project.type == 'standalone' and crec.reason in ['login_unknown', 'login_failed'] %}<p><a href="#login-steps">Enter the login steps in the project panel</a></p>{% endif %}
+        {% if project and project.type == 'standalone' and crec.reason in ['login_unknown', 'login_failed'] %}<p><a href="#login-steps" data-sheet="site-settings">Enter the login steps in the project settings</a></p>{% endif %}
         {% if crec.detail %}<p><small>Detail: {{ crec.detail }}</small></p>{% endif %}
         {% if crec.observations %}<h5>Observations</h5><ul class="confirm-observations">{% for item in crec.observations %}<li><strong>{{ item.label }}</strong> {{ item.text }}</li>{% endfor %}</ul>{% endif %}
         {% if cview.conditions %}<h5>The test could not control these conditions</h5>

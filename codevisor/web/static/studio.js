@@ -374,17 +374,9 @@ if (document.querySelector(".work")) {
     function refreshFindings(fresh) {
         const main = document.querySelector(".main-view");
         const offset = main.scrollTop;
-        // Keep the project form as the owner left it. Only its sandbox state is new.
-        const site = document.querySelector("#site-sandbox");
-        const freshSite = fresh.querySelector("#site-sandbox");
-        const state = site?.querySelector("#site-state");
-        const freshState = freshSite?.querySelector("#site-state");
-        if (state && freshState) {
-            state.replaceWith(freshState);
-            freshSite.replaceWith(site);
-        }
-        // Background model jobs must not replace the owner's form while they type.
-        for (const selector of ["section.findings", "#finding-detail .finding-meta", "#finding-detail .finding-toolbar",
+        // Background jobs must not replace the owner's forms while they type, and #site-settings is such a form.
+        // For #site-issues, replace only the content, so that an open sidebar stays open.
+        for (const selector of ["#site-issues .site-fields", "section.findings", "#finding-detail .finding-meta", "#finding-detail .finding-toolbar",
                                 "#finding-detail .ai-verdict", "#finding-detail .confirm-section",
                                 "#finding-detail .suppression", "#finding-detail .validators-section"]) {
             const next = fresh.querySelector(selector);
@@ -462,6 +454,18 @@ if (document.querySelector(".work")) {
             row.querySelector(".finding-title")?.click();
             return;
         }
+        const opener = event.target.closest("[data-sheet]");
+        if (opener) {
+            event.preventDefault();
+            const sheet = document.getElementById(opener.dataset.sheet);
+            sheet.showModal();
+            if (opener.hash) sheet.querySelector(opener.hash)?.scrollIntoView();
+            return;
+        }
+        if (event.target.matches(".site-sheet") && event.clientX < event.target.getBoundingClientRect().left) {
+            event.target.close();
+            return;
+        }
         const link = event.target.closest(".work a[href]");
         if (!link || link.getAttribute("href").startsWith("#") || event.defaultPrevented || event.button || event.metaKey || event.ctrlKey ||
             event.altKey || event.shiftKey || link.target || link.origin !== location.origin ||
@@ -476,7 +480,7 @@ if (document.querySelector(".work")) {
 
     document.addEventListener("keydown", event => {
         if (document.querySelector(".work")?.dataset.mode !== "findings") return;
-        if (document.querySelector(".studio-dialog[open]")) return;
+        if (document.querySelector(".studio-dialog[open], .site-sheet[open]")) return;
         if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.repeat) return;
         if (event.target.closest?.("input, textarea, select, button, [contenteditable]")) return;
         const detail = document.querySelector("#finding-detail");

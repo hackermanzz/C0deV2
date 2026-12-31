@@ -1,0 +1,45 @@
+{% set report = project.report %}
+<dialog id="site-issues" class="detail-sheet site-sheet" aria-labelledby="site-issues-title">
+<div class="sheet-layout">
+    <header>
+        <h2 id="site-issues-title">Issues</h2>
+        <button type="button" data-close aria-label="Close issues">{{ icon('cross') }}</button>
+    </header>
+    <div class="site-fields">
+        {% if project.type == 'standalone' and project.problems %}
+        <section>
+            <h3>Before the sandbox can start</h3>
+            <ul class="site-problems">{% for text in project.problems %}<li>{{ text }}</li>{% endfor %}</ul>
+        </section>
+        {% endif %}
+        {% if project.state == 'failed' %}
+        <section>
+            <h3>Sandbox start</h3>
+            <p>{{ project.start_text or 'The sandbox did not start.' }}</p>
+            {% if project.detail %}<small>Detail: {{ project.detail }}</small>{% endif %}
+            {% if project.setup_log %}<details><summary>Sandbox setup log</summary><pre class="transcript-code">{{ project.setup_log }}</pre></details>{% endif %}
+        </section>
+        {% endif %}
+        {% if report %}
+        <section class="site-schema">
+            <h3>Database check</h3>
+            <p>{{ report.summary }}</p>
+            {% if not report.complete %}<p class="notice">The check is not complete: {{ report.reason }}</p>{% endif %}
+            {% if report.tables %}<div class="site-tables">{% for table in report.tables %}<details class="site-table">
+                <summary title="Show where the code uses it"><code>{{ table.name }}</code> <small>{% if table.columns %}{{ table.columns|map(attribute='name')|join(', ') }}{% endif %}</small> <span class="chip{% if table.new %} warn{% endif %}">{{ 'missing table' if table.new else 'missing column' if table.columns|length == 1 else 'missing columns' }}</span></summary>
+                <ul class="site-evidence">
+                    {% if table.new %}<li>Table with an <code>id</code> key <small>{% for place in table.places %}<code>{{ place }}</code> {% endfor %}</small></li>{% endif %}
+                    {% for column in table.columns %}<li>Column <code>{{ column.name }}</code> <small>{% for place in column.places %}<code>{{ place }}</code> {% endfor %}</small></li>{% endfor %}
+                </ul></details>{% endfor %}</div>{% endif %}
+            {% if report.broken %}<details class="site-broken"><summary>Statements that the repair broke <span class="count">{{ report.broken|length }}</span></summary>
+                <p>These statements worked on the supplied database and do not work after the repair:</p>
+                <ul class="site-evidence">{% for item in report.broken %}<li><code>{{ item.path }}:{{ item.line }}</code></li>{% endfor %}</ul></details>{% endif %}
+            {% if report.problems %}<details class="site-schema-problems"><summary>Statements that the check could not settle <span class="count">{{ report.problems|length }}</span></summary>
+                <ul class="site-evidence">{% for item in report.problems %}<li><code>{{ item.path }}:{{ item.line }}</code> {{ item.reason }}</li>{% endfor %}</ul></details>{% endif %}
+            <small>Statements checked: {{ report.checked }}. Statements not checked: {{ report.not_checked }}.</small>
+        </section>
+        {% endif %}
+        {% if not project.issues and not report %}<section><p>No issues.</p></section>{% endif %}
+    </div>
+</div>
+</dialog>

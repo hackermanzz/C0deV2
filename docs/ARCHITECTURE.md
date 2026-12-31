@@ -423,7 +423,7 @@ These are milestones A to D of the [plan](prompts/standalone-sandbox.md). The ow
 Flow:
 
 1. The worker calls `site_sandbox.record_project` before it publishes a revision. `project_type.detect_project` parses the sources and does not run them. The result goes to `.project.json`. Studio detects the type of an older revision when its findings page opens.
-2. The owner can change the type and the connection settings (`POST /studio/<file>/project`). `site_sandbox.site_plan` makes a start plan, or gives the reasons why the application cannot start.
+2. The owner can change the type, the connection settings and the login steps in the **Project settings** side sheet (`POST /studio/<file>/project`). `site_sandbox.site_plan` makes a start plan, or gives the reasons why the application cannot start.
 3. `POST /studio/<file>/site/start` queues `site_sandbox.open_site`. The job sends the plan to the broker (`POST /confirm/start`). The broker sends it to the sandbox service.
 4. `connect_confirm.Helper.start` checks the archive digest and starts a `StandaloneSandbox`. The state goes to `.site-sandbox.json`.
 5. **End** removes the sandbox. A new start ends the earlier sandbox of the same revision first.
@@ -454,7 +454,7 @@ Schema check. It runs at each start with a database, after the SQL import and be
 
 Repair. The first start always uses the supplied database. If the saved report has additions, Studio offers **Add the missing tables and columns**. The sandbox then adds tables with an `id` key and columns of nullable text. It does not change an existing table, column or row, or the application's files. A failed check does not stop a normal start. It stops a repaired start.
 
-The report is in `.site-sandbox.json` (`schema_report`), in `schema.json` of the evidence and in Studio. Test results and transcripts of a finding have an optional `schema` field. `confirm_protocol.schema_label` makes the label from it.
+The report is in `.site-sandbox.json` (`schema_report`), in `schema.json` of the evidence and in Studio. Studio shows it in the **Issues** side sheet. The count on its button has the start problems, a failed start, the missing tables and columns, and the statements that a repair broke. Statements that the check could not settle are not in the count. Test results and transcripts of a finding have an optional `schema` field. `confirm_protocol.schema_label` makes the label from it.
 
 Page tests. They check SQL injection and direct XSS in a plain PHP page. No model takes part.
 

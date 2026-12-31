@@ -207,7 +207,7 @@ class ConfirmStudioTests(TestCase):
             return self.detail().xpath("//*[contains(@class,'confirm-section')]")[0]
 
         found = section(self.schema_entry("confirmed", "repaired", guessed=True))
-        self.assertEqual([text(item) for item in found.xpath("./ul[@class='schema-additions']/li")],
+        self.assertEqual([text(item) for item in found.xpath("./details/ul[@class='schema-additions']/li")],
                          ["Table orders needed at a.php:3", "Column items.bcity needed at <i>.php:9"])
         self.assertFalse(found.xpath(".//ul[@class='schema-additions']//i"))
         self.assertIn(guess + " The real column can have a different type, and that can block the flaw.",
