@@ -21,7 +21,7 @@
         {% if position > 0 %}<a rel="prev" data-key="k" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, finding=listed[position-1]))) }}#finding-detail" title="Previous finding (k)">&larr; Previous</a>{% else %}<span aria-hidden="true">&larr; Previous</span>{% endif %}
         <span class="finding-position">{% if position >= 0 %}{{ position + 1 }} of {{ listed|length }} on this page{% else %}Not on this page{% endif %}</span>
         {% if position >= 0 and position < listed|length - 1 %}<a rel="next" data-key="j" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, finding=listed[position+1]))) }}#finding-detail" title="Next finding (j)">Next &rarr;</a>{% else %}<span aria-hidden="true">Next &rarr;</span>{% endif %}
-        <a class="finding-x" data-key="Escape" href="{{ url_for(link, view='findings', **dict(navigation, **finding_filters)) }}" title="Close (Esc)" aria-label="Close">{{ icon('cross') }}</a>
+        <a class="finding-x" data-key="Escape" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, findings=findings_view.page if findings_view and findings_view.page > 1 else none))) }}" title="Close (Esc)" aria-label="Close">{{ icon('cross') }}</a>
     </nav>
     <h3>{{ finding.title }}</h3>
     <p class="finding-meta"><span class="sev sev-{{ finding.severity }}">{{ finding.severity|upper }}</span>

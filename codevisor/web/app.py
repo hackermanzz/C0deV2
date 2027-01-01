@@ -630,6 +630,21 @@ def explorer_page_arg(name):
     return max(1, review_number(value))
 
 
+def page_numbers(page, pages):
+    """First, last and nearby pages of a list. None marks a gap of two or more pages."""
+    near = min(page, pages)
+    shown = [number for number in range(1, pages + 1) if number in (1, pages) or abs(number - near) <= 2]
+    numbers = []
+    for number in shown:
+        previous = numbers[-1] if numbers else 0
+        if number - previous == 2:
+            numbers.append(number - 1)
+        elif number - previous > 2:
+            numbers.append(None)
+        numbers.append(number)
+    return numbers
+
+
 @app.get("/studio")
 def studio_home():
     prior = request.args.get("resubmit")
@@ -2124,11 +2139,16 @@ def studio_revision(filename):
         hidden = sorted((item for item in findings_report.get("suppressed", []) if finding_matches(item, narrowed)),
                         key=lambda item: (-item.get("priority", 0), item["id"]))
         number = explorer_page_arg("findings")
+        # A selected finding opens the page that lists it, unless the URL names a page.
+        if finding and "findings" not in request.args and finding in shown:
+            number = shown.index(finding) // 24 + 1
         begin = (number - 1) * 24
+        pages = max(1, -(-len(shown) // 24))
         ranked = rank_findings(everything, triage)
         top = [item for item in ranked if finding_ai_group(triage, item["id"]) != "likely_false_positive"][:5]
         findings_view = {"items": shown[begin:begin + 24], "total": len(shown), "page": number,
-                         "has_next": begin + 24 < len(shown), "check_first": top,
+                         "pages": pages, "numbers": page_numbers(number, pages), "first": begin + 1,
+                         "check_first": top,
                          "skipped": [] if filters.get("ai") == "skip" else skipped[:50],
                          "skipped_total": len(skipped),
                          "suppressed": hidden[:50], "suppressed_total": len(hidden),

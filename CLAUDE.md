@@ -97,6 +97,7 @@ The table below contains the categories, file paths and purpose to all files wit
 | Docs | `docs/taint-checks-lost-findings.md` | Reason for each finding that taint engine version 5 removed on the sample plugins |
 | Docs | `docs/prompts/taint-gaps.md` | Plan for the known gaps of the taint engine: milestones A (done), B (built, live review open) and C (built) |
 | Docs | `docs/prompts/standalone-sandbox.md` | Plan for dynamic tests of standalone PHP applications: milestones A to D and part E0 (built), part E1 (not built) with test requirements |
+| Docs | `docs/prompts/findings-and-storage.md` | Plan and session prompt: grouped findings and names (A), one copy for each ZIP and second model passes (B), compressed project files (C), decisions between versions (D). Not built |
 | Docs | `docs/CLASSIC_INTERFACE.md`, `docs/images/` | Illustrated guide to the classic interface |
 | Samples | `samples/php/` | Historical PHP samples (`examples/`, `test-files/`) |
 | Samples | `samples/wordpress-plugins/` | Public plugin archives with `PROVENANCE.md` |

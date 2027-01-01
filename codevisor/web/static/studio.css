@@ -155,6 +155,13 @@ mark { background:var(--mark); color:var(--ink); border-radius:3px }
 .comment { color:var(--muted) }
 .pager { justify-content:space-between; font-size:13px; flex-wrap:wrap; padding:10px 15px }
 .pager:empty { display:none }
+.findings-pager { padding:10px 0; gap:8px 16px }
+.page-numbers { display:flex; flex-wrap:wrap; align-items:center; gap:4px }
+.page-numbers a { min-width:30px; padding:5px 8px; border-radius:6px; text-align:center }
+.page-numbers a:hover { background:var(--wash) }
+.page-numbers a[aria-current] { background:var(--teal); color:var(--paper); font-weight:700 }
+.page-jump { display:flex; align-items:center; gap:6px }
+.page-jump input[type=number] { width:4.5rem; padding:5px; border:1px solid var(--line); border-radius:7px; background:var(--paper) }
 .bottom { border-top:1px solid var(--line); background:var(--panel); padding:14px 20px }
 .empty { font-size:13px; padding:16px; line-height:1.6 }
 .inspector { padding:22px 18px; border-left:1px solid var(--line); font-size:14px; overflow-wrap:anywhere }

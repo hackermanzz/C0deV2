@@ -12,3 +12,4 @@ inputs/dependencies/*.zip
 
 # Local Compose settings
 .env
+/docs/prompts

@@ -29,6 +29,30 @@
         </div>
     </article>
 {% endmacro %}
+{# The URL values of this list page, for links that must not lose the page. #}
+{% set here = dict(navigation, **dict(finding_filters, findings=findings_view.page if findings_view and findings_view.page > 1 else none)) %}
+{% macro page_url(number) %}{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, findings=number))) }}{% endmacro %}
+{% macro pager(label) %}
+    {% set page, pages = findings_view.page, findings_view.pages %}
+    {% if pages > 1 or page > 1 %}
+    <nav class="pager findings-pager" aria-label="{{ label }}">
+        <span class="pager-range">{% if findings_view['items'] %}{{ findings_view.first }}&ndash;{{ findings_view.first + findings_view['items']|length - 1 }} of {{ findings_view.total }}{% else %}Page {{ page }} does not exist{% endif %}</span>
+        <span class="page-numbers">
+        {% if page > 1 %}<a rel="prev" href="{{ page_url([page - 1, pages]|min) }}">Previous</a>{% endif %}
+        {% for number in findings_view.numbers %}{% if number is none %}<span aria-hidden="true">&hellip;</span>{% else %}<a href="{{ page_url(number) }}" aria-label="Page {{ number }}"{% if number == page %} aria-current="page"{% endif %}>{{ number }}</a>{% endif %}{% endfor %}
+        {% if page < pages %}<a rel="next" href="{{ page_url(page + 1) }}">Next</a>{% endif %}
+        </span>
+        {% if none in findings_view.numbers %}
+        <form method="get" action="{{ url_for(link, filename=filename) }}#finding-list" class="page-jump">
+            <input type="hidden" name="view" value="findings">
+            {% for key, value in dict(navigation, **finding_filters).items() if value is not none and key != 'filename' %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}
+            <label>Go to page <input type="number" name="findings" min="1" max="{{ pages }}" value="{{ page }}" required></label>
+            <button class="tool">Go</button>
+        </form>
+        {% endif %}
+    </nav>
+    {% endif %}
+{% endmacro %}
 <section class="guide findings" aria-label="Vulnerability findings">
     <header class="findings-head">
     <h2>Findings {% if report %}<span class="count">{{ finding_total }}</span>{% endif %}</h2>
@@ -67,16 +91,16 @@
         {% if claude_models %}Claude&rsquo;s {{ 'checks send' if standalone else 'checks and tests send' }} the code they read to Anthropic under your Claude plan.{% else %}Claude is not connected. {{ 'Dynamic tests of this application work without it.' if standalone else 'Connect it in Settings, then choose Claude for this revision.' }}{% endif %}</small></p>
     {% if validator_state %}
     <p><a href="{{ url_for('studio_validators', filename=filename) }}">Reviewed functions</a></p>
-    {{ progress(validator_state, url_for(link, view='findings', finding=finding.id if finding else none, **dict(navigation, **finding_filters))) }}
+    {{ progress(validator_state, url_for(link, view='findings', finding=finding.id if finding else none, **here)) }}
     {% endif %}
     {% if triage_state and triage_state.state in ['queued','running'] %}
-    <p role="status" id="triage-progress" data-triage-status="{{ url_for('studio_triage_status',filename=filename) }}" data-refresh="{{ url_for(link,view='findings',finding=finding.id if finding else none,**dict(navigation, **finding_filters)) }}">
+    <p role="status" id="triage-progress" data-triage-status="{{ url_for('studio_triage_status',filename=filename) }}" data-refresh="{{ url_for(link,view='findings',finding=finding.id if finding else none,**here) }}">
         {% if triage_state.state=='queued' %}Claude check queued{% else %}Claude is checking {{ [triage_state.done + triage_state.failed + 1, triage_state.requested]|min }} of {{ triage_state.requested }}{% endif %}</p>
     {% elif triage_state and triage_state.state=='model_changed' %}<p class="notice" role="status">The connected Claude model changed during the check, so it stopped. Start it again to use the new model.</p>
     {% elif triage_state and triage_state.state=='interrupted' %}<p class="notice" role="status">The Claude check was interrupted. Results so far are kept.</p>
     {% endif %}
     {% if confirm_state and confirm_state.state in ['queued','running'] %}
-    <p role="status" id="confirm-progress" data-confirm-status="{{ url_for('studio_confirm_status',filename=filename) }}" data-signature="{{ confirm_state.signature }}" data-refresh="{{ url_for(link,view='findings',finding=finding.id if finding else none,**dict(navigation, **finding_filters)) }}">
+    <p role="status" id="confirm-progress" data-confirm-status="{{ url_for('studio_confirm_status',filename=filename) }}" data-signature="{{ confirm_state.signature }}" data-refresh="{{ url_for(link,view='findings',finding=finding.id if finding else none,**here) }}">
         {% if confirm_state.state=='queued' %}Dynamic confirmation queued{% else %}Dynamic confirmation running: {{ confirm_state.done + confirm_state.failed }} of {{ confirm_state.requested }} finished{% endif %}</p>
     {% elif confirm_state and confirm_state.state=='model_changed' %}<p class="notice" role="status">The connected Claude model changed during dynamic confirmation, so it stopped. Start it again from a finding.</p>
     {% elif confirm_state and confirm_state.state=='interrupted' %}<p class="notice" role="status">Dynamic confirmation was interrupted. Results so far are kept.</p>
@@ -93,7 +117,7 @@
             <small>(counted by the scanner)</small>
             {% if findings_view.confirm_counts and findings_view.confirm_counts.confirmed %}<br><strong>{{ findings_view.confirm_counts.confirmed }}</strong> confirmed by dynamic test <small>(observed in a disposable offline sandbox)</small>{% endif %}</p>
         {% if summary_busy %}
-        <p role="status" data-summary-status="{{ url_for('studio_summary_status',filename=filename) }}" data-refresh="{{ url_for(link,view='findings',finding=finding.id if finding else none,**dict(navigation, **finding_filters)) }}">Claude is writing a summary&hellip;</p>
+        <p role="status" data-summary-status="{{ url_for('studio_summary_status',filename=filename) }}" data-refresh="{{ url_for(link,view='findings',finding=finding.id if finding else none,**here) }}">Claude is writing a summary&hellip;</p>
         {% elif summary.state=='done' and summary.document.summary %}
         {% set text = summary.document.summary %}
         <p>{{ text.overview }}</p>
@@ -143,6 +167,7 @@
     </details>
     {% if finding_filters %}<div class="filter-status">{% for key,value in finding_filters.items() %}<span>{{ key }}: <code>{{ value|replace('possibly_', 'possibly ') }}</code></span>{% endfor %}
         <a href="{{ url_for(link, view='findings', **navigation) }}">Clear filters</a></div>{% endif %}
+    {{ pager('Findings pages, top') }}
     <div id="finding-list">
     {% set seen = namespace(group='') %}
     {% for item in findings_view['items'] %}
@@ -155,10 +180,7 @@
     {{ row(item) }}
     {% else %}<p>{% if report.state=='failed' %}No results available.{% elif finding_total == 0 %}No findings were reported for this revision.{% else %}No findings match.{% endif %}</p>{% endfor %}
     </div>
-    <nav class="pager">
-        {% if findings_view.page>1 %}<a href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, findings=findings_view.page-1))) }}">Previous findings</a>{% endif %}
-        {% if findings_view.has_next %}<a href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, findings=findings_view.page+1))) }}">Next findings</a>{% endif %}
-    </nav>
+    {{ pager('Findings pages, bottom') }}
     {% if findings_view.skipped %}
     <details class="skip-section" id="skip-section">
         <summary>Probably safe to skip (AI) <span class="count">{{ findings_view.skipped_total }}</span></summary>

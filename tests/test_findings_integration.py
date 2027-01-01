@@ -12,7 +12,7 @@ from lxml import html
 
 from codevisor.analysis.vuln_scan import count_findings
 from codevisor.pipeline import backend
-from codevisor.web.app import app
+from codevisor.web.app import app, page_numbers
 from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME, prepare_explorer
 
 PLUGIN = """<?php
@@ -151,6 +151,54 @@ class FindingsIntegrationTests(TestCase):
             with self.subTest(query=query):
                 self.assertEqual(self.client.get(base + "?view=findings&" + query).status_code, 404)
         self.assertEqual(self.page(base + "?view=findings&page=1&findings=2").xpath("//*[@id='finding-list']/article"), [])
+
+    def test_page_numbers_open_any_page_and_keep_the_filters(self):
+        folder = self.publish()
+        report = self.report(folder)
+        model = self.sqli(folder)
+        report["findings"] = [{**model, "id": f"F{index:016x}"} for index in range(24 * 10 + 1)]
+        report["counts"] = count_findings(report["findings"])
+        (folder / FINDINGS_NAME).write_text(json.dumps(report))
+        base = "/studio/wp?view=findings&class=sqli"
+
+        page = self.page(base + "&findings=5")
+        pagers = page.xpath("//nav[contains(@class,'findings-pager')]")
+        self.assertEqual(len(pagers), 2)
+        for pager in pagers:
+            self.assertEqual(pager.xpath(".//a[starts-with(@aria-label,'Page ')]/text()"),
+                             ["1", "2", "3", "4", "5", "6", "7", "11"])
+            self.assertEqual(pager.xpath(".//a[@aria-current='page']/text()"), ["5"])
+            self.assertIn("97\u2013120 of 241", pager.text_content())
+        last = self.page(pagers[0].xpath(".//a[@aria-label='Page 11']/@href")[0])
+        self.assertEqual(len(last.xpath("//*[@id='finding-list']/article")), 1)
+        self.assertIn("sqli", last.xpath("string(//div[@class='filter-status'])"))
+        self.assertFalse(last.xpath("//nav[contains(@class,'findings-pager')]//a[@rel='next']"))
+
+        # The form sends the filters with the page number.
+        form = pagers[0].xpath(".//form")[0]
+        self.assertEqual({item.get("name"): item.get("value") for item in form.xpath(".//input")},
+                         {"view": "findings", "class": "sqli", "findings": "5"})
+
+        # Opening and closing a finding keeps its page.
+        row = page.xpath("//*[@id='finding-list']/article")[3]
+        opened = self.page(row.xpath(".//a[@class='finding-title']/@href")[0])
+        self.assertEqual(opened.xpath("//*[@id='finding-list']/article[@aria-current]/@data-finding"),
+                         [row.get("data-finding")])
+        closed = self.page(opened.xpath("//a[@class='finding-x']/@href")[0])
+        self.assertEqual(closed.xpath("(//nav[contains(@class,'findings-pager')])[1]//a[@aria-current]/text()"), ["5"])
+
+        # A page after the end still offers the way back.
+        beyond = self.page(base + "&findings=99")
+        self.assertIn("Page 99 does not exist", beyond.text_content())
+        self.assertIn("findings=11", beyond.xpath("//nav[contains(@class,'findings-pager')]//a[@rel='prev']/@href")[0])
+
+    def test_page_numbers_mark_only_real_gaps(self):
+        for page, pages, expected in ((1, 1, [1]), (1, 3, [1, 2, 3]), (1, 36, [1, 2, 3, None, 36]),
+                                      (5, 9, [1, 2, 3, 4, 5, 6, 7, 8, 9]),
+                                      (18, 36, [1, None, 16, 17, 18, 19, 20, None, 36]),
+                                      (99, 6, [1, None, 4, 5, 6])):
+            with self.subTest(page=page, pages=pages):
+                self.assertEqual(page_numbers(page, pages), expected)
 
     def test_detail_and_source_links_open_the_exact_span(self):
         folder = self.publish()
