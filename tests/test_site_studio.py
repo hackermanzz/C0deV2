@@ -13,7 +13,7 @@ from codevisor.pipeline import backend
 from codevisor.sandbox import confirm_protocol
 from codevisor.sandbox import site_sandbox
 from codevisor.sandbox.site_sandbox import PROJECT_NAME, SITE_NAME, read_record
-from codevisor.web.app import app
+from codevisor.web.app import PROJECT_FORM_LIMIT, app
 from tests.test_finding_triage import PLUGIN
 
 TOKEN = "t" * 64
@@ -240,6 +240,26 @@ class SiteStudioTests(TestCase):
             self.assertEqual(self.post("/studio/shop/project", choice="standalone", **data).status_code, 409, data)
         self.assertEqual(self.saved(folder), before)
 
+    def test_setup_files_are_saved_shown_and_removed(self):
+        folder = self.shop()
+        text = '<?php // </textarea><b id="x">\r\n$a = 1;\r\n'
+        send = lambda **data: self.post("/studio/shop/project", choice="standalone", **data)
+        self.assertEqual(send(setup_path_0=" inc/config.php ", setup_text_0=text, setup_path_1="",
+                              setup_text_1="left out").status_code, 303)
+        saved = [{"path": "inc/config.php", "text": text.replace("\r\n", "\n")}]
+        self.assertEqual(read_record(folder)["settings"]["setup_files"], saved)
+        page = self.page("shop")
+        boxes = page.xpath("//fieldset[@class='site-login-step site-setup-file']")
+        self.assertEqual([box.xpath(".//input")[0].get("value") for box in boxes], ["inc/config.php", ""])
+        self.assertEqual(boxes[0].xpath(".//textarea")[0].text_content().removeprefix("\n"), saved[0]["text"])
+        self.assertEqual(page.xpath("//b[@id='x']"), [])
+        # A request without these fields keeps the files.
+        self.assertEqual(send().status_code, 303)
+        self.assertEqual(read_record(folder)["settings"]["setup_files"], saved)
+        self.assertEqual(send(setup_path_0="../x.php", setup_text_0="a").status_code, 409)
+        self.assertEqual(send(setup_path_0="", setup_text_0="").status_code, 303)
+        self.assertNotIn("setup_files", read_record(folder)["settings"])
+
     def test_default_host_and_port_alone_are_not_settings(self):
         folder = self.shop()
         self.assertEqual(self.post("/studio/shop/project", choice="automatic", db_host="localhost",
@@ -377,6 +397,46 @@ class SiteStudioTests(TestCase):
             close.reset_mock()
             self.assertEqual(self.post(url).status_code, 303)
             close.assert_not_called()
+
+    def test_save_database_and_use_the_supplied_one_again(self):
+        folder, url = self.shop(), "/studio/shop/site/database"
+        target = "codevisor.web.app.save_database"
+        with patch(target, lambda *args: self.fail("saved without an open sandbox")):
+            self.assertEqual(self.post(url, action="save").status_code, 409)
+        self.write_site(folder, sandbox=OPEN, environment={"php": "8.2", "saved_database": "a" * 64},
+                        schema_report=report())
+        panel = self.panel("shop")
+        self.assertIn("Save database", self.text(panel))
+        self.assertIn("Databasesaved by you", self.text(panel))
+        answer = {"saved": {"sha256": "b" * 64, "bytes": 5000}, "detail": ""}
+        with patch(target, return_value=answer) as save:
+            self.assertEqual(self.client.post(url, data={"action": "save"}).status_code, 403)
+            self.assertEqual(self.session("someone-else").post(
+                url, data={"request_token": TOKEN, "action": "save"}).status_code, 403)
+            self.assertEqual(self.post(url, action="other").status_code, 400)
+            save.assert_not_called()
+            self.assertEqual(self.post(url, action="save").status_code, 303)
+        self.assertEqual(save.call_args.args[1:3], (RUN, "shop"))
+        self.assertEqual(save.call_args.args[3], {"host": "localhost", "port": 3306, "user": "shopuser",
+                                                  "password": PASSWORD, "name": "shop"})
+        self.assertEqual(read_record(folder)["settings"]["saved_database"]["sha256"], "b" * 64)
+        before = self.saved(folder)
+        for refused, status in (("busy", 409), ("unavailable", 409), ("failed", 503),
+                                ({"saved": None, "detail": "The database has no table."}, 409)):
+            with patch(target, return_value=refused):
+                self.assertEqual(self.post(url, action="save").status_code, status)
+        self.assertEqual(self.saved(folder), before)
+        self.assertIn("Your saved database", self.text(self.panel("shop")))
+        self.write_site(folder, sandbox=OPEN, environment={"saved_database": "b" * 64},
+                        schema_report=report(additions=ADDITIONS))
+        panel = self.panel("shop")
+        self.assertIn("As saved by you", self.text(panel))
+        self.assertIn("Database as saved by you. The code uses", self.text(self.issues(panel)))
+        # The settings form does not remove it.
+        self.post("/studio/shop/project", choice="standalone", login_path_0="")
+        self.assertIn("saved_database", read_record(folder)["settings"])
+        self.assertEqual(self.post(url, action="supplied").status_code, 303)
+        self.assertNotIn("Your saved database", self.text(self.panel("shop")))
 
     def test_stopped_sandbox_has_no_links_and_keeps_end(self):
         folder = self.shop()
@@ -1061,7 +1121,7 @@ class LoginStudioTests(TestCase):
         self.assertEqual(self.client.post(self.URL_, data=data).status_code, 403)
         other = self.session("someone-else")
         self.assertEqual(other.post(self.URL_, data={**data, "request_token": TOKEN}).status_code, 403)
-        self.assertEqual(self.send(**self.step(fields="a=" + "x" * (130 * 1024))).status_code, 413)
+        self.assertEqual(self.send(**self.step(fields="a=" + "x" * PROJECT_FORM_LIMIT)).status_code, 413)
         self.assertEqual(self.saved(folder), before)
 
     def test_values_are_escaped(self):

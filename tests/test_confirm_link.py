@@ -170,6 +170,27 @@ class LinkTests(unittest.TestCase):
             self.assertIsNone(self.ask(bad))
         self.assertEqual(self.env.helper.query_log.call_count, 3)
 
+    def test_save_database_is_validated_and_waits_its_turn(self):
+        body = {"run_id": RUN_ID, "revision": "shop-" + "a" * 32, "database": {
+            "host": "localhost", "port": 3306, "user": "u", "password": "p", "name": "shop"}}
+        ask, helper = {"kind": "save_database", "request": body}, self.env.helper.save_database
+        helper.return_value = answer = {"saved": {"sha256": "b" * 64, "bytes": 10}, "detail": ""}
+        self.assertEqual(self.ask(ask), answer)
+        self.assertEqual(self.env.request("POST", "/confirm/save-database", body), (200, answer))
+        for bad in ({**body, "run_id": "x"}, {**body, "revision": "../x"}, {**body, "extra": 1},
+                    {**body, "database": None}, {**body, "database": {**body["database"], "name": "a;b"}}):
+            self.assertIsNone(self.ask({"kind": "save_database", "request": bad}))
+            self.assertEqual(self.env.request("POST", "/confirm/save-database", bad)[0], 400)
+        self.assertEqual(helper.call_count, 2)
+        helper.return_value = {"saved": {"sha256": "../x", "bytes": 10}, "detail": ""}
+        self.assertEqual(self.env.request("POST", "/confirm/save-database", body)[0], 502)
+        self.assertTrue(self.env.link.running.acquire(blocking=False))
+        try:
+            self.assertEqual(self.ask(ask), {"busy": True})
+            self.assertEqual(self.env.request("POST", "/confirm/save-database", body)[0], 503)
+        finally:
+            self.env.link.running.release()
+
     def test_query_log_does_not_wait_for_a_running_test(self):
         self.assertTrue(self.env.link.running.acquire(blocking=False))
         try:

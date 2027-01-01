@@ -14,7 +14,7 @@ import threading
 from socketserver import StreamRequestHandler, ThreadingUnixStreamServer
 
 from codevisor.sandbox.confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_MAX_RESPONSE, QUERY_SEARCH_LIMIT, RUN_ID,
-                                                START_MAX_REQUEST, validate_result,
+                                                START_MAX_REQUEST, validate_result, validate_save_database, validate_saved_answer,
                               validate_run_request, validate_start_request, validate_start_result)
 from codevisor.sandbox.poc_plan import POC_MAX_REQUEST, validate_poc_request, validate_poc_result
 
@@ -26,7 +26,7 @@ BUSY = {"busy": True}
 
 
 def send_request(payload, timeout=0.35, address=ADDRESS):
-    """Ask the sandbox service: "status", or a "run", "start", "poc", "close", "query_log" or "state" request (see the
+    """Ask the sandbox service: "status", or a "run", "start", "poc", "save_database", "close", "query_log" or "state" request (see the
     module docstring). The answer is bounded by the kind."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout)
@@ -104,6 +104,15 @@ class LinkHandler(StreamRequestHandler):
                         result = {"closed": False, "removed": 0}
                     finally:
                         server.running.release()
+            elif isinstance(request, dict) and request.keys() == {"kind", "request"} \
+                    and request["kind"] == "save_database" and validate_save_database(request["request"]) is None:
+                if not server.running.acquire(blocking=False):
+                    result = BUSY
+                else:
+                    try:
+                        result = validate_saved_answer(server.helper.save_database(request["request"]))
+                    finally:
+                        server.running.release()
             elif isinstance(request, dict) and request.keys() == {"kind", "run_id", "search"} \
                     and request["kind"] == "query_log" and isinstance(request["run_id"], str) \
                     and RUN_ID.fullmatch(request["run_id"]) and isinstance(request["search"], str) \
@@ -128,7 +137,7 @@ class LinkHandler(StreamRequestHandler):
 
 class ConfirmLink(ThreadingUnixStreamServer):
     """Serves the broker's requests with `helper` (connect_confirm.Helper: handle(request), start(request),
-    poc(request), close(run_id), query_log(run_id, search), running(run_id))."""
+    poc(request), save_database(request), close(run_id), query_log(run_id, search), running(run_id))."""
 
     daemon_threads = True
 

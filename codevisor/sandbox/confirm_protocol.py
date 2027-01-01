@@ -1027,6 +1027,9 @@ START_REASONS = ("unsupported_environment", "unusable_archive", "digest_mismatch
                  "schema_repair_failed", "too_many_sandboxes", "sandbox_failed", "timeout", "helper_unavailable", "busy",
                  "invalid_response")
 SETUP_LOG_LIMIT = 16000
+# Text files of the owner that the sandbox adds to the application, for example the file that an installer writes.
+MAX_SETUP_FILES = 3
+SETUP_FILES_LIMIT = 64 * 1024  # UTF-8 bytes of all files together
 
 
 def _archive_path(value, empty=False):
@@ -1058,11 +1061,33 @@ def database_problem(database):
     return None
 
 
+def setup_files_problem(files):
+    """Why the owner's setup files, [{"path", "text"}], cannot be used, or None."""
+    if not isinstance(files, list) or not 1 <= len(files) <= MAX_SETUP_FILES:
+        return "Use at most %d setup files." % MAX_SETUP_FILES
+    for item in files:
+        if not isinstance(item, dict) or set(item) != {"path", "text"} or not _archive_path(item["path"]):
+            return "Enter the path of each setup file from the page folder, for example config/database.php."
+        if not isinstance(item["text"], str) or not item["text"] or "\0" in item["text"]:
+            return "The setup file %s needs text." % item["path"]
+    if len({item["path"] for item in files}) != len(files):
+        return "Two setup files have the same path."
+    try:
+        size = sum(len(item["text"].encode("utf-8")) for item in files)
+    except UnicodeEncodeError:
+        return "A setup file has characters that cannot be saved."
+    return "The setup files are larger than %d KB together." % (SETUP_FILES_LIMIT // 1024) \
+        if size > SETUP_FILES_LIMIT else None
+
+
 def validate_app(app):
     """Return None when the start plan of a standalone application is acceptable, else a short reason."""
     try:
-        if not isinstance(app, dict) or set(app) - {"config_copy"} != APP_KEYS:
+        if not isinstance(app, dict) or set(app) - {"config_copy", "setup_files", "saved_database"} != APP_KEYS:
             return "The start plan has unexpected keys."
+        if "saved_database" in app and (app["database"] is None or not isinstance(app["saved_database"], str)
+                                        or not SHA256.fullmatch(app["saved_database"])):
+            return "The saved database is not usable."
         copy = app.get("config_copy")  # a sample configuration file that also gets the name of the real one
         if copy is not None and not (isinstance(copy, dict) and set(copy) == {"from", "to"} and all(
                 _archive_path(path) and path.lower().endswith(".php") for path in copy.values())):
@@ -1073,6 +1098,13 @@ def validate_app(app):
             return "The web root is not a folder of the archive."
         if app["url_path"] != "" and not URL_PATH.fullmatch(app["url_path"]):
             return "The URL folder is not usable."
+        if "setup_files" in app:  # paths of the archive, inside the page folder
+            problem = setup_files_problem(app["setup_files"])
+            if problem:
+                return problem
+            if app["web_root"] and not all(item["path"].startswith(app["web_root"] + "/")
+                                           for item in app["setup_files"]):
+                return "A setup file is outside the page folder."
         if app["database"] is not None:
             problem = database_problem(app["database"])
             if problem:
@@ -1192,9 +1224,44 @@ def validate_schema_use(schema):
     return schema
 
 
-def schema_label(result, schema):
+def schema_label(result, schema, environment=None):
     """The label that says which database a result applies to, or None for a result without that distinction."""
+    if schema and (result, schema["database"]) == ("confirmed", "supplied") \
+            and {"setup_files", "saved_database"} & set(environment or ()):
+        return "Confirmed with your setup"  # the owner's files or database: not as shipped
     return SCHEMA_LABELS.get((result, schema["database"])) if schema else None
+
+
+SAVED_DATABASE_LIMIT = 32 * 1024 * 1024  # bytes, the limit of an SQL file
+
+
+def saved_database_problem(saved):
+    """Why the record of a saved database, {"sha256", "bytes", "time"}, is not usable, or None."""
+    usable = isinstance(saved, dict) and set(saved) == {"sha256", "bytes", "time"} \
+        and isinstance(saved["sha256"], str) and SHA256.fullmatch(saved["sha256"]) \
+        and type(saved["bytes"]) is int and 0 < saved["bytes"] <= SAVED_DATABASE_LIMIT \
+        and type(saved["time"]) in (int, float)
+    return None if usable else "The saved database is not usable."
+
+
+def validate_save_database(request):
+    """Shape of a request to save the database of a kept sandbox. Returns None or a reason."""
+    if not isinstance(request, dict) or set(request) != {"run_id", "revision", "database"}:
+        return "keys"
+    if not isinstance(request["run_id"], str) or not RUN_ID.fullmatch(request["run_id"]) \
+            or not isinstance(request["revision"], str) or not REVISION_NAME.fullmatch(request["revision"]):
+        return "identity"
+    return database_problem(request["database"])
+
+
+def validate_saved_answer(answer):
+    """Raises ValueError unless it is {"saved": {"sha256", "bytes"} or None, "detail"}."""
+    saved = answer.get("saved") if isinstance(answer, dict) else None
+    if not isinstance(answer, dict) or set(answer) != {"saved", "detail"} or not isinstance(answer["detail"], str) \
+            or len(answer["detail"]) > LIMITS["detail"] \
+            or saved is not None and (not isinstance(saved, dict) or saved_database_problem({**saved, "time": 0})):
+        raise ValueError("Malformed answer")
+    return answer
 
 
 def validate_start_request(request):

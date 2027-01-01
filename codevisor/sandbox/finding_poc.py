@@ -18,7 +18,7 @@ from codevisor.sandbox.finding_confirm import _call
 from codevisor.sandbox import poc_plan
 
 POCS_NAME = ".findings-pocs.json"
-POCS_FILE_LIMIT = 4 * 1024 * 1024
+POCS_FILE_LIMIT = 8 * 1024 * 1024
 RUN_TIMEOUT = 80  # seconds: gunicorn stops a request after 90
 REASONS = {
     "not_confirmed": "A proof of concept needs a finding that the dynamic test confirmed.",
@@ -135,13 +135,51 @@ def starter_script(finding, web_root):
     if field:
         group = {"POST": "body", "COOKIE": "cookies"}.get(found[1], "query")
         request[group] = {field: "cvm-test"}
-    place = lambda item: "%s:%s" % (item.get("path"), (item.get("span") or {}).get("start_line"))
+    place = lambda item: ":".join(str(part) for part in (
+        item.get("path"), (item.get("span") or {}).get("start_line")) if part is not None)
     about = {"id": finding["id"], "title": _clean(finding.get("title"), 200),
              "source": _clean(place(source), 400), "sink": _clean(place(sink), 400)}
     text = STARTER.read_text(encoding="utf-8")
     for name, value in (("FINDING", about), ("REQUEST", request)):
         text = text.replace("\n%s = None\n" % name, "\n%s = %s\n" % (name, poc_plan.literal(value)))
     return text
+
+
+# Sends one request that the operator changed in the request list of the editor. script_recorder.py notes the answer.
+SEND_ONE = """import http.client
+
+REQUEST = None
+
+connection = http.client.HTTPConnection("wp", timeout=20)
+connection.request(REQUEST["method"], REQUEST["path"], REQUEST["body"].encode("utf-8") or None, dict(REQUEST["headers"]))
+connection.getresponse().read()
+"""
+SENT_BODY = 32 * 1024
+# http.client writes these itself. A wrong length would only break the request.
+OWN_HEADERS = {"host", "content-length", "transfer-encoding", "connection", "accept-encoding"}
+
+
+def request_script(request):
+    """The script that sends one changed request in the sandbox. Raises ValueError with a sentence for the operator."""
+    if not isinstance(request, dict) or set(request) != {"method", "path", "headers", "body"}:
+        raise ValueError("The request is not complete.")
+    method, path, headers, body = (request[key] for key in ("method", "path", "headers", "body"))
+    if not isinstance(method, str) or not re.fullmatch(r"[A-Z]{1,20}", method):
+        raise ValueError("The method must have capital letters only, for example POST.")
+    if not isinstance(path, str) or not re.fullmatch(r"/[!-~]{0,3999}", path):
+        raise ValueError("The page must start with / and have no spaces.")
+    if not isinstance(body, str) or len(body.encode("utf-8", "replace")) > SENT_BODY:
+        raise ValueError("The body is larger than %d KiB." % (SENT_BODY // 1024))
+    if not isinstance(headers, list) or len(headers) > 30:
+        raise ValueError("A request can have at most 30 headers.")
+    for header in headers:
+        if not isinstance(header, list) or len(header) != 2 or not all(isinstance(part, str) for part in header) \
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", header[0]) \
+                or not re.fullmatch(r"[ -~]{0,4000}", header[1]):
+            raise ValueError("Write each header on one line as Name: value.")
+    kept = {**request, "headers": [header for header in headers if header[0].lower() not in OWN_HEADERS],
+            "body": body.encode("utf-8", "replace").decode("utf-8")}
+    return SEND_ONE.replace("\nREQUEST = None\n", "\nREQUEST = %s\n" % poc_plan.literal(kept))
 
 
 def _wordpress_request(spec, sent):

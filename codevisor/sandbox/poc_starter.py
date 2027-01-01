@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Starter script of CodeVisor for a finding without a confirmed test. It needs Python 3 only.
+"""Starter script of CodeVisor for a bug that no CodeVisor test confirmed. It needs Python 3 only.
 
 Use it only on systems that you are authorised to test.
 
@@ -52,7 +52,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--target", required=True, help="address of the application, with its folder")
     options, _ = parser.parse_known_args()  # CodeVisor also gives --yes
-    print("Finding:", FINDING["title"])
+    print("Test:", FINDING["title"])
 
     status, headers, text = send(options.target, **REQUEST)
     print("HTTP", status)

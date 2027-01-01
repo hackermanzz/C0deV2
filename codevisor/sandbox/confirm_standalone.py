@@ -80,6 +80,13 @@ def site_files(members, app):
     copy = app.get("config_copy")
     if copy and copy["to"] not in members and members.get(copy["from"]) is not None:
         members = {**members, copy["to"]: members[copy["from"]]}
+    for item in app.get("setup_files", ()):  # adds a file, or replaces the one of the upload
+        path, parts = item["path"], item["path"].split("/")
+        if any("/".join(parts[:end]) in members for end in range(1, len(parts))) \
+                or any(name.startswith(path + "/") for name in members):
+            raise SandboxError("The setup file %s does not fit the folders of the upload" % path,
+                               reason="unusable_archive")
+        members = {**members, path: item["text"].encode("utf-8")}
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as archive:
         for name in sorted(members):

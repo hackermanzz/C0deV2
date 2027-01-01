@@ -1,0 +1,27 @@
+<section id="own-tests" class="site-panel" aria-labelledby="own-tests-title">
+<div class="site-head"><strong id="own-tests-title">My tests</strong>
+    <small>For a bug that the scan did not report. Your result is not a CodeVisor result.</small></div>
+{% if own_tests %}
+<ul class="own-tests">
+    {% for item in own_tests %}
+    <li><a href="{{ url_for('studio_own_test', filename=filename, test=item.id) }}">{{ item.title }}</a>
+        {% if item.path %}<code>{{ item.path }}{% if item.line %}:{{ item.line }}{% endif %}</code>{% endif %}
+        {% if item.result %}<span class="chip{% if item.result == 'vulnerable' %} warn{% endif %}">Operator: {{ item.result_text }}</span>{% else %}<span class="chip">{{ item.result_text }}</span>{% endif %}
+        {% if item.outdated %}<span class="chip warn">Script changed</span>{% endif %}
+        <button type="button" class="tool" data-script-window="{{ url_for('studio_own_test', filename=filename, test=item.id) }}">{{ icon('panel') }}<span>Open in window</span></button>
+        <small>{% if item.last %}Last run {{ item.last.time }}{% else %}Not run{% endif %}</small></li>
+    {% endfor %}
+</ul>
+{% endif %}
+{% if own_tests|length < own_test_limit %}
+<details class="own-test-new"><summary>New test</summary>
+    <form method="post" action="{{ url_for('studio_own_tests', filename=filename) }}" class="own-test-form">
+        <input type="hidden" name="request_token" value="{{ request_token() }}">
+        <label>Name <input name="title" maxlength="120" required placeholder="A guest can change the level of a user" autocomplete="off"></label>
+        <label>File from the page folder (optional) <input name="path" maxlength="300" placeholder="admin/users.php" autocomplete="off" spellcheck="false"></label>
+        <label>Line (optional) <input name="line" maxlength="7" inputmode="numeric" autocomplete="off"></label>
+        <button class="tool primary">{{ icon('source') }}<span>Open editor</span></button>
+    </form>
+</details>
+{% endif %}
+</section>

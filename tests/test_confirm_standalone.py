@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from codevisor.sandbox import confirm_environment as ce
 from codevisor.sandbox import confirm_protocol as cp
@@ -578,6 +579,15 @@ class SiteFilesTests(unittest.TestCase):
         self.assertEqual(self.files(members, config_copy=copy)["html/config.php"], b"sample")
         self.assertEqual(self.files({**members, copy["to"]: b"own"}, config_copy=copy)["html/config.php"], b"own")
 
+    def test_setup_files_add_and_replace(self):
+        files = [{"path": ROOT + "/new/config.php", "text": "caf\u00e9\n"}, {"path": ROOT + "/index.php", "text": "own"}]
+        found = self.files(self.MEMBERS, setup_files=files)
+        self.assertEqual((found["html/new/config.php"], found["html/index.php"]), ("caf\u00e9\n".encode(), b"own"))
+        self.assertEqual(self.files(self.MEMBERS, setup_files=files, url_path="shop")["html/shop/index.php"], b"own")
+        for path in (ROOT + "/index.php/x.php", ROOT + "/in"):
+            with self.assertRaisesRegex(st.SandboxError, "does not fit the folders"):
+                self.files(self.MEMBERS, setup_files=[{"path": path, "text": "a"}])
+
     def test_url_path_and_siblings(self):
         self.assertEqual(sorted(self.files(self.MEMBERS, url_path="shop", siblings=True)),
                          ["html/html/no.php", "html/inc/db.php", "html/publicity.txt", "html/shop/in/x y.php",
@@ -706,6 +716,30 @@ class StartTests(unittest.TestCase):
         self.assertEqual(json.loads(self.evidence(result)["schema.json"]), result["schema"])
         result, _ = self.start()
         self.assertNotIn("schema", result)
+
+    def test_a_saved_database_replaces_the_sql_file(self):
+        dumps = [b"CREATE TABLE `a%d` (id int);" % number for number in range(3)]
+        helper = cc.Helper(root=self.tmp.name, runner=Docker())
+        ask = {"run_id": RUN_ID, "revision": REVISION, "database": plan()["database"]}
+        for dump in dumps:
+            with patch.object(cc.sandbox_module, "dump_database", return_value=dump):
+                answer = helper.save_database(ask)
+        folder = Path(self.tmp.name, "confirmations", REVISION, "saved-database")
+        digest = hashlib.sha256(dumps[-1]).hexdigest()
+        self.assertEqual(answer, {"saved": {"sha256": digest, "bytes": len(dumps[-1])}, "detail": ""})
+        self.assertEqual(len(list(folder.iterdir())), 2)  # the new file and the one before it
+        for sql_file in (plan()["sql_file"], None):
+            docker = Docker()
+            result, _ = self.start(docker=docker, app=plan(saved_database=digest, sql_file=sql_file))
+            self.assertEqual((result["state"], result["environment"]["saved_database"]), ("open", digest))
+            self.assertIn(dumps[-1], [data for _, data, _ in docker.calls])
+        (folder / (digest + ".sql")).write_bytes(b"CREATE TABLE changed (id int);")
+        for bad in (digest, "f" * 64):
+            result, _ = self.start(app=plan(saved_database=bad))
+            self.assertEqual((result["state"], result["reason"]), ("failed", "sql_import_failed"))
+            self.assertIn("missing or changed", result["detail"])
+        with patch.object(cc.sandbox_module, "dump_database", side_effect=st.SandboxError("The database has no table.")):
+            self.assertEqual(helper.save_database(ask), {"saved": None, "detail": "The database has no table."})
 
     def test_no_sql_file(self):
         result, _ = self.start(app=plan(sql_file=None))

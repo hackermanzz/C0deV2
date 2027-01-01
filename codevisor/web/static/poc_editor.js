@@ -8,7 +8,7 @@
     const numbers = box.querySelector(".editor-numbers");
     const element = name => document.querySelector("#poc-" + name);
     const runButton = element("run"), saveButton = element("save"), resetButton = element("reset");
-    const download = element("download");
+    const download = element("download"), discardButton = element("discard");
     const token = document.querySelector('meta[name="codevisor-request-token"]').content;
     const PATTERN = new RegExp([
         /(#[^\n]*)/,
@@ -18,6 +18,9 @@
         /(\{\{[A-Z_]+\}\})/,
     ].map(part => part.source).join("|"), "g");
     const KINDS = ["comment", "string", "keyword", "number", "placeholder"];
+
+    // Unsaved text stays in this browser, so a page change or the floating window does not lose it.
+    const draftKey = "script-draft:" + new URL(box.dataset.url, location.href).pathname;
 
     let saved = area.value;
     let edited = box.dataset.edited === "true";
@@ -63,17 +66,37 @@
         numbers.style.transform = "translateY(" + -area.scrollTop + "px)";
     }
 
+    function keepDraft() {
+        try {
+            if (area.value === saved) localStorage.removeItem(draftKey);
+            else localStorage.setItem(draftKey, JSON.stringify({saved, text: area.value}));
+            return true;
+        } catch {
+            return area.value === saved;
+        }
+    }
+
+    function restoreDraft() {
+        let draft = null;
+        try { draft = JSON.parse(localStorage.getItem(draftKey)); } catch { /* Storage disabled. */ }
+        if (typeof draft?.text !== "string" || draft.text === saved) return;
+        area.value = draft.text;
+        element("message").textContent = "Your unsaved text is back." +
+            (draft.saved === saved ? "" : " The saved script changed after you wrote it.");
+    }
+
     function state() {
         const dirty = area.value !== saved;
-        element("unsaved").hidden = !dirty;
+        element("unsaved").hidden = discardButton.hidden = !dirty;
         element("edited").hidden = !edited;
         runButton.disabled = busy || box.dataset.open !== "true";
-        saveButton.disabled = resetButton.disabled = busy;
+        saveButton.disabled = resetButton.disabled = discardButton.disabled = busy;
         download.href = edited ? download.dataset.edit : download.dataset.generated;
     }
 
     function changed() {
         if (!frame) frame = requestAnimationFrame(highlight);
+        keepDraft();
         state();
     }
 
@@ -85,6 +108,7 @@
         element("duration").textContent = answer.duration_ms == null ? "-" : (answer.duration_ms / 1000).toFixed(1) + " s";
         element("time").textContent = answer.time || "-";
         element("output").textContent = answer.output || "";
+        box.dispatchEvent(new CustomEvent("requests", {detail: answer.requests || []}));  // request_list.js shows them
     }
 
     async function send(action) {
@@ -180,6 +204,11 @@
     resetButton.addEventListener("click", () => {
         if (confirm("Remove your edit and show the generated script?")) send("reset");
     });
+    discardButton.addEventListener("click", () => {
+        area.focus();
+        replace(0, area.value.length, saved);
+        element("message").textContent = "";
+    });
     // The server holds the file, so unsaved text is saved before the download.
     download.addEventListener("click", async event => {
         if (area.value === saved) return;
@@ -187,9 +216,22 @@
         if (await send("save")) download.click();
     });
     addEventListener("beforeunload", event => {
-        if (area.value !== saved) event.preventDefault();
+        if (!keepDraft() || busy) event.preventDefault();
+    });
+    // The operator can start the sandbox on another page while the editor is open.
+    addEventListener("focus", async () => {
+        if (box.dataset.open === "true") return;
+        try {
+            const response = await fetch(location.href);
+            const page = new DOMParser().parseFromString(await response.text(), "text/html");
+            if (page.querySelector("#poc-editor")?.dataset.open !== "true") return;
+            box.dataset.open = document.querySelector("#request-list").dataset.open = "true";
+            element("sandbox").textContent = page.querySelector("#poc-sandbox").textContent;
+            state();
+        } catch { /* Studio did not answer. The next focus asks again. */ }
     });
 
+    restoreDraft();
     highlight();
     state();
 })();

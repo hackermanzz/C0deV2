@@ -7,12 +7,13 @@ from hashlib import sha256
 from urllib.parse import urljoin
 
 from codevisor.analysis.taint_engine import function_id
-from codevisor.sandbox.confirm_protocol import (LOGIN_PLACEHOLDERS, MAX_CONDITIONS, MAX_LOGIN_STEPS, PAGE_TEMPLATE, ROLES,
+from codevisor.sandbox.confirm_protocol import (LOGIN_PLACEHOLDERS, MAX_CONDITIONS, MAX_LOGIN_STEPS, MAX_SETUP_FILES, PAGE_TEMPLATE, ROLES,
                                                 PLACEHOLDER, SANDBOX_URL, SITE_PATH, schema_label, validate_access,
                                                 validate_schema_report, validate_schema_use)
 from codevisor.sandbox.finding_poc import REASONS as POC_REASONS, current_check, current_plan, current_script
-from codevisor.sandbox.poc_plan import GROUPS as POC_GROUPS, POC_STATES, script_digest
-from codevisor.sandbox.site_sandbox import saved_login
+from codevisor.sandbox.operator_tests import RESULTS, script_digest as text_digest
+from codevisor.sandbox.poc_plan import GROUPS as POC_GROUPS, POC_STATES, clean_requests, script_digest
+from codevisor.sandbox.site_sandbox import saved_database, saved_login, saved_setup_files
 
 RADIUS = 10
 LINE_BYTES = 720
@@ -175,7 +176,8 @@ PAGE_REASON_TEXT = {
 CONFIRM_ENVIRONMENT_KEYS = (("wordpress", "WordPress"), ("php", "PHP"), ("php_source", "PHP chosen by"),
                             ("mariadb", "MariaDB"))
 PAGE_ENVIRONMENT_KEYS = (("php", "PHP"), ("php_source", "PHP chosen by"), ("mariadb", "MariaDB"),
-                         ("sql_mode", "SQL mode"), ("sql_file", "SQL file"))
+                         ("sql_mode", "SQL mode"), ("sql_file", "SQL file"), ("setup_files", "Setup files"),
+                         ("saved_database", "Saved database"))
 
 
 def confirm_key(record, active=True):
@@ -267,7 +269,7 @@ def schema_use_view(holder, result):
         return None
     additions = [{"name": item["table"] if item["column"] is None else "%s.%s" % (item["table"], item["column"]),
                   "column": item["column"] is not None, "places": _places(item)} for item in schema["additions"]]
-    return {"label": schema_label(result, schema), "additions": additions, "guessed_type": schema["guessed_type"]}
+    return {"label": schema_label(result, schema, holder.get("environment")), "additions": additions, "guessed_type": schema["guessed_type"]}
 
 
 LOGIN_SOURCE_TEXT = {"code": "The program wrote the login steps from the code.",
@@ -459,7 +461,19 @@ def poc_run_view(run):
         when = ""
     return {"text": POC_STATE_TEXT.get(run["state"], "The result of the run is not known."), "time": when,
             "output": str(run.get("output") or ""), "exit_code": run.get("exit_code"),
+            "requests": clean_requests(run.get("requests")),
             "duration": "%.1f s" % (duration / 1000) if type(duration) is int else ""}
+
+
+def own_test_view(ident, test):
+    """One of the operator's own tests as display values."""
+    result = test.get("result") if test.get("result") in RESULTS else ""
+    script = test.get("script")
+    return {"id": ident, "title": test["title"], "path": test.get("path") or "", "line": test.get("line") or "",
+            "result": result, "result_text": RESULTS[result], "note": test.get("note") or "",
+            # The operator gave the result for another text of the script.
+            "outdated": bool(result) and (script is None or test.get("result_script") != text_digest(script)),
+            "last": poc_run_view(test.get("check"))}
 
 
 def poc_view(finding_id, built, entry, sandbox):
@@ -557,8 +571,10 @@ def _count(number, word):
     return "%d %s%s" % (number, word, "" if number == 1 else "s")
 
 
-def site_schema_view(report):
-    """The schema report for the project panel: a summary, the number of issues and the additions by table."""
+def site_schema_view(report, saved=False):
+    """The schema report for the project panel: a summary, the number of issues and the additions by table.
+
+    `saved`: the start used the database that the owner saved."""
     if report is None:
         return None
     tables = {}
@@ -574,7 +590,8 @@ def site_schema_view(report):
         summary = "Repaired database. The sandbox added %s that the supplied database does not have. " \
                   "The types are guesses (nullable text)." % counts
     elif tables:
-        summary = "Database as supplied. The code uses %s that the database does not have." % counts
+        summary = "Database as %s. The code uses %s that the database does not have." % (
+            "saved by you" if saved else "supplied", counts)
     elif not report["complete"]:
         summary = "The check found no missing table or column, but it is not complete."
     elif report["checked"]:
@@ -630,19 +647,29 @@ def site_view(record, kind, plan, problems, site, active, connected, closed, run
               "fields": "\n".join("%s=%s" % (param["name"], param["value"]) for param in step["params"])}
              for step in saved_login(record) or []]
     steps = (steps + [{"method": "POST", "path": "", "fields": ""}] * (1 if steps else 2))[:MAX_LOGIN_STEPS]
+    setup_files = saved_setup_files(record)
+    if setup_files and app:
+        facts.append(("Setup files", ", ".join(item["path"] for item in setup_files)))
+    kept = saved_database(record) if plan and plan["database"] else None
+    if kept:
+        kept = {"size": "%d KB" % max(1, kept["bytes"] // 1024),
+                "time": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(kept["time"]))}
+        facts.append(("Saved database", "used instead of the SQL file, saved on " + kept["time"]))
     if opened and opened["state"] == "open":
         opened["repaired"] = site["sandbox"].get("repaired") is True
         environment = site.get("environment") or {} if state == "open" else {}
         opened["rows"] = [(label, str(environment[key])[:300] or "empty") for key, label in (
-            ("php", "PHP"), ("mariadb", "MariaDB"), ("sql_mode", "SQL mode"), ("sql_file", "SQL file"))
+            ("php", "PHP"), ("mariadb", "MariaDB"), ("sql_mode", "SQL mode"), ("sql_file", "SQL file"),
+            ("setup_files", "Setup files"))
             if environment.get(key) is not None]
         # The report of a later start does not describe an earlier sandbox that is still open.
         if state == "open" and report:
             opened["rows"].append(("Database", "repaired: " + _count(len(report["additions"]), "addition")
-                                   if report["repaired"] else "as supplied"))
+                                   if report["repaired"] else "saved by you" if environment.get("saved_database")
+                                   else "as supplied"))
     elif not opened or opened["state"] != "stopped":
         opened = None
-    schema = site_schema_view(report)
+    schema = site_schema_view(report, bool(((site or {}).get("environment") or {}).get("saved_database")))
     # A start that is queued or running makes a new report.
     shown = schema if opened or state in {"open", "ended", "failed"} else None
     issues = (len(problems) if kind == "standalone" else 0) + (state == "failed") + (shown["issues"] if shown else 0)
@@ -659,6 +686,9 @@ def site_view(record, kind, plan, problems, site, active, connected, closed, run
             "start_text": SITE_START_TEXT.get((site or {}).get("reason"), ""),
             "detail": str((site or {}).get("detail") or "")[:500],
             "setup_log": str((site or {}).get("setup_log") or ""), "login": steps,
+            "kept_database": kept, "can_save": bool(plan and plan["database"]),
+            # The saved files and one empty row.
+            "setup_files": (setup_files + [{"path": "", "text": ""}])[:MAX_SETUP_FILES],
             "login_placeholders": [("{{%s}}" % name, text) for name, text in LOGIN_PLACEHOLDERS.items()]}
 
 

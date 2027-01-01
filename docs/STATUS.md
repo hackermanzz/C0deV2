@@ -1,5 +1,21 @@
 # Engineering status
 
+## 2027-01-01 · Script editor in a floating window
+
+**Open in window** is in the list of **My tests**, in the panel of each finding and in the script editor. It opens the editor in a window over the other Studio pages, so the source and the script are visible together. The operator moves, resizes or hides the window, and F2 changes the focus between the script and the page. The window does not show on the input map and **Explore** pages. It opens again on the next Studio page. [Design](ARCHITECTURE.md#downloadable-proof-of-concept) · [Tests](TESTING.md#floating-script-window)
+
+## 2027-01-01 · See and change the requests of a script
+
+The script editor shows each HTTP request of a run with its parameters and its answer. The operator can change a value and send the request again in the sandbox, or copy it as Python. Scripts can use the library `requests`. A sandbox that was open before the update needs a new start for the library. [Design](ARCHITECTURE.md#downloadable-proof-of-concept) · [Tests](TESTING.md#request-list-of-a-script)
+
+## 2027-01-01 · Save the database of an application
+
+An application with an installer or an old SQL file needed the same manual step after each start. The owner now does the step once and presses **Save database**. Each later start and dynamic test uses that database. Result labels say that the application is not as shipped. [Design](ARCHITECTURE.md#standalone-php-applications) · [Tests](TESTING.md#saved-database)
+
+## 2027-01-01 · Own tests and setup files
+
+The operator can test a bug that the scan did not report. **My tests** in the project panel of a standalone application opens the script editor without a finding. The operator runs the script in the project sandbox and sets the result. **Setup files** in the project settings add the files that an installer would write. Not built: own tests for a WordPress plugin, because its sandbox starts only from a finding. [Design](ARCHITECTURE.md#downloadable-proof-of-concept) · [Tests](TESTING.md#own-tests-and-setup-files)
+
 ## 2027-01-01 · Script editor for every finding
 
 **Open editor** is now in the panel of every finding, also without a confirmed test. The editor starts with a script that has the page and the field from the code. The operator completes it, saves it with the finding and runs it in an open sandbox. A standalone application can use its project sandbox. A run never changes the result of the finding. Not built: a run for a WordPress finding that has no dynamic test. [Design](ARCHITECTURE.md#downloadable-proof-of-concept) · [Tests](TESTING.md#script-editor-for-every-finding)

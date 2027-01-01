@@ -76,18 +76,21 @@ from codevisor.web.studio import (CONFIRM_GROUPS, CONFIRM_LABELS, CONFIRM_REASON
                     block_previews, confirm_access, confirm_attempts_view, confirm_conditions, confirm_environment, confirm_group,
                     confirm_key, confirm_manual_view, confirm_sandbox_view, confirm_spec_summary, project_functions,
                     schema_report, schema_use_view, site_signature, site_state, site_view, source_window,
-                    validator_cards, poc_run_view, poc_view)
+                    validator_cards, own_test_view, poc_run_view, poc_view)
 from codevisor.sandbox import confirm_protocol
 from codevisor.sandbox.finding_poc import (REASONS as POC_REASONS, build_poc, current_check, current_plan,
                                            current_script, current_script_check, edit_plan, poc_request,
-                                           read_pocs, run_poc, sandbox_account,
+                                           read_pocs, request_script, run_poc, sandbox_account,
                                            save_poc, starter_script)
-from codevisor.sandbox.poc_plan import SCRIPT_LIMIT, render, script_problem, validate_poc_request
+from codevisor.sandbox.operator_tests import (MAX_TESTS, RESULTS, TEST_ID, add_test, change_test, delete_test,
+                                              generated_script as own_test_script, read_tests, test_details,
+                                              test_result)
+from codevisor.sandbox.poc_plan import SAVED_REQUESTS, SCRIPT_LIMIT, clean_requests, render, script_problem, validate_poc_request
 from codevisor.sandbox.site_sandbox import (CHOICES, effective_type, enqueue_site, project_for, read_record, read_site,
                                             save_choice, site_active, site_plan)
 from codevisor.sandbox.finding_confirm import (close_sandbox, confirmation_active, enqueue_confirmation, helper_connected,
                              mark_sandbox_closed, read_closed_sandboxes, read_confirmation, read_query_log,
-                             read_transcripts, sandbox_running, select_candidates)
+                             read_transcripts, sandbox_running, save_database, select_candidates)
 from codevisor.analysis import vuln_rules
 from codevisor.analysis.vuln_scan import (CONFIDENCES, EXPOSURES, SEVERITIES, TOOL_VERSION, ai_summary, all_findings,
                              to_sarif)
@@ -182,8 +185,8 @@ def request_token():
     return session.setdefault("request_token", secrets.token_hex(32))
 
 
-# The project form: connection settings and at most six login steps.
-PROJECT_FORM_LIMIT = 128 * 1024
+# The project form: connection settings, at most six login steps and the setup files.
+PROJECT_FORM_LIMIT = 128 * 1024 + 3 * confirm_protocol.SETUP_FILES_LIMIT
 # The PoC editor: a script of SCRIPT_LIMIT bytes, with up to three bytes for one byte in a form.
 EDITOR_FORM_LIMIT = 3 * SCRIPT_LIMIT + 4096
 
@@ -210,8 +213,8 @@ def verify_request_token():
     if request.endpoint == "studio_project" and (request.content_length is None
                                                  or request.content_length > PROJECT_FORM_LIMIT):
         abort(413)
-    if request.endpoint == "studio_poc_editor_action" and (request.content_length is None
-                                                           or request.content_length > EDITOR_FORM_LIMIT):
+    if request.endpoint in {"studio_poc_editor_action", "studio_own_test_script"} \
+            and (request.content_length is None or request.content_length > EDITOR_FORM_LIMIT):
         abort(413)
     if request.endpoint == "connect_account" and (request.content_length or 0) > 2048:
         abort(413)
@@ -934,7 +937,7 @@ def site_redirect(filename):
 
 
 def posted_settings(form):
-    """Connection settings, SQL file and login steps of the project form, or None when it sent none."""
+    """Connection settings, SQL file, login steps and setup files of the project form, or None when it sent none."""
     database = {key: form["db_" + key].strip() for key in ("host", "port", "user", "name")
                 if form.get("db_" + key, "").strip()}
     # The form fills in a default host and port. Without a user, name or password, there is nothing to save.
@@ -955,6 +958,13 @@ def posted_settings(form):
     # Only the panel of a standalone application has the login fields. Its first step is always there.
     if "login_path_0" in form:
         settings["login"] = posted_login(form)
+    if "setup_path_0" in form:
+        # A file without a path is left out. One more than the limit, so that the check refuses it.
+        settings["setup_files"] = [
+            {"path": form["setup_path_%d" % number].strip(),
+             "text": form.get("setup_text_%d" % number, "").replace("\r\n", "\n")}
+            for number in range(confirm_protocol.MAX_SETUP_FILES + 1)
+            if form.get("setup_path_%d" % number, "").strip()] or None
     return settings or None
 
 
@@ -1050,6 +1060,40 @@ def studio_site_end(filename):
     run_id = site_run(owned_revision_folder(filename))
     if run_id is not None:
         end_sandbox(filename, run_id)
+    return site_redirect(filename)
+
+
+@app.post("/studio/<filename>/site/database")
+def studio_site_database(filename):
+    """Keep the database of the open sandbox for later starts and tests, or use the supplied one again."""
+    folder, action = owned_revision_folder(filename), request.form.get("action")
+    if action not in {"save", "supplied"}:
+        abort(400, description="Reload the project panel.")
+    record = project_record(folder)
+    if record is None:
+        abort(409, description=UNKNOWN_PROJECT)
+    saved = None
+    if action == "save":
+        run_id, plan = site_run(folder), site_plan(record)[0]
+        if run_id is None:
+            abort(409, description="The sandbox for this revision was ended.")
+        if plan is None or plan["database"] is None:
+            abort(409, description="This application has no database settings, so there is nothing to save.")
+        answer = save_database(os.getenv("CODEVISOR_CLOUD_SOCKET"), run_id, filename, plan["database"])
+        if answer == "busy":
+            abort(409, description="The sandbox helper is running another test. Save the database when it finishes.")
+        if answer == "unavailable":
+            abort(409, description="The sandbox service is not running. Check that the Docker sandbox service is up, "
+                                   "then try again.")
+        if answer == "failed":
+            abort(503, description="The sandbox service could not save the database.")
+        if answer["saved"] is None:
+            abort(409, description="The database was not saved. " + answer["detail"])
+        saved = {**answer["saved"], "time": int(time.time())}
+    try:
+        save_choice(revision_store(), folder, session["owner"], record["choice"], {"saved_database": saved})
+    except ValueError as error:
+        abort(409, description=str(error))
     return site_redirect(filename)
 
 
@@ -1218,7 +1262,8 @@ def run_in_sandbox(message):
 
 def saved_run(result):
     keys = ("state", "output", "script_sha256", "run_id", "duration_ms")
-    return {**{key: result[key] for key in keys}, "time": time.time()}
+    return {**{key: result[key] for key in keys}, "time": time.time(),
+            "requests": clean_requests(result["requests"], SAVED_REQUESTS)}
 
 
 @app.get("/studio/<filename>/finding/<finding>/poc/editor")
@@ -1230,10 +1275,50 @@ def studio_poc_editor(filename, finding):
     script = edit if edit is not None else generated_script(folder, item, current_plan(base, entry)[0])
     run = current_check(base, entry) if edit is None else current_script_check(base, entry)
     sandbox = script_sandbox(folder, record)
-    return render_template("studio_poc_editor.html", filename=filename, mode="editor", finding_id=finding,
+    filters = finding_filters()
+    here = {**filters, "filename": filename, "finding": finding}
+    urls = {"editor": url_for("studio_poc_editor", **here),
+            "generated": url_for("studio_poc_download", filename=filename, finding=finding),
+            "edited": url_for("studio_poc_download", filename=filename, finding=finding, version="edited"),
+            "source": url_for("studio_revision", filename=filename, view="source", finding=finding, at="sink"),
+            "back": url_for("studio_revision", view="findings", **here) + "#poc"}
+    return render_template("studio_poc_editor.html", filename=filename, mode="editor", test=None, urls=urls,
                            title=item["title"], starter=base is None, script=script, edited=edit is not None, outdated=outdated,
-                           last=poc_run_view(run),
-                           sandbox=sandbox, finding_filters=finding_filters())
+                           last=poc_run_view(run), sandbox=sandbox)
+
+
+def posted_script():
+    """(action, script text) of the editor; 400/409/413 aborts."""
+    action, script = request.form.get("action"), request.form.get("script", "").replace("\r\n", "\n")
+    if action not in {"save", "run", "reset"}:
+        abort(400, description="Reload the editor.")
+    problem = None if action == "reset" else script_problem(script)
+    if problem:
+        abort(413 if len(script.encode("utf-8", "replace")) > SCRIPT_LIMIT else 409, description=problem)
+    return action, script
+
+
+def run_answer(run, requests):
+    """The part of an editor answer that shows a run. `requests` can be longer than the saved ones."""
+    view = poc_run_view(run)
+    return {"message": "The run ended.", "state": run["state"], "state_text": view["text"],
+            "exit_code": run["exit_code"], "output": view["output"], "time": view["time"],
+            "duration_ms": run["duration_ms"], "requests": requests}
+
+
+def send_changed_request(sandbox):
+    """Send one request of the editor's request list again, with the operator's changes. Nothing is saved."""
+    if sandbox is None:
+        abort(409, description="No sandbox is open. Start it first, then send the request.")
+    try:
+        script = request_script(json.loads(request.form.get("request", "")))
+    except ValueError as error:
+        message = "Reload the editor." if isinstance(error, json.JSONDecodeError) else str(error)
+        abort(409, description=message)
+    result = run_in_sandbox(poc_request(sandbox["run_id"], None, {}, None, sandbox["folder"], script))
+    if not result["requests"]:
+        abort(503, description="The request was not sent. " + result["output"].strip()[-300:])
+    return jsonify(ok=True, saved=False, message="The request was sent.", sent=result["requests"][-1])
 
 
 @app.post("/studio/<filename>/finding/<finding>/poc/editor")
@@ -1242,19 +1327,16 @@ def studio_poc_editor_action(filename, finding):
     answer = {"ok": True, "saved": False}
     try:
         folder, item, record, built = owned_script(filename, finding)
-        action, base = request.form.get("action"), built["plan"]
-        if action not in {"save", "run", "reset"}:
-            abort(400, description="Reload the editor.")
+        if request.form.get("action") == "send":
+            return send_changed_request(script_sandbox(folder, record))
+        base = built["plan"]
+        action, script = posted_script()
         plan = current_plan(base, read_pocs(folder).get(finding))[0]
         generated = generated_script(folder, item, plan)
         if action == "reset":
             store_poc(filename, finding, base, script=None, script_check=None)
             return jsonify(ok=True, saved=True, edited=False, script=generated,
                            message="The editor shows the generated script.")
-        script = request.form.get("script", "").replace("\r\n", "\n")
-        problem = script_problem(script)
-        if problem:
-            abort(413 if len(script.encode("utf-8", "replace")) > SCRIPT_LIMIT else 409, description=problem)
         edit = None if script == generated else script
         store_poc(filename, finding, base, script=edit)
         outdated = current_script(base, read_pocs(folder).get(finding))[1]
@@ -1273,10 +1355,118 @@ def studio_poc_editor_action(filename, finding):
                 store_poc(filename, finding, base, check=run)
             else:
                 store_poc(filename, finding, base, script_check=run)
-            view = poc_run_view(run)
-            answer.update(message="The run ended.", state=run["state"], state_text=view["text"],
-                          exit_code=run["exit_code"], output=view["output"], time=view["time"],
-                          duration_ms=run["duration_ms"])
+            answer.update(run_answer(run, result["requests"]))
+    except HTTPException as error:
+        return jsonify({**answer, "ok": False, "message": error.description}), error.code
+    return jsonify(answer)
+
+
+# The operator's own tests: a script without a finding. See sandbox/operator_tests.py.
+
+
+def owned_test(filename, ident):
+    """(folder, test, generated script) of one own test; 403/404 aborts."""
+    folder = owned_revision_folder(filename)
+    test = read_tests(folder).get(ident) if TEST_ID.fullmatch(ident) else None
+    if test is None:
+        abort(404)
+    web_root = ((read_record(folder) or {}).get("app") or {}).get("web_root") or ""
+    return folder, test, own_test_script(ident, test, web_root)
+
+
+def store_test(change, filename, *args, **values):
+    """Call one of the storage functions of operator_tests.py; 404/409/503 aborts."""
+    try:
+        return change(revision_store(), filename, session["owner"], *args, **values)
+    except (PermissionError, KeyError):
+        abort(404)
+    except ValueError as error:
+        abort(409, description=str(error))
+    except (OSError, RevisionError, StorageLimitExceeded):
+        abort(503, description="Studio could not save the test.")
+
+
+@app.post("/studio/<filename>/tests")
+def studio_own_tests(filename):
+    """Make a new own test and open its editor."""
+    folder = owned_revision_folder(filename)
+    if not set_to_standalone(folder):
+        abort(409, description="Own tests need a standalone application, because they run in its project sandbox.")
+    try:
+        details = test_details(*(request.form.get(key, "") for key in ("title", "path", "line")))
+    except ValueError as error:
+        abort(409, description=str(error))
+    ident = store_test(add_test, filename, details)
+    return redirect(url_for("studio_own_test", filename=filename, test=ident), code=303)
+
+
+@app.get("/studio/<filename>/tests/<test>")
+def studio_own_test(filename, test):
+    """The editor of an own test, with the operator's result."""
+    folder, entry, generated = owned_test(filename, test)
+    script = entry["script"] if entry.get("script") is not None else generated
+    here = {"filename": filename, "test": test}
+    download = url_for("studio_own_test_download", **here)
+    urls = {"editor": url_for("studio_own_test_script", **here), "generated": download, "edited": download,
+            "source": url_for("studio_revision", filename=filename, view="source", q=entry["path"] or None),
+            "back": url_for("studio_revision", filename=filename, view="findings") + "#own-tests"}
+    return render_template("studio_poc_editor.html", filename=filename, mode="editor", urls=urls,
+                           test=own_test_view(test, entry), results=RESULTS, title=entry["title"],
+                           starter=entry.get("script") is None, script=script, edited=entry.get("script") is not None,
+                           outdated=False, last=poc_run_view(entry.get("check")), sandbox=script_sandbox(folder, None))
+
+
+@app.post("/studio/<filename>/tests/<test>")
+def studio_own_test_save(filename, test):
+    """Save the name, place and result of an own test, or delete it."""
+    _, entry, _ = owned_test(filename, test)
+    action, values = request.form.get("action"), request.form
+    if action == "delete":
+        store_test(delete_test, filename, test)
+        return redirect(url_for("studio_revision", filename=filename, view="findings") + "#own-tests", code=303)
+    if action != "save":
+        abort(400, description="Reload the editor.")
+    try:
+        changes = {**test_details(*(values.get(key, "") for key in ("title", "path", "line"))),
+                   **test_result(values.get("result", ""), values.get("note", ""), entry.get("script"))}
+    except ValueError as error:
+        abort(409, description=str(error))
+    store_test(change_test, filename, test, **changes)
+    return redirect(url_for("studio_own_test", filename=filename, test=test) + "#own-result", code=303)
+
+
+@app.get("/studio/<filename>/tests/<test>/script")
+def studio_own_test_download(filename, test):
+    _, entry, generated = owned_test(filename, test)
+    response = Response(entry["script"] if entry.get("script") is not None else generated, mimetype="text/x-python")
+    response.headers["Content-Disposition"] = "attachment; filename=own-test-%s.py" % test
+    return response
+
+
+@app.post("/studio/<filename>/tests/<test>/script")
+def studio_own_test_script(filename, test):
+    """Save, run or reset the script of an own test. Answers JSON, as the PoC editor does."""
+    answer = {"ok": True, "saved": False}
+    try:
+        folder, _, generated = owned_test(filename, test)
+        if request.form.get("action") == "send":
+            return send_changed_request(script_sandbox(folder, None))
+        action, script = posted_script()
+        if action == "reset":
+            store_test(change_test, filename, test, script=None, check=None)
+            return jsonify(ok=True, saved=True, edited=False, script=generated,
+                           message="The editor shows the generated script.")
+        edit = None if script == generated else script
+        store_test(change_test, filename, test, script=edit)
+        answer.update(saved=True, edited=edit is not None, outdated=False, message="Saved.")
+        if action == "run":
+            sandbox = script_sandbox(folder, None)
+            if sandbox is None:
+                abort(409, description="No project sandbox is open. Press Start sandbox in the project panel first.")
+            result = run_in_sandbox(poc_request(sandbox["run_id"], None, {}, None, sandbox["folder"], script))
+            run = {**saved_run(result), "exit_code": result["exit_code"]}
+            store_test(change_test, filename, test, check=run)
+            answer.update(run_answer(run, result["requests"]))
     except HTTPException as error:
         return jsonify({**answer, "ok": False, "message": error.description}), error.code
     return jsonify(answer)
@@ -2175,6 +2365,9 @@ def studio_revision(filename):
         confirm_action=confirm_action(confirmation, triage, finding, standalone)
         if confirmation and finding else None,
         project=project, php_choices=confirm_protocol.PHP_CHOICES,
+        own_tests=[own_test_view(ident, test) for ident, test in
+                   sorted(read_tests(folder).items(), key=lambda item: -(item[1].get("created") or 0))]
+        if mode == "findings" and standalone else [], own_test_limit=MAX_TESTS,
         **confirm_panel(folder, confirmation, finding),
         summary=summary_status(filename, folder, (folder / FINDINGS_NAME).read_bytes() if (folder / FINDINGS_NAME).is_file() else None)
         if mode == "findings" and findings_report else None,

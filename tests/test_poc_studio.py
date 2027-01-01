@@ -338,6 +338,13 @@ class PocEditorTests(TestCase):
         self.assertNotIn("Verified", content)
         self.assertTrue(self.panel().xpath(f".//a[contains(@href,'/poc/editor')]"))
 
+    def test_the_panel_and_the_editor_open_the_script_window(self):
+        self.assertEqual(self.panel().xpath(".//button/@data-script-window"), [self.editor_url])
+        link = self.editor().xpath("//a[@data-script-window]")[0]
+        self.assertEqual(link.get("data-script-window"), self.editor_url)
+        self.assertIn("at=sink", link.get("href"))
+        self.assertEqual(self.client.get(link.get("href")).status_code, 200)
+
     def test_owner_and_token(self):
         other = self.session("someone-else")
         self.assertEqual(other.get(self.editor_url).status_code, 403)
@@ -448,6 +455,46 @@ class PocEditorTests(TestCase):
         self.assertEqual(self.send("save", "x = 3").status_code, 200)
         self.assertEqual(self.client.get(self.url + "?version=edited").data, b"x = 3")
         self.assertEqual(self.record.read_bytes(), b"unchanged")
+
+    def test_a_changed_request_is_sent_and_not_saved(self):
+        self.confirm()
+        sent, note = [], {
+            "method": "POST", "url": "http://wp/a.php?x=1", "headers": [["Cookie", "a=b"]], "body": "q=1", "body_cut": False,
+            "status": 200, "response_headers": [], "response": HOSTILE, "response_cut": False, "error": "", "ms": 3}
+
+        def run(path, request):
+            sent.append(request)
+            return make_poc_result(RUN, "finished", "", "a" * 64, 5, 0, [note])
+        good = {"method": "POST", "path": "/a.php?x=1", "headers": [["Cookie", "a=b"], ["Host", "evil.test"]], "body": "q=\u00e9"}
+        post = lambda value, client=None: (client or self.client).post(self.url + "/editor", data={
+            "action": "send", "request": value if isinstance(value, str) else json.dumps(value)},
+            headers={"X-Codevisor-Request-Token": TOKEN})
+        before = read_pocs(self.folder)
+        with patch("codevisor.web.app.run_poc", run):
+            answer = post(good).json
+            self.assertEqual((answer["ok"], answer["saved"], answer["sent"]), (True, False, note))
+            self.assertEqual(post(good, self.session("someone-else")).status_code, 403)
+            for bad in ("{", "[]", {**good, "method": "GET /x"}, {**good, "path": "http://evil.test/"},
+                        {**good, "path": "/a b"}, {**good, "headers": [["A", "b\r\nC: d"]]}, {**good, "extra": 1},
+                        {**good, "headers": [["A b", "c"]]}, {**good, "body": "x" * 40000}):
+                self.assertEqual(post(bad).status_code, 409, bad)
+        self.assertEqual(len(sent), 1)
+        script = sent[0]["script"]
+        compile(script, "send", "exec")
+        self.assertIsNone(sent[0]["plan"])
+        self.assertIn('HTTPConnection("wp"', script)
+        self.assertNotIn("evil.test", script)
+        self.assertEqual(read_pocs(self.folder), before)
+
+    def test_the_requests_of_the_last_run_are_shown(self):
+        self.confirm()
+        note = {"method": "GET", "url": "http://wp/?a='><script>alert(1)</script>", "headers": [], "body": "", "body_cut": False,
+                "status": 200, "response_headers": [], "response": HOSTILE, "response_cut": False, "error": "", "ms": 3}
+        with patch("codevisor.web.app.run_poc", lambda path, request: make_poc_result(RUN, "finished", "", "a" * 64, 5, 0, [note])):
+            self.assertEqual(self.send("run", "x = 1").json["requests"], [note])
+        page = self.editor()
+        self.assertEqual(json.loads(page.xpath("//*[@id='request-list']/@data-requests")[0]), [note])
+        self.assertEqual(page.xpath("//script[contains(text(),'alert')]"), [])
 
     def test_a_finding_without_a_test_has_a_starter_script(self):
         self.document["findings"] = {}

@@ -429,9 +429,15 @@ A confirmed finding can give one Python file that repeats the test against a tar
 - **Safe defaults.** The script needs `--target`, sends requests only to that address and follows no redirect. It asks before requests that can change data. It reads a password only from `POC_PASSWORD` or a prompt.
 - **Run in sandbox.** Studio sends the plan of the generated file, not its code. The broker and the sandbox service validate it, and the service renders the file itself. The file runs in a new container on the internal network of the kept sandbox: no capability, mount or published port, 60 seconds. The container is removed after each run.
 - **Nonce from a page.** After a confirmed test, the harness looks for the exact nonce of the session in pages of the sandbox: the start page, fixture posts, admin pages and one post for each shortcode of the plugin. It sends at most 25 GET requests and skips links with an action or a nonce. The plan stores where the nonce is, never its value. The script reads a new nonce there. `--token-page` gives another page.
-- **Script editor.** The operator can edit the full file in Studio and run it. This is operator code: no model writes it, and it runs only in the same locked container, never in a CodeVisor service. The state of such a run is "finished" with an exit code. It is never "reproduced", and a saved edit removes the "Verified" badge. Limits: 64 KiB of script, 60 seconds, the last 256 KiB of each output stream.
+- **Script editor.** The operator can edit the full file in Studio and run it. This is operator code: no model writes it, and it runs only in the same locked container, never in a CodeVisor service. The state of such a run is "finished" with an exit code. It is never "reproduced", and a saved edit removes the "Verified" badge. Limits: 64 KiB of script, 60 seconds, the last 2 MiB of each output stream.
 - **Script for any finding.** Each finding has the editor, also without a confirmed test. The editor then starts with `poc_starter.py`. `finding_poc.starter_script` fills in the page and the field of the source as a first guess, as ASCII-only literals. Such a run request has no plan and must carry the script. The script is saved for that finding in `.findings-pocs.json`. It stays when a later test confirms the finding, and the editor then shows a notice.
 - **Sandbox of an editor run.** The editor uses the open sandbox of the finding's own test. Without one, it uses the project sandbox from **Start sandbox** (standalone applications only).
+- **Request list.** `script_recorder.py` runs in the script container around the script. It patches `http.client`, which `urllib` and `requests` both use, and notes each request and its answer. The script does not change, and its errors look as if it ran alone. The notes go through stderr between random marks, and `run_script` takes them out of the output. Limits: 25 requests, 16 KiB of a request body, 200 KiB of an answer, 384 KiB together, 96 KiB in the saved last run. The notes come from a container that runs the operator's script, so `poc_plan.clean_requests` checks and cuts them, and the page shows them as text only. They can hold passwords and session cookies of the sandbox.
+- **Site address.** In the script container the site is `http://wp/`. `script_recorder.py` also sends connections for `cvm-<run>.localhost` to it, with any port. Thus an address copied from the browser works. The `Host` header does not change.
+- **Send again.** The operator can change a request of the list and send it. `finding_poc.request_script` checks the parts and writes a small script, which runs as each other script does. The target is always the application of the sandbox. Nothing is saved.
+- **Libraries.** The runner image has `requests` with fixed versions and hashes. The sandbox has no internet, so a script cannot install more.
+- **Own tests.** A test for a bug that the scan did not report has no finding. `sandbox/operator_tests.py` saves its name, place, script, last run and result in `.operator-tests.json`. It uses the same editor, run request and sandbox as above, but only the project sandbox. The result (vulnerable, not vulnerable or unclear) comes from the operator and is shown as "Operator". It never becomes a CodeVisor result, and it is not in the JSON and SARIF files. The result holds the SHA-256 of its script, so a later edit shows "Script changed". Limits: 30 tests and 8 MiB for each project. A new upload does not take the tests over.
+- **Floating script window.** `web/static/script_window.js` shows the editor page in a frame outside `.work`. Studio replaces only `.work` between its views, so the script, its undo history and a run continue. After a full page load (Notes, a form), the window opens again from `sessionStorage`. Unsaved text is in `localStorage` of the browser until **Save**, **Reset** or **Discard**. The finding panel is not modal while the window is open, because a modal panel blocks the window.
 - **Reach of a script.** It reaches the web, database, runner and relay containers of its sandbox. It does not reach the internet or the Docker host. Uploaded code in the sandbox has the same reach.
 - **Results stay separate.** A run is an "Operator run" and never changes the result of the finding. "Verified in the sandbox" needs the SHA-256 of the file that reproduced the finding. An edit changes the digest, so the badge goes away until the next run.
 
@@ -444,7 +450,7 @@ These are milestones A to D of the [plan](prompts/standalone-sandbox.md). The ow
 Flow:
 
 1. The worker calls `site_sandbox.record_project` before it publishes a revision. `project_type.detect_project` parses the sources and does not run them. The result goes to `.project.json`. Studio detects the type of an older revision when its findings page opens.
-2. The owner can change the type, the connection settings and the login steps in the **Project settings** side sheet (`POST /studio/<file>/project`). `site_sandbox.site_plan` makes a start plan, or gives the reasons why the application cannot start.
+2. The owner can change the type, the connection settings, the setup files and the login steps in the **Project settings** side sheet (`POST /studio/<file>/project`). `site_sandbox.site_plan` makes a start plan, or gives the reasons why the application cannot start.
 3. `POST /studio/<file>/site/start` queues `site_sandbox.open_site`. The job sends the plan to the broker (`POST /confirm/start`). The broker sends it to the sandbox service.
 4. `connect_confirm.Helper.start` checks the archive digest and starts a `StandaloneSandbox`. The state goes to `.site-sandbox.json`.
 5. **End** removes the sandbox. A new start ends the earlier sandbox of the same revision first.
@@ -455,6 +461,21 @@ Containers. `BaseSandbox` has the network, runner, relay, egress check and clean
 - The socket folder is a labelled volume in memory. `web` mounts it read-only. No host folder is mounted.
 - All containers have a read-only root, no capabilities except `SETUID` and `SETGID`, and limits for memory and processes. Only the relay publishes a port, on `127.0.0.1`.
 - A file next to the web root is copied only if the code reads it. Without a URL folder it stays outside the folder that Apache serves. With a URL folder it goes next to that folder, below `html/`, so that `..` from the web root reaches it. A browser can then open it, as on a usual local server.
+
+Setup files. The owner can add at most 3 text files, 64 KiB together, for example the configuration file that an installer writes.
+
+- They are saved in `.project.json`. `site_plan` puts them into the start plan, so **Start sandbox** and each dynamic test use them.
+- `confirm_protocol.validate_app` checks them in the worker, the broker and the sandbox service. A path must stay inside the page folder.
+- `confirm_standalone.site_files` adds them to the unpacked files. A file with the same path replaces the file of the upload. The saved upload and the scan do not change.
+- The record of the test and the sandbox panel name the files, because the application is then not exactly as supplied.
+
+Saved database. An application can need an installer or an upgrade before it works, and each start makes a new database. The owner does that step once in the open sandbox and presses **Save database**.
+
+- The sandbox service reads the database with `mariadb-dump` and the application's own account (`confirm_sandbox.dump_database`). The limits are 32 MiB and 50 seconds.
+- It keeps the file in `confirmations/<revision>/saved-database/<SHA-256>.sql`. Only the new file and the one before it stay.
+- `.project.json` holds the SHA-256, the size and the time. The start plan carries the SHA-256. The service compares it with the file and imports the file instead of the SQL file, with the same limits and the same confined client.
+- **Use the supplied database** removes the setting.
+- A confirmed test with a setup file or a saved database has the label "Confirmed with your setup", and never "Confirmed as shipped".
 
 SQL file. It is untrusted.
 

@@ -165,6 +165,37 @@ class Running(unittest.TestCase):
         self.assertTrue(cc.Helper(runner=fake).running(RUN_A))
 
 
+class DumpDatabase(unittest.TestCase):
+    DATABASE = {"host": "localhost", "port": 3306, "user": "tickets", "password": "pa$s'", "name": "shop"}
+
+    def dump(self, out=b"CREATE TABLE `a` (id int);", code=0, err=b"", run=RUN_B, limit=100):
+        fake = Docker()
+
+        def answer(args, input=None, timeout=60):
+            if args[:1] == ["exec"]:
+                fake.calls.append(list(args))
+                return code, out, err
+            return fake(args, input, timeout)
+        self.calls = fake.calls
+        return cs.dump_database(run, self.DATABASE, limit, answer)
+
+    def test_reads_with_the_account_of_the_application(self):
+        self.assertEqual(self.dump(), b"CREATE TABLE `a` (id int);")
+        call = self.calls[-1]
+        self.assertEqual(call[:7], ["exec", "-u", "mysql", "-e", "MYSQL_PWD=pa$s'", "cvm-bbbbbbbb-db", "bash"])
+        # User and database are arguments of the script and never a part of its text.
+        self.assertEqual(call[7:], ["-c", cs.DUMP_SCRIPT, "bash", "50", "100", "tickets", "shop"])
+
+    def test_refusals_are_sentences_without_secrets(self):
+        for changes, part in (({"run": RUN_A}, "no longer running"), ({"out": b"-- nothing"}, "no table"),
+                              ({"out": b"CREATE TABLE" + b"x" * 100}, "larger than"),
+                              ({"code": 2, "err": b"mariadb-dump: Got error: 1045: \"pa$s' denied\""}, "error 1045"),
+                              ({"code": 124}, "exit code 124")):
+            with self.assertRaisesRegex(cs.SandboxError, part) as raised:
+                self.dump(**changes)
+            self.assertNotIn("pa$s", str(raised.exception))
+
+
 QUERY_LOG = (b"tail cut this line\n"
              b"260101 10:00:00\t    61 Connect\twp@localhost on wordpress\n"
              b"\t\t    61 Query\tSELECT * FROM wp_options\n"

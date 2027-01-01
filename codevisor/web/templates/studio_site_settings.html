@@ -48,6 +48,20 @@
             {% if project.sql_reason %}<small>{{ project.sql_reason }}</small>{% endif %}
         </section>
         {% endif %}
+        <section id="setup-files">
+            <h3>Setup files</h3>
+            <p>Add a file that the upload does not have, for example the configuration file that an installer writes. The sandbox gets these files at each start and in each dynamic test. A file with the same path replaces the file of the upload.</p>
+            {% for item in project.setup_files %}
+            <fieldset class="site-login-step site-setup-file">
+                <legend>File {{ loop.index }}</legend>
+                <label>Path from the page folder <input name="setup_path_{{ loop.index0 }}" value="{{ item.path }}" maxlength="300" placeholder="config/database.php" autocomplete="off" spellcheck="false"></label>
+                {# The browser drops the first line break after the textarea tag, so one is added before the value. #}
+                <label>Text <textarea name="setup_text_{{ loop.index0 }}" rows="6" autocomplete="off" spellcheck="false">
+{{ item.text }}</textarea></label>
+            </fieldset>
+            {% endfor %}
+            <small>Do not enter a real password. Use the database settings above. To remove a file, clear its path and save. A change needs a new start of the sandbox.</small>
+        </section>
         <section id="login-steps">
             <h3>Login steps</h3>
             <p>Tests register and log in by themselves. Enter steps only when a test says so.</p>

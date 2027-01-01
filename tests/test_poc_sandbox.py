@@ -1,5 +1,6 @@
 """PoC runs in a kept sandbox: the script container, the sandbox service and the broker route (no Docker needed)."""
 
+import ast
 import hashlib
 import json
 from pathlib import Path
@@ -46,6 +47,12 @@ def request(data=None, **over):
     return base
 
 
+def unwrap(data):
+    """The script that the recorder (script_recorder.py) gets."""
+    line = next(line for line in data.decode().splitlines() if line.startswith("SCRIPT = "))
+    return ast.literal_eval(line.removeprefix("SCRIPT = ")).encode()
+
+
 class Docker:
     """Fake docker CLI: RUN_ID is kept (unless `kept` is False); `run` answers `reply` or raises it."""
 
@@ -54,7 +61,7 @@ class Docker:
         self.calls, self.reply, self.kept, self.image, self.remove = [], reply, kept, image, remove
 
     def __call__(self, args, input=None, timeout=60):
-        self.calls.append((list(args), input, timeout))
+        self.calls.append((list(args), unwrap(input) if args[0] == "run" else input, timeout))
         if args[0] == "ps":
             return 0, ("cvm-%s-relay %s\n" % (TAG, RUN_ID)).encode() if self.kept else b"", b""
         if args[0] == "inspect":
@@ -82,7 +89,7 @@ def command(*args, password=None):
 class RunScript(unittest.TestCase):
     def test_exact_commands(self):
         fake = Docker((1, b"out\n", b"warning"))
-        self.assertEqual(cs.run_script(RUN_ID, "print(1)", ["--yes"], None, fake), (1, "warning\nout\n"))
+        self.assertEqual(cs.run_script(RUN_ID, "print(1)", ["--yes"], None, fake), (1, "warning\nout\n", []))
         self.assertEqual(fake.commands(), [INSPECT, REMOVE, command("--yes"), REMOVE])
         run = fake.calls[-2]
         self.assertEqual(run[1:], (b"print(1)", cs.POC_TIMEOUT))
@@ -108,7 +115,7 @@ class RunScript(unittest.TestCase):
 
     def test_timeout_removes_the_container_and_keeps_the_partial_output(self):
         fake = Docker(subprocess.TimeoutExpired("docker", 60, output=b"[1/6] login\n", stderr=None))
-        self.assertEqual(cs.run_script(RUN_ID, "s", [], None, fake), (None, "[1/6] login\n"))
+        self.assertEqual(cs.run_script(RUN_ID, "s", [], None, fake), (None, "[1/6] login\n", []))
         self.assertEqual(fake.commands()[-1], REMOVE)
 
     def test_removed_after_any_exception(self):
@@ -362,8 +369,8 @@ class BoundedOutput(unittest.TestCase):
             return cs._run_docker_tail([], input, timeout)
 
     def test_only_the_end_of_endless_output_is_kept(self):
-        code, out, err = self.run_tail("import sys\nfor i in range(200): print('x' * 10000)\nprint('end')\n"
-                                       "sys.stderr.write('e' * 1000000); sys.exit(4)")
+        code, out, err = self.run_tail("import sys\nfor i in range(300): print('x' * 10000)\nprint('end')\n"
+                                       "sys.stderr.write('e' * 3000000); sys.exit(4)")
         self.assertEqual((code, len(out), len(err)), (4, cs.SCRIPT_OUTPUT, cs.SCRIPT_OUTPUT))
         self.assertTrue(out.endswith(b"end\n"))
 

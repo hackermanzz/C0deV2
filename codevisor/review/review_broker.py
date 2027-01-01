@@ -14,8 +14,8 @@ from codevisor.review.claude_link import (parse_spec_result, send_request as sen
 from codevisor.sandbox.confirm_link import HELPER as CONFIRM_HELPER, send_request as send_confirm_request
 from codevisor.sandbox.confirm_protocol import (CONFIRM_MAX_REQUEST, CONFIRM_TIMEOUT, QUERY_SEARCH_LIMIT, RUN_ID, SPEC_TIMEOUT,
                               START_MAX_REQUEST,
-                              validate_result, validate_run_request, validate_start_request,
-                              validate_start_result)
+                              validate_result, validate_run_request, validate_save_database, validate_saved_answer,
+                              validate_start_request, validate_start_result)
 from codevisor.sandbox.poc_plan import POC_MAX_REQUEST, validate_poc_request, validate_poc_result
 from codevisor.review.codex_link import send_request
 from codevisor.review.review_protocol import (CLAUDE_CODE_OPUS_PROVIDER, CLAUDE_CODE_PROVIDER, CLAUDE_CODE_TIMEOUT, CODEX_TIMEOUT, MAX_BYTES,
@@ -269,6 +269,35 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.server.confirm.release()
         self.reply(200, result)
 
+    def do_confirm_save_database(self):
+        """Keep the database of an open application: 200 {"saved", "detail"}, 503 while a test runs, 404 with no helper."""
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 1 <= size <= 4096:
+                raise ValueError("Invalid request size")
+            body = json.loads(self.rfile.read(size))
+            if validate_save_database(body) is not None:
+                raise ValueError("Invalid request")
+        except (OSError, ValueError, RecursionError):
+            self.reply(400, {})
+            return
+        if not confirm_connected():
+            self.reply(404, {})
+            return
+        if not self.server.confirm.acquire(blocking=False):
+            self.reply(503, {})
+            return
+        try:
+            result = send_confirm_request({"kind": "save_database", "request": body}, timeout=75)
+            if isinstance(result, dict) and result.get("busy") is True and len(result) == 1:
+                self.reply(503, {})
+                return
+            self.reply(200, validate_saved_answer(result))
+        except (OSError, HTTPException, ValueError, KeyError, TypeError, RecursionError):
+            self.reply(502, {})
+        finally:
+            self.server.confirm.release()
+
     def do_confirm_query_log(self):
         """A kept sandbox's query log: 200 {"found","log","matched","shown"}; 404 with no helper. Read-only, so it
         does not wait for a running test."""
@@ -337,6 +366,9 @@ class ReviewHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/confirm/close":
             self.do_confirm_close()
+            return
+        if self.path == "/confirm/save-database":
+            self.do_confirm_save_database()
             return
         if self.path == "/confirm/query-log":
             self.do_confirm_query_log()

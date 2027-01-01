@@ -82,6 +82,7 @@
     {% endif %}
     </header>
     {% if report %}{% include 'studio_site.html' %}{% endif %}
+    {% if report and standalone %}{% include 'studio_own_tests.html' %}{% endif %}
     {% if not report %}
     <p>This revision predates the vulnerability scan. <a href="{{ url_for('explore_revision',filename=filename,_anchor='explorer-review') }}">Open Explore</a> and choose &ldquo;Run review for this revision&rdquo; to scan it.</p>
     {% else %}

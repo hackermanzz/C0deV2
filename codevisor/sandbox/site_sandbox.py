@@ -22,8 +22,10 @@ from codevisor.sandbox import finding_confirm
 from codevisor.sandbox.confirm_environment import RECOMMENDED_PHP
 from codevisor.sandbox.confirm_plugin import read_members
 from codevisor.sandbox.confirm_protocol import (CONFIRM_MAX_RESPONSE, CONFIRM_TIMEOUT, ENV_NAME, LIMITS, PHP_CHOICES,
-                                                START_MAX_REQUEST, database_problem, login_steps_problem, validate_app,
-                                                validate_start_request, validate_start_result)
+                                                START_MAX_REQUEST, database_problem, login_steps_problem,
+                                                saved_database_problem, setup_files_problem, validate_app,
+                                                validate_start_request,
+                                                validate_start_result)
 
 PROJECT_NAME = ".project.json"
 SITE_NAME = ".site-sandbox.json"
@@ -70,6 +72,18 @@ def saved_login(record):
     """The owner's saved login steps when they are usable, else None."""
     steps = ((record or {}).get("settings") or {}).get("login")
     return None if login_steps_problem(steps) else steps
+
+
+def saved_setup_files(record):
+    """The owner's saved setup files, with paths from the page folder, when they are usable, else []."""
+    files = ((record or {}).get("settings") or {}).get("setup_files")
+    return [] if setup_files_problem(files) else files
+
+
+def saved_database(record):
+    """The record of the database that the owner saved, {"sha256", "bytes", "time"}, or None."""
+    saved = ((record or {}).get("settings") or {}).get("saved_database")
+    return None if saved_database_problem(saved) else saved
 
 
 def effective_type(record):
@@ -204,7 +218,7 @@ def save_choice(store, folder, owner, choice, settings=None):
 
 
 def _merged_settings(record, settings):
-    if not isinstance(settings, dict) or not set(settings) <= {"database", "sql_file", "login"}:
+    if not isinstance(settings, dict) or not set(settings) <= {"database", "sql_file", "login", "setup_files", "saved_database"}:
         raise ValueError("The settings are not valid.")
     merged = dict(record["settings"])
     app = record["app"] or {}
@@ -229,6 +243,23 @@ def _merged_settings(record, settings):
             if problem:
                 raise ValueError(problem)
             merged["login"] = steps
+    if "setup_files" in settings:
+        files = settings["setup_files"]
+        if files is None:
+            merged.pop("setup_files", None)
+        else:
+            problem = setup_files_problem(files)
+            if problem:
+                raise ValueError(problem)
+            merged["setup_files"] = files
+    if "saved_database" in settings:
+        saved = settings["saved_database"]
+        if saved is None:
+            merged.pop("saved_database", None)
+        elif saved_database_problem(saved):
+            raise ValueError(saved_database_problem(saved))
+        else:
+            merged["saved_database"] = saved
     if "sql_file" in settings:
         sql_file = settings["sql_file"]
         candidates = (app.get("sql") or {}).get("candidates") or []
@@ -305,6 +336,12 @@ def site_plan(record, php=None):
             "siblings": app["siblings"], "database": database, "env": env, "sql_file": sql_file,
             "sql_mode": candidate.get("sql_mode"), "sql_server": candidate.get("server"),
             **({"config_copy": app["config_copy"]} if app.get("config_copy") else {})}
+    if saved_database(record) and database is not None:
+        plan["saved_database"] = saved_database(record)["sha256"]
+    files = saved_setup_files(record)
+    if files:
+        prefix = app["web_root"] + "/" if app["web_root"] else ""
+        plan["setup_files"] = [{**item, "path": prefix + item["path"]} for item in files]
     problem = validate_app(plan)
     return (None, [problem]) if problem else (plan, [])
 
@@ -327,7 +364,7 @@ def schema_statements(data, name, plan):
         log.warning("Could not read the SQL statements (%s)", type(error).__name__)
         return None
     # Keep room for the other parts of the request.
-    room = START_MAX_REQUEST - 32 * 1024 - len(_encode(check["creates"]))
+    room = START_MAX_REQUEST - 32 * 1024 - len(_encode(check["creates"])) - len(_encode(plan.get("setup_files", [])))
     kept = []
     for item in check["statements"]:
         room -= len(_encode(item)) + 1

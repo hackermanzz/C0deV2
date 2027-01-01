@@ -520,6 +520,29 @@ a.block:hover,.call-card:hover { border-color:var(--teal); text-decoration:none 
 .validator-actions { margin-top:8px }
 
 /* PoC editor: a textarea over a highlighted copy of its text. Both must have the same text metrics. */
+.own-tests { margin:10px 0 0; padding:0; list-style:none }
+.own-tests li { display:flex; flex-wrap:wrap; gap:4px 10px; align-items:center; padding:8px 0; border-top:1px solid var(--line); font-size:14px; overflow-wrap:anywhere }
+.own-tests small { color:var(--muted) }
+.own-test-new { margin-top:10px }
+.own-test-new summary { cursor:pointer; font-size:14px; font-weight:600 }
+.own-test-form label { display:block; margin:10px 0; max-width:640px; font-size:13px; font-weight:600 }
+.own-test-form :is(input:not([type=hidden]),select,textarea) { display:block; width:100%; margin-top:4px; padding:7px 9px; font:inherit; font-weight:400; color:var(--ink); background:var(--panel); border:1px solid var(--line); border-radius:6px }
+.request-list { margin-top:22px }
+.request-item { margin:8px 0; border:1px solid var(--line); border-radius:8px; background:var(--panel) }
+.request-item > summary { display:flex; flex-wrap:wrap; gap:6px 10px; align-items:center; padding:9px 12px; cursor:pointer; font-size:14px }
+.request-item > summary code { flex:1; min-width:0; overflow-wrap:anywhere }
+.request-item[open] > summary { border-bottom:1px solid var(--line) }
+.request-parts { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:18px; padding:12px }
+.request-parts h3 { margin:0 0 8px; font-size:14px }
+.request-parts :is(input,select,textarea) { width:100%; padding:6px 8px; font:13px/1.5 var(--mono); color:var(--ink); background:var(--paper); border:1px solid var(--line); border-radius:6px }
+.request-parts label { display:block; margin:8px 0; font-size:13px; font-weight:600 }
+.request-line { display:grid; grid-template-columns:6.5rem minmax(0,1fr); gap:8px }
+.request-param { display:grid; grid-template-columns:5.5rem minmax(0,2fr) minmax(0,3fr) auto; gap:6px; margin:5px 0; align-items:center }
+.request-param button { padding:4px 9px }
+.request-parts .transcript-code { max-height:45vh }
+@media(max-width:900px) { .request-parts { grid-template-columns:minmax(0,1fr) } }
+.editor-page .remove { margin-top:14px }
+.editor-page .remove .tool { padding:6px 12px }
 .editor-page { width:min(98%,1680px); margin:20px auto 40px; overflow-wrap:anywhere }
 .editor-page [hidden] { display:none }  /* a chip sets its own display */
 .editor-page h1 { font-size:24px; margin-bottom:4px }
@@ -543,3 +566,18 @@ a.block:hover,.call-card:hover { border-color:var(--teal); text-decoration:none 
 .py-placeholder { color:var(--rust); background:var(--mark) }
 .editor-output .transcript-code { max-height:52vh; min-height:8em }
 @media(max-width:900px) { .editor-grid { grid-template-columns:minmax(0,1fr) } .editor { height:60vh } }
+/* Floating script window (script_window.js). `in-window` is on the editor page inside the window. */
+.script-window { position:fixed; z-index:20; display:flex; flex-direction:column; background:var(--paper); border:1px solid var(--muted); border-radius:10px; box-shadow:0 10px 36px var(--depth); overflow:hidden }
+.script-window:is(.active,:focus-within) { border-color:var(--teal); box-shadow:0 0 0 2px var(--teal),0 10px 36px var(--depth) }
+.script-window header { display:flex; align-items:center; gap:6px; padding:6px 8px 6px 12px; background:var(--panel); border-bottom:1px solid var(--line); cursor:move; touch-action:none; user-select:none }
+.script-window:is(.active,:focus-within) header { background:var(--wash) }
+.script-window header strong { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:14px }
+.script-window iframe { flex:1; min-height:0; width:100%; border:0; background:var(--paper) }
+.script-window footer { display:flex; align-items:center; justify-content:space-between; padding:2px 2px 2px 12px; border-top:1px solid var(--line) }
+.script-size { width:22px; height:22px; cursor:nwse-resize; touch-action:none; background:linear-gradient(135deg,transparent 55%,var(--muted) 55% 62%,transparent 62% 72%,var(--muted) 72% 79%,transparent 79%) }
+.script-window.folded :is(iframe,footer) { display:none }
+.detail-sheet:not(:modal) { z-index:5 }
+.in-window :is(.studio-bar,.starter-note,.editor-page > h1,#poc-title,.ai-note,.editor-back,[data-script-window]) { display:none }
+.in-window .editor-page { width:auto; margin:0; padding:0 12px 16px }
+.in-window .editor-actions { position:sticky; top:0; z-index:2; margin:0; padding:8px 0; background:var(--canvas) }
+.in-window .editor { height:58vh; min-height:180px }

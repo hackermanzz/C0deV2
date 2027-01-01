@@ -236,6 +236,19 @@ class Results(unittest.TestCase):
         self.assertEqual(len(result["output"]), poc_plan.POC_OUTPUT)
         self.assertEqual(poc_plan.validate_poc_result(json.loads(json.dumps(result)), RUN_ID), result)
         self.assertEqual(poc_plan.make_poc_result(RUN_ID, "missing")["script_sha256"], None)
+        note = {"method": "GET", "url": "http://wp/", "headers": [["A", "b"]], "body": "", "body_cut": False, "status": 200,
+                "response_headers": [], "response": "x" * 4096, "response_cut": False, "error": "", "ms": 1}
+        notes = poc_plan.make_poc_result(RUN_ID, "finished", requests=[note, {"id": 1}, "x", {**note, "status": "200"}])["requests"]
+        self.assertEqual(notes, [note, {**note, "status": None}])
+        for limit in (poc_plan.REQUESTS_LIMIT, poc_plan.SAVED_REQUESTS):
+            many = poc_plan.clean_requests([{**note, "response": "\u00e9" * 50000}] * 40, limit)
+            self.assertEqual(len(many), 25)
+            self.assertLessEqual(len(json.dumps(many)), limit)
+            self.assertTrue(all(item["response"] and item["response_cut"] for item in many))
+            self.assertEqual(poc_plan.clean_requests(many, limit), many)
+        self.assertEqual(poc_plan.clean_requests([{**note, "body": "x" * 16000}] * 25, 40000)[0]["body"], "x" * 16000)
+        with self.assertRaises(ValueError):
+            poc_plan.validate_poc_result({**result, "requests": [{**note, "extra": "x"}]}, RUN_ID)
         for code in (0, 1, -9, 255):
             self.assertEqual(poc_plan.make_poc_result(RUN_ID, "finished", exit_code=code)["exit_code"], code)
         missing = {key: value for key, value in result.items() if key != "exit_code"}

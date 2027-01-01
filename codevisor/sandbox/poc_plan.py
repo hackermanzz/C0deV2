@@ -262,16 +262,56 @@ def validate_poc_request(request):
         return "The PoC request is malformed."
 
 
-def make_poc_result(run_id, state, output="", script_sha256=None, duration_ms=None, exit_code=None):
+# The HTTP requests of a script, as script_recorder.py notes them. They come from a container that runs the operator's
+# script, so each part is checked and cut. Studio shows them as text only.
+MAX_REQUESTS = 25
+REQUESTS_LIMIT = 384 * 1024  # characters of all requests of one run as JSON
+SAVED_REQUESTS = 96 * 1024  # the same for the saved last run
+REQUEST_TEXTS = {"method": 20, "url": 4000, "body": 16 * 1024, "response": 200 * 1024, "error": 300}
+
+
+def _pairs(value):
+    if not isinstance(value, list):
+        raise ValueError("Malformed headers")
+    return [[str(name)[:100], str(text)[:1000]] for name, text in value][:30]
+
+
+def clean_requests(notes, limit=REQUESTS_LIMIT):
+    """The usable notes, cut to `limit`: first all long answers to the same length, then the later requests."""
+    found = []
+    for note in notes[:MAX_REQUESTS] if isinstance(notes, list) else ():
+        try:
+            item = {name: str(note[name])[:limit] for name, limit in REQUEST_TEXTS.items()}
+            item.update({name: note[name] is True for name in ("body_cut", "response_cut")},
+                        headers=_pairs(note["headers"]), response_headers=_pairs(note["response_headers"]),
+                        status=note["status"] if type(note["status"]) is int and 0 <= note["status"] <= 999 else None,
+                        ms=note["ms"] if type(note["ms"]) is int and 0 <= note["ms"] <= 10 ** 6 else 0)
+        except (TypeError, KeyError, ValueError):
+            continue
+        found.append(item)
+    length = REQUEST_TEXTS["response"]
+    while len(json.dumps(found)) > limit:
+        if length:
+            length = length // 2 if length > 256 else 0
+            for item in found:
+                if len(item["response"]) > length:
+                    item.update(response=item["response"][:length], response_cut=True)
+        else:
+            found.pop()
+    return found
+
+
+def make_poc_result(run_id, state, output="", script_sha256=None, duration_ms=None, exit_code=None, requests=()):
     result = {"run_id": run_id, "state": state, "output": str(output)[:POC_OUTPUT], "script_sha256": script_sha256,
-              "duration_ms": duration_ms, "exit_code": exit_code}
+              "duration_ms": duration_ms, "exit_code": exit_code, "requests": clean_requests(list(requests))}
     return validate_poc_result(result, run_id)
 
 
 def validate_poc_result(result, run_id):
     """The result, or ValueError."""
     if not isinstance(result, dict) or set(result) != {"run_id", "state", "output", "script_sha256", "duration_ms",
-                                                      "exit_code"} \
+                                                      "exit_code", "requests"} \
+            or result["requests"] != clean_requests(result["requests"]) \
             or result["run_id"] != run_id or result["state"] not in POC_STATES \
             or not isinstance(result["output"], str) or len(result["output"]) > POC_OUTPUT:
         raise ValueError("Malformed PoC result")

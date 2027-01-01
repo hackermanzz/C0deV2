@@ -28,7 +28,7 @@ from codevisor.review.automatic_review import UnixModelConnection
 from codevisor.sandbox.confirm_protocol import (LIMITS, ARCHIVE_NAME, AUTO_LIMIT, CONFIRM_MAX_RESPONSE, CONFIRM_NAME, CONFIRM_TIMEOUT,
                               PHP_CHOICES, SANDBOXES_NAME, SHA256, SPEC_ATTEMPTS, SPEC_MAX_RESPONSE, SPEC_TIMEOUT,
                               TRANSCRIPT_FILE_LIMIT, TRANSCRIPT_NAME, UPLOAD_NAME, finding_digest, is_testable,
-                              make_result, oracles_for, spec_request, testable_entries, validate_run_request,
+                              make_result, oracles_for, spec_request, testable_entries, validate_run_request, validate_saved_answer,
                               validate_result, validate_spec, login_steps_problem)
 from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME
 from codevisor.review.finding_triage import read_triage
@@ -612,6 +612,24 @@ def sandbox_running(socket_path, run_id):
     status, payload = _call(socket_path, "POST", "/confirm/state", {"run_id": run_id}, {}, 1024, 10)
     running = payload.get("running") if status == 200 and isinstance(payload, dict) else None
     return running if isinstance(running, bool) else None
+
+
+def save_database(socket_path, run_id, revision, database):
+    """Ask the sandbox service to keep the database of an open application.
+
+    Returns {"saved": {"sha256", "bytes"} or None, "detail"}, or "busy", "unavailable" or "failed"."""
+    if not socket_path:
+        return "unavailable"
+    status, payload = _call(socket_path, "POST", "/confirm/save-database",
+                            {"run_id": run_id, "revision": revision, "database": database}, {}, 4096, 80)
+    if status in (0, 404):
+        return "unavailable"
+    if status == 503:
+        return "busy"
+    try:
+        return validate_saved_answer(payload) if status == 200 else "failed"
+    except ValueError:
+        return "failed"
 
 
 def read_query_log(socket_path, run_id, search):

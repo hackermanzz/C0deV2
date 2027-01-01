@@ -23,7 +23,8 @@ from codevisor.pipeline.revision_store import RevisionStore
 from codevisor.sandbox import confirm_protocol as cp
 from codevisor.sandbox import finding_confirm, site_sandbox
 from codevisor.sandbox.site_sandbox import (PROJECT_NAME, SITE_NAME, effective_type, enqueue_site, open_site,
-                                            project_for, read_site, record_project, save_choice, saved_login, site_plan)
+                                            project_for, read_site, record_project, save_choice, saved_login,
+                                            saved_setup_files, site_plan)
 
 OWNER = "site-owner"
 SECRET = "s3cret-database-password"
@@ -257,6 +258,62 @@ class LoginStepTests(Case):
         with_steps = site_plan(self.record(settings={"login": LOGIN}))
         self.assertEqual(with_steps, plain)
         self.assertNotIn("LOGIN_EMAIL", json.dumps(with_steps))
+
+
+class SetupFileTests(Case):
+    FILE = {"path": "inc/config.php", "text": "<?php $a = 1;\n"}
+
+    def save(self, files):
+        return save_choice(self.store, self.folder, OWNER, "standalone", {"setup_files": files})
+
+    def test_valid_files_are_saved_kept_and_removed(self):
+        self.save([self.FILE])
+        save_choice(self.store, self.folder, OWNER, "standalone", {"sql_file": ""})
+        self.assertEqual(saved_setup_files(self.saved()), [self.FILE])
+        self.save(None)
+        self.assertNotIn("setup_files", self.saved()["settings"])
+
+    def test_bad_files_save_nothing(self):
+        self.save([self.FILE])
+        before = self.saved()
+        for bad, part in (([{**self.FILE, "path": path}], "path") for path in
+                          ("", "/etc/passwd", "../x.php", "a/../../x", "a\\b", "C:/x", "a//b", "x" * 301)):
+            with self.assertRaisesRegex(ValueError, part):
+                self.save(bad)
+        for bad, part in (([self.FILE] * 2, "same path"), ([{**self.FILE, "text": ""}], "needs text"),
+                          ([{**self.FILE, "text": "a\0b"}], "needs text"), ([], "at most 3"), ("x", "at most 3"),
+                          ([{**self.FILE, "text": "x" * (64 * 1024 + 1)}], "larger than 64 KB"),
+                          ([{**self.FILE, "path": "a%d.php" % number} for number in range(4)], "at most 3"),
+                          ([{**self.FILE, "text": "\ud800"}], "cannot be saved")):
+            with self.assertRaisesRegex(ValueError, part):
+                self.save(bad)
+        self.assertEqual(self.saved(), before)
+
+    def test_the_start_plan_has_the_archive_paths(self):
+        root = APP["web_root"] + "/" if APP["web_root"] else ""
+        plan, problems = site_plan(self.record(settings={"setup_files": [self.FILE]}))
+        self.assertEqual((problems, plan["setup_files"]), ([], [{**self.FILE, "path": root + self.FILE["path"]}]))
+        self.assertNotIn("setup_files", site_plan(self.record())[0])
+        # An unusable record of an earlier or changed version does not stop the start.
+        self.assertNotIn("setup_files", site_plan(self.record(settings={"setup_files": [{"path": "/x"}]}))[0])
+
+
+class SavedDatabaseTests(Case):
+    SAVED = {"sha256": "a" * 64, "bytes": 2048, "time": 1798768000}
+
+    def save(self, saved):
+        return save_choice(self.store, self.folder, OWNER, "standalone", {"saved_database": saved})
+
+    def test_saved_kept_and_removed(self):
+        self.save(self.SAVED)
+        record = save_choice(self.store, self.folder, OWNER, "standalone", {"sql_file": ""})
+        self.assertEqual(record["settings"]["saved_database"], self.SAVED)
+        for bad in ({**self.SAVED, "sha256": "x"}, {**self.SAVED, "bytes": 0}, {"sha256": "a" * 64}, "x"):
+            with self.assertRaises(ValueError):
+                self.save(bad)
+        self.assertEqual(site_plan(self.saved())[0]["saved_database"], "a" * 64)
+        self.assertNotIn("saved_database", self.save(None)["settings"])
+        self.assertNotIn("saved_database", site_plan(self.saved())[0])
 
 
 class PlanTests(Case):

@@ -2,7 +2,8 @@
     <h5 id="poc">{{ icon('file') }} Proof of concept</h5>
     {% if poc.reason %}<p><small>{{ poc.reason }}</small></p>
     <p><small>You can write your own script for this finding. It is saved with the finding.</small>{% if poc.script_edited %} <span class="chip warn">Edited script</span>{% endif %}</p>
-    <p class="poc-actions"><a class="tool" href="{{ url_for('studio_poc_editor', filename=filename, finding=finding.id, **finding_filters) }}">{{ icon('source') }}<span>Open editor</span></a></p>
+    <p class="poc-actions"><a class="tool" href="{{ url_for('studio_poc_editor', filename=filename, finding=finding.id, **finding_filters) }}">{{ icon('source') }}<span>Open editor</span></a>
+        <button type="button" class="tool" data-script-window="{{ url_for('studio_poc_editor', filename=filename, finding=finding.id, **finding_filters) }}">{{ icon('panel') }}<span>Open in window</span></button></p>
     {% else %}
     <p class="poc-badges">{% if poc.verified %}<span class="ai-badge confirm-confirmed">Verified in the sandbox</span>{% else %}<span class="ai-badge confirm-queued">Not verified</span>{% endif %}
         {% if poc.edited %}<span class="chip warn">Edited</span>{% endif %}
@@ -12,7 +13,8 @@
     <ol class="manual-steps">{% for text in poc.blocks %}<li>{{ text }}</li>{% endfor %}</ol>
     {% if poc.preconditions %}<h6>Before you use it</h6><ul class="manual-setup">{% for text in poc.preconditions %}<li>{{ text }}</li>{% endfor %}</ul>{% endif %}
     <p class="poc-actions"><a class="tool" href="{{ url_for('studio_poc_download', filename=filename, finding=finding.id) }}" download>{{ icon('download') }}<span>Download</span></a>
-        <a class="tool" href="{{ url_for('studio_poc_editor', filename=filename, finding=finding.id, **finding_filters) }}">{{ icon('source') }}<span>Open editor</span></a></p>
+        <a class="tool" href="{{ url_for('studio_poc_editor', filename=filename, finding=finding.id, **finding_filters) }}">{{ icon('source') }}<span>Open editor</span></a>
+        <button type="button" class="tool" data-script-window="{{ url_for('studio_poc_editor', filename=filename, finding=finding.id, **finding_filters) }}">{{ icon('panel') }}<span>Open in window</span></button></p>
     <p><small>Example command. The script asks for a password when it needs one.</small></p>
     <pre class="transcript-code poc-command">{{ poc.command }}</pre>
     <form method="post" class="poc-form" action="{{ url_for('studio_poc', filename=filename, finding=finding.id, **finding_filters) }}">

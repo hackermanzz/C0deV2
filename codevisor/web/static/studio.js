@@ -217,6 +217,17 @@ if (document.querySelector(".work")) {
         else drafts.delete(draftKey(form));
     }
 
+    // A modal finding panel blocks the floating script window, so it is not modal while that window is open.
+    function openFinding(sheet) {
+        sheet.close();
+        if (document.querySelector(".script-window")) sheet.show();
+        else sheet.showModal();
+    }
+    document.addEventListener("script-window", () => {
+        const sheet = document.querySelector(".detail-sheet[open]");
+        if (sheet) openFinding(sheet);
+    });
+
     function restore(state, target) {
         hiddenPanels = null;
         setTree(treeOpen(), false);
@@ -228,7 +239,7 @@ if (document.querySelector(".work")) {
         const inspector = document.querySelector(".inspector");
         const sheet = inspector.closest(".detail-sheet");
         if (sheet) {
-            sheet.showModal();
+            openFinding(sheet);
             const close = () => sheet.querySelector(".finding-x").click();
             sheet.addEventListener("cancel", event => { event.preventDefault(); close(); });
             sheet.addEventListener("click", event => {

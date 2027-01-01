@@ -23,7 +23,7 @@
         {% if project.schema and project.schema.additions %}
         <label>Database
             <select name="repair" class="tool-select">
-                <option value="">As supplied</option>
+                <option value="">{{ 'As saved by you' if project.kept_database else 'As supplied' }}</option>
                 <option value="1">Add the missing tables and columns</option>
             </select>
         </label>
@@ -40,6 +40,14 @@
     {% elif project.state == 'failed' %}<p class="notice" role="status">{{ project.start_text or 'The sandbox did not start.' }}</p>
     {% elif project.state == 'ended' %}<p><small>The sandbox was ended and removed.</small></p>
     {% endif %}
+    {% if standalone and project.kept_database %}
+    <form method="post" action="{{ url_for('studio_site_database', filename=filename, **finding_filters) }}" class="site-start">
+        <input type="hidden" name="request_token" value="{{ request_token() }}">
+        <span class="chip">Your saved database</span>
+        <small class="tool-hint">Each start and each dynamic test uses the database that you saved on {{ project.kept_database.time }} ({{ project.kept_database.size }}).</small>
+        <button class="tool" name="action" value="supplied">{{ icon('cross') }}<span>Use the supplied database</span></button>
+    </form>
+    {% endif %}
     {% if project.opened %}
     <div class="confirm-sandbox site-sandbox confirm-sandbox-{{ project.opened.state }}">
         {% if project.opened.state == 'open' %}
@@ -53,6 +61,13 @@
             <input type="search" name="q" class="tool-select" maxlength="200" aria-label="Filter the query log" placeholder="Filter: marker, table name…">
             <button class="tool" title="Opens the newest queries the sandbox's database ran, in a new tab">{{ icon('search') }}<span>Query log</span></button>
         </form>
+        {% if project.can_save %}
+        <form method="post" action="{{ url_for('studio_site_database', filename=filename, **finding_filters) }}" class="site-start">
+            <input type="hidden" name="request_token" value="{{ request_token() }}">
+            <button class="tool" name="action" value="save">{{ icon('check') }}<span>Save database</span></button>
+            <small class="tool-hint">Finish an installer or an upgrade first, then save. Later starts use this database, with all changes that your tests made.</small>
+        </form>
+        {% endif %}
         {% else %}
         <h5>{{ icon('flask') }} Sandbox stopped</h5>
         <p>The containers of this sandbox are stopped, so its site cannot be opened. Press <strong>End</strong> to remove it.</p>

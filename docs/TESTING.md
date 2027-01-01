@@ -13,6 +13,57 @@ docker run --rm --network none -e PYTHONPATH=/app codevisor:local python tests/b
 
 The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The pipeline tests use unittest skips when PHP/VLD is unavailable. Check the skip count before reporting a pass. Archive and VLD wrapper tests use only Python's standard library and can run individually on the host.
 
+## Floating script window
+
+2027-01-01. Windows 11 with Docker Desktop.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,939 tests OK, 0 skips |
+| Built-in Chromium browser, owned fixture, fake sandbox answer | The script, its text and a run in progress stayed while the page changed between Findings and Source. Unsaved text came back after a change to Notes and after **Full page**. Move, resize, hide, F2, **Discard** and **Delete test** work. **Run** became available after the sandbox opened on another page |
+| Finding panel | It stays usable beside the window |
+| Browser, 400 pixels | No sideways scroll |
+
+Not tested: Firefox and Safari. The browser checks were done by hand, so no automatic test covers the window script.
+
+## Request list of a script
+
+2027-01-01. Windows 11 with Docker Desktop, the rebuilt Compose stack.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,936 tests OK, 0 skips. 1,927 before the change |
+| Changed older tests | The result of a run has the requests. The fake Docker of `test_poc_sandbox.py` takes the script out of the recorder. One test prints more, because the kept output is larger |
+| Tickets CAD 3.44.7, live | A script with `requests` opened a page, logged in and opened a second page. The list showed the 3 requests. One changed parameter, sent again, gave the page of the new value with the same session |
+| First version of the list, live | It kept 4 KiB of an answer, which was only the page head. An answer now has up to 200 KiB and a text view |
+
+`requests` is tested live only, because the test image does not have it. The unit tests use `urllib`.
+
+## Saved database
+
+2027-01-01. Windows 11 with Docker Desktop, the rebuilt Compose stack.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,927 tests OK, 0 skips. 1,920 before the change |
+| Tickets CAD 3.44.7, live | The supplied SQL file is from version 3.43.0, so each start showed an update page. The upgrade of the vendor changes 25 tables. After one upgrade and **Save database**, a new sandbox starts without that page. A dump of its database is identical to the dump of the upgraded one |
+
+Not tested live: a dynamic test of a finding on a saved database, and a database larger than 1 MB (unit tests only).
+
+## Own tests and setup files
+
+2027-01-01. Windows 11 with Docker Desktop, the rebuilt Compose stack.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,920 tests OK, 0 skips. 1,903 before the change |
+| Changed older test | The size limit of the project form. It is higher, because the form also has the setup files |
+| Tickets CAD 3.44.7 (public application), live, only through the forms of Studio | The archive has no configuration file, so the sandbox opened its installer before. With one setup file the application starts. An own script for a bug that the scan does not report ran in the project sandbox, with two controls that hold. The database of the sandbox shows the same result |
+| Result of the operator | Shown as "Operator: Vulnerable" in the list. The report of the scan did not change |
+| Browser, 1000 and 420 pixels | No sideways scroll |
+
+Not tested live: a dynamic test of a finding with a setup file (unit tests only), and a setup file that replaces a file of the upload (unit tests only).
+
 ## No access to the Docker host
 
 2026-12-31. Docker 29.10.2 on Linux.

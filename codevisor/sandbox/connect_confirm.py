@@ -25,7 +25,7 @@ from codevisor.sandbox import confirm_plugin as plugin
 from codevisor.sandbox import confirm_sandbox as sandbox_module
 from codevisor.sandbox.confirm_link import ADDRESS, ConfirmLink
 from codevisor.sandbox.confirm_protocol import (CONFIRM_TIMEOUT, LIMITS, MAX_OBSERVATIONS, MAX_OPEN_SANDBOXES, PAGE_ROUTE, PAGE_TEMPLATE,
-                              RUN_ID, make_result, make_start_result, schema_label, validate_run_request, validate_sandbox, validate_start_request,
+                              RUN_ID, SAVED_DATABASE_LIMIT, make_result, make_start_result, schema_label, validate_run_request, validate_sandbox, validate_start_request,
                               validate_transcript)
 from codevisor.sandbox import poc_plan
 from codevisor.sandbox.confirm_standalone import StandaloneSandbox, site_files, site_target
@@ -345,7 +345,9 @@ class Helper:
             raise Outcome("not_testable", "unusable_archive", "Unusable archive: %s" % error)
         files = site_files(members, app)
         sql = None
-        if app["sql_file"] is not None:
+        if "saved_database" in app:
+            sql = self._saved_database(request["revision"], app["saved_database"])
+        elif app["sql_file"] is not None:
             sql = members.get(app["sql_file"])
             if sql is None:
                 raise Outcome("not_testable", "unusable_archive", "The upload has no file %s" % app["sql_file"])
@@ -356,12 +358,49 @@ class Helper:
                             else ("harness_error", "sandbox_failed")), str(error))
         state["environment"] = {"php": env["php"], "mariadb": env["mariadb"], "url_path": app["url_path"],
                                 **{key: app[key] for key in ("php_source", "sql_mode", "sql_server", "sql_file")}}
+        if "setup_files" in app:
+            state["environment"]["setup_files"] = ", ".join(item["path"] for item in app["setup_files"])
+        if "saved_database" in app:
+            state["environment"]["saved_database"] = app["saved_database"]
         database = app["database"] and {key: value for key, value in app["database"].items() if key != "password"}
         state["record"] = {**env, **state["environment"], "web_root": app["web_root"], "database": database}
         return self.standalone_factory(
             run_id, app_image=env["images"]["app"]["tag"], db_image=env["images"]["mariadb"]["tag"],
             runner_image=env["images"]["runner"]["tag"], app=app, files=files, sql=sql, runner=self.runner,
             max_seconds=SANDBOX_SECONDS, **options)
+
+    def _saved_folder(self, revision):
+        return self.root / EVIDENCE_DIR / revision / "saved-database"
+
+    def _saved_database(self, revision, digest):
+        try:
+            data = (self._saved_folder(revision) / (digest + ".sql")).read_bytes()
+        except OSError:
+            data = None
+        if data is None or hashlib.sha256(data).hexdigest() != digest:
+            raise Outcome("harness_error", "sql_import_failed", "The saved database is missing or changed. Use the "
+                          "supplied database, or save it again")
+        return data
+
+    def save_database(self, request):
+        """Keep the database of an open application for later starts: {"saved": {"sha256", "bytes"} or None, "detail"}."""
+        try:
+            data = sandbox_module.dump_database(request["run_id"], request["database"], SAVED_DATABASE_LIMIT, self.runner)
+            digest = hashlib.sha256(data).hexdigest()
+            folder = self._saved_folder(request["revision"])
+            folder.mkdir(parents=True, exist_ok=True)
+            # The last saved file stays until Studio has recorded the new one. Older files go.
+            for old in sorted(folder.glob("*.sql"), key=lambda path: path.stat().st_mtime)[:-1]:
+                old.unlink()
+            temporary = folder / (digest + ".tmp")
+            temporary.write_bytes(data)
+            os.replace(temporary, folder / (digest + ".sql"))
+        except sandbox_module.SandboxError as error:
+            return {"saved": None, "detail": str(error)[:LIMITS["detail"]]}
+        except (OSError, subprocess.SubprocessError) as error:
+            self.log("saving a database failed: %s" % type(error).__name__)
+            return {"saved": None, "detail": "The sandbox service could not save the database."}
+        return {"saved": {"sha256": digest, "bytes": len(data)}, "detail": ""}
 
     def _finish_start(self, request, state, sandbox, reason, detail, duration):
         evidence, box, run_id = state["evidence"], state["box"], request["run_id"]
@@ -401,6 +440,7 @@ class Helper:
         if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
             return poc_plan.make_poc_result("0" * 32, "error", "Malformed PoC request")
         digest = exit_code = None
+        requests = []
         try:
             if poc_plan.validate_poc_request(request) is not None:
                 return poc_plan.make_poc_result(run_id, "error", "Malformed PoC request")
@@ -420,7 +460,7 @@ class Helper:
             if ran is None:
                 state, output = "missing", "No kept sandbox has this run id."
             else:
-                code, output = ran
+                code, output, requests = ran
                 if code is None:
                     state = "timeout"
                 elif code < 0:  # A signal stopped the docker CLI: the script did not end by itself.
@@ -437,7 +477,7 @@ class Helper:
             state, output = "error", "The sandbox service could not run the PoC."
         # The end of a long output has the result and the account to remove.
         return poc_plan.make_poc_result(run_id, state, output[-poc_plan.POC_OUTPUT:], digest,
-                                        int((time.monotonic() - started) * 1000), exit_code)
+                                        int((time.monotonic() - started) * 1000), exit_code, requests)
 
     def close(self, run_id):
         """Remove a kept sandbox (or whatever is left of the run). Idempotent."""
@@ -500,7 +540,7 @@ class Helper:
                        "detail": detail, "observations": observations, "duration_ms": duration,
                        "started": evidence.stamp, "archive": state["info"].get("archive")}
             if schema is not None:
-                summary["label"] = schema_label(result["result"], schema)
+                summary["label"] = schema_label(result["result"], schema, state["environment"])
                 files["schema.json"] = _json(schema)
             if access is not None:
                 summary["access"] = access

@@ -1,32 +1,34 @@
 {% extends 'studio_base.html' %}
-{% block title %}PoC editor · {{ filename|studio_name }}{% endblock %}
+{% block title %}{{ 'Own test' if test else 'PoC editor' }} · {{ filename|studio_name }}{% endblock %}
 {% block content %}
 {% include 'studio_bar.html' %}
-{% set here = dict(finding_filters, filename=filename, finding=finding_id) %}
 <main class="editor-page">
-    <h1>PoC editor</h1>
-    <p>{{ title }}</p>
+    <h1>{{ 'Own test' if test else 'PoC editor' }}</h1>
+    <p id="poc-title">{{ title }}</p>
     <p class="ai-note"><small>The script runs only in an open sandbox of this project. It cannot reach the internet. Use it only on systems that you are authorised to test.</small></p>
-    {% if starter %}<p class="notice">This finding has no generated proof of concept. The editor starts with a script for you to complete. Its page and field are a first guess from the code.</p>{% endif %}
+    {% if starter and test %}<p class="notice starter-note">The editor starts with a script for you to complete. Write the requests and the check for your bug.</p>
+    {% elif starter %}<p class="notice starter-note">This finding has no generated proof of concept. The editor starts with a script for you to complete. Its page and field are a first guess from the code.</p>{% endif %}
     <p id="poc-outdated" class="notice"{% if not outdated %} hidden{% endif %}>The test changed after this edit. Reset shows the new generated script.</p>
     <noscript><p class="notice">The editor needs JavaScript.</p></noscript>
     <div class="editor-actions">
         <button type="button" id="poc-run" class="tool primary" title="Ctrl+Enter or Cmd+Enter" disabled>{{ icon('flask') }}<span>Run</span></button>
         <button type="button" id="poc-save" class="tool" title="Ctrl+S or Cmd+S">{{ icon('check') }}<span>Save</span></button>
         <button type="button" id="poc-reset" class="tool">{{ icon('cross') }}<span>Reset</span></button>
-        {% set generated = url_for('studio_poc_download', filename=filename, finding=finding_id) %}
-        <a id="poc-download" class="tool" href="{{ generated }}" data-generated="{{ generated }}" data-edit="{{ url_for('studio_poc_download', filename=filename, finding=finding_id, version='edited') }}" download>{{ icon('download') }}<span>Download</span></a>
-        <a class="tool" href="{{ url_for('studio_revision', view='findings', **here) }}#poc">Back to finding</a>
+        <a id="poc-download" class="tool" href="{{ urls.generated }}" data-generated="{{ urls.generated }}" data-edit="{{ urls.edited }}" download>{{ icon('download') }}<span>Download</span></a>
+        <a class="tool" href="{{ urls.source }}" data-script-window="{{ request.full_path if request.query_string else request.path }}" title="Keep this editor in a floating window and open the source">{{ icon('panel') }}<span>Open in window</span></a>
+        <a class="tool editor-back" href="{{ urls.back }}">{{ 'Back to project' if test else 'Back to finding' }}</a>
         <span id="poc-edited" class="chip warn"{% if not edited %} hidden{% endif %}>Edited script</span>
         <span id="poc-unsaved" class="chip" role="status" hidden>Unsaved changes</span>
+        <button type="button" id="poc-discard" class="tool" title="Go back to the saved script" hidden>Discard</button>
     </div>
-    {% if not sandbox %}<p><small>Run needs an open sandbox. Run the dynamic test of this finding, or press Start sandbox in the project panel of a standalone application. Save and Download work without it.</small></p>
-    {% elif sandbox.of == 'project' %}<p><small>Run uses the project sandbox. Changes that the script makes stay there until you press End.</small></p>
-    {% else %}<p><small>Run uses the sandbox of this finding's dynamic test.</small></p>{% endif %}
+    <p id="poc-sandbox"><small>{% if not sandbox and test %}Run needs the project sandbox. Press Start sandbox in the project panel. Save and Download work without it.
+    {% elif not sandbox %}Run needs an open sandbox. Run the dynamic test of this finding, or press Start sandbox in the project panel of a standalone application. Save and Download work without it.
+    {% elif sandbox.of == 'project' %}Run uses the project sandbox. Changes that the script makes stay there until you press End.
+    {% else %}Run uses the sandbox of this finding's dynamic test.{% endif %}</small></p>
     <p id="poc-message" class="editor-message" role="status" aria-live="polite"></p>
     <div class="editor-grid">
         <section aria-label="Script">
-            <div id="poc-editor" class="editor" data-url="{{ url_for('studio_poc_editor', **here) }}" data-open="{{ 'true' if sandbox else 'false' }}" data-edited="{{ 'true' if edited else 'false' }}">
+            <div id="poc-editor" class="editor" data-url="{{ urls.editor }}" data-open="{{ 'true' if sandbox else 'false' }}" data-edited="{{ 'true' if edited else 'false' }}">
                 <div class="editor-gutter" aria-hidden="true"><pre class="editor-numbers"></pre></div>
                 <div class="editor-text">
                     <pre class="editor-paint" aria-hidden="true"></pre>
@@ -35,11 +37,11 @@
 {{ script }}</textarea>
                 </div>
             </div>
-            <p><small>Tab inserts 4 spaces and Shift+Tab removes them. Press Escape, then Tab, to leave the editor.</small></p>
+            <p><small>The sandbox has Python 3.11 with the library <code>requests</code>. In a script, the site is <code>http://wp/</code>. The address of the sandbox in your browser also works. Tab inserts 4 spaces and Shift+Tab removes them. Press Escape, then Tab, to leave the editor.</small></p>
         </section>
         <section class="editor-output" aria-label="Output">
             <h2>Output</h2>
-            <p><small>Operator run. It does not change the result of the finding.</small></p>
+            <p><small>{% if test %}The output is not a CodeVisor result. Read it and set your result below.{% else %}Operator run. It does not change the result of the finding.{% endif %}</small></p>
             <dl class="confirm-env">
                 <dt>State</dt><dd id="poc-result">{{ last.text if last else 'Not run.' }}</dd>
                 <dt>Exit code</dt><dd id="poc-exit">{{ last.exit_code if last and last.exit_code is not none else '-' }}</dd>
@@ -47,8 +49,35 @@
                 <dt>Time</dt><dd id="poc-time">{{ last.time if last and last.time else '-' }}</dd>
             </dl>
             <pre id="poc-output" class="transcript-code">{{ last.output if last else '' }}</pre>
+            {% if test %}
+            <form id="own-result" method="post" action="{{ url_for('studio_own_test_save', filename=filename, test=test.id) }}" class="own-test-form">
+                <input type="hidden" name="request_token" value="{{ request_token() }}">
+                <h2>Your result</h2>
+                <p><small>Save the script first. The result belongs to the saved script.</small></p>
+                {% if test.outdated %}<p class="notice">The script changed after you set this result. Run it again and save the result.</p>{% endif %}
+                <label>Result <select name="result" class="tool-select">{% for value, text in results.items() %}<option value="{{ value }}"{% if value == test.result %} selected{% endif %}>{{ text }}</option>{% endfor %}</select></label>
+                {# The browser drops the first line break after the textarea tag, so one is added before the value. #}
+                <label>Note <textarea name="note" rows="4" maxlength="2000">
+{{ test.note }}</textarea></label>
+                <label>Name <input name="title" value="{{ test.title }}" maxlength="120" required autocomplete="off"></label>
+                <label>File from the page folder <input name="path" value="{{ test.path }}" maxlength="300" autocomplete="off" spellcheck="false"></label>
+                <label>Line <input name="line" value="{{ test.line }}" maxlength="7" inputmode="numeric" autocomplete="off"></label>
+                <p class="poc-actions"><button class="tool primary" name="action" value="save">{{ icon('check') }}<span>Save result</span></button></p>
+            </form>
+            <form class="remove" method="post" action="{{ url_for('studio_own_test_save', filename=filename, test=test.id) }}">
+                <input type="hidden" name="request_token" value="{{ request_token() }}">
+                <button class="tool danger" name="action" value="delete" data-confirm="Delete this test, its script and your result? This cannot be undone.">{{ icon('cross') }}<span>Delete test</span></button>
+            </form>
+            {% endif %}
         </section>
     </div>
+    <section id="request-list" class="request-list" aria-labelledby="request-list-title" data-url="{{ urls.editor }}" data-open="{{ 'true' if sandbox else 'false' }}" data-requests='{{ (last.requests if last else [])|tojson }}'>
+        <h2 id="request-list-title">Requests of the last run</h2>
+        <p><small>Each request that the script sent, with its answer. Open one to see its parameters. Change a value and press <strong>Send again</strong> to send only this request in the sandbox. This does not change your script, and it is not saved.</small></p>
+        <p class="request-message editor-message" role="status" aria-live="polite"></p>
+        <div class="request-items"></div>
+    </section>
 </main>
+<script defer src="{{ url_for('static', filename='request_list.js') }}"></script>
 <script defer src="{{ url_for('static', filename='poc_editor.js') }}"></script>
 {% endblock %}

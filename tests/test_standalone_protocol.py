@@ -34,6 +34,24 @@ class AppPlan(unittest.TestCase):
         for copy in ({"from": "a.php"}, {"from": "a.php", "to": "../b.php"}, {"from": "a.txt", "to": "b.php"}, "a.php"):
             self.assertIsNotNone(cp.validate_app(app(config_copy=copy)), copy)
 
+    def test_setup_files_stay_inside_the_page_folder(self):
+        item = {"path": "My shop/shopping/inc/db.php", "text": "<?php"}
+        self.assertIsNone(cp.validate_app({**APP, "setup_files": [item]}))
+        for bad in ([], [{**item, "path": "My shop/db.php"}], [{**item, "path": "My shop/shopping/../db.php"}],
+                    [{**item, "path": "/etc/x"}], [{**item, "extra": 1}], [{**item, "text": 1}], [item, item], None):
+            self.assertIsNotNone(cp.validate_app({**APP, "setup_files": bad}))
+
+    def test_saved_database(self):
+        self.assertIsNone(cp.validate_app(app(saved_database="a" * 64)))
+        for bad in ("A" * 64, "a" * 63, "../" + "a" * 61, None, 1):
+            self.assertIsNotNone(cp.validate_app(app(saved_database=bad)), bad)
+        self.assertIsNotNone(cp.validate_app({**app(saved_database="a" * 64), "database": None, "sql_file": None, "env": {}}))
+        schema = {"database": "supplied", "additions": [], "guessed_type": False}
+        for key in ("setup_files", "saved_database"):
+            self.assertEqual(cp.schema_label("confirmed", schema, {key: "x"}), "Confirmed with your setup")
+        self.assertEqual(cp.schema_label("confirmed", schema, {"php": "8.2"}), "Confirmed as shipped")
+        self.assertEqual(cp.schema_label("not_reproduced", schema, {"setup_files": "x"}), "Not reproduced")
+
     def test_paths_stay_inside_the_archive(self):
         for path in ("../x", "/x", "a//b", "a/../b", "C:/x", "a\\b", "a/./b", "a\nb"):
             self.assertIsNotNone(cp.validate_app(app(web_root=path)), path)

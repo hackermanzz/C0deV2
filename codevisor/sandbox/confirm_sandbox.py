@@ -22,6 +22,7 @@ import secrets
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 from codevisor.sandbox.poc_plan import POC_TIMEOUT
 
@@ -35,7 +36,7 @@ BASE_URL = "http://wp"
 DB_LOG = "/var/log/cvm/general.log"
 ROLES = ("subscriber", "contributor", "author", "editor", "administrator")
 MAX_OUTPUT = 8 * 1024 * 1024
-SCRIPT_OUTPUT = 256 * 1024  # bytes of each output stream of a script that are kept: the last ones
+SCRIPT_OUTPUT = 2 * 1024 * 1024  # bytes of each output stream of a script that are kept: the last ones
 MAX_LOG_LINES = 400
 # Minimum capabilities found empirically (wordpress 6.8/php8.3-apache and mariadb:11.4 on Docker Desktop 29,
 # each capability removed in turn from the working set): the WordPress entrypoint runs as root, copies core into
@@ -194,6 +195,34 @@ def read_query_log(run_id, search="", runner=run_docker):
     return {"log": "".join(reversed(shown)), "matched": len(entries), "shown": len(shown)}
 
 
+# $1 is the time limit, $2 the largest size, $3 the user, $4 the database. One byte more than the limit shows a cut dump.
+DUMP_SCRIPT = ('set -o pipefail; timeout -k 5 "$1" mariadb-dump --user="$3" --single-transaction --skip-lock-tables '
+               '--routines --triggers --hex-blob --skip-comments --default-character-set=utf8mb4 "$4" '
+               '| head -c "$(($2 + 1))"')
+DUMP_SECONDS = 50
+
+
+def dump_database(run_id, database, limit, runner=run_docker):
+    """The application's database of a kept sandbox as SQL bytes, read with the application's own account.
+
+    Raises SandboxError with a sentence for the owner."""
+    if run_id not in list_kept(runner):
+        raise SandboxError("The sandbox is no longer running.")
+    code, out, err = runner(["exec", "-u", "mysql", "-e", "MYSQL_PWD=" + database["password"],
+                             "cvm-%s-db" % run_id[:8], "bash", "-c", DUMP_SCRIPT, "bash", str(DUMP_SECONDS), str(limit),
+                             database["user"], database["name"]], None, DUMP_SECONDS + 15)
+    if len(out) > limit:
+        raise SandboxError("The database is larger than %d MiB." % (limit // 1024 // 1024))
+    if code != 0:
+        # The error code only: a message can quote a password.
+        found = re.search(rb"(?:error:|ERROR) *(\d+)", err)
+        raise SandboxError("The database could not be read (%s). If you changed the database settings, start the "
+                           "sandbox again." % ("error " + found[1].decode() if found else "exit code %d" % code))
+    if b"CREATE TABLE" not in out:
+        raise SandboxError("The database has no table.")
+    return out
+
+
 # Run inside the relay container: exits 0 once WordPress answers HTTP through the relay (redirects not followed).
 # The sandbox service runs in its own container, so the published 127.0.0.1 port is not reachable from it.
 RELAY_PROBE = ("import http.client,sys;c=http.client.HTTPConnection('127.0.0.1',%d,timeout=5);"
@@ -246,11 +275,34 @@ def _run_docker_tail(args, input, timeout):
     return process.returncode, bytes(out), bytes(err)
 
 
+RECORDER = Path(__file__).with_name("script_recorder.py")
+
+
+def _recorded(script):
+    """(the recorder with the script in it, the mark of its notes)."""
+    nonce, text = secrets.token_hex(16), RECORDER.read_text(encoding="utf-8")
+    for name, value in (("NONCE", nonce), ("SCRIPT", script)):
+        text = text.replace("\n%s = None\n" % name, "\n%s = %s\n" % (name, ascii(value)), 1)
+    return text, nonce
+
+
+def _take_notes(text, nonce):
+    """(the text without the notes of the recorder, the last note of each request)."""
+    notes, pattern = {}, re.compile("\x1e%s([^\x1e\n]*)\x1e\n" % nonce)
+    for match in pattern.finditer(text):
+        try:
+            note = json.loads(match[1])
+            notes[note["id"]] = note
+        except (ValueError, TypeError, KeyError):
+            pass
+    return pattern.sub("", text), [notes[key] for key in sorted(notes)]
+
+
 def run_script(run_id, script, args, password, runner=run_docker, timeout=POC_TIMEOUT):
     """Run the Python `script` (text) with `args` in a new container on a kept sandbox's internal network.
 
-    Returns (exit code, output), with None as the exit code after `timeout` seconds, or None when no kept sandbox
-    has that run id. The container has no capability, mount or published port, and it is removed in every case.
+    Returns (exit code, output, requests), with None as the exit code after `timeout` seconds, or None when no kept
+    sandbox has that run id. `requests` are the notes of script_recorder.py about the HTTP requests of the script. The container has no capability, mount or published port, and it is removed in every case.
     """
     if run_id not in list_kept(runner):
         return None
@@ -268,18 +320,20 @@ def run_script(run_id, script, args, password, runner=run_docker, timeout=POC_TI
     # -u: the output that a script wrote before a timeout is not lost in a buffer.
     command += [image, "python", "-I", "-u", "-", *args]
     remove = ["rm", "-f", name]
+    wrapped, nonce = _recorded(script)
     execute = _run_docker_tail if runner is run_docker else runner  # A test passes its own runner.
     runner(remove, None, 60)  # A leftover of an interrupted run has the same name.
     try:
-        code, out, err = execute(command, script.encode(), timeout)
+        code, out, err = execute(command, wrapped.encode(), timeout)
     except subprocess.TimeoutExpired as error:
         # Only the docker CLI stopped. The removal below stops the container.
         code, out, err = None, error.output or b"", error.stderr or b""
     finally:
         runner(remove, None, 60)
     # stderr first: a warning of the docker CLI must not follow the script's last line.
-    text = "\n".join(part.decode("utf-8", "replace") for part in (err, out) if part)
-    return code, text[-MAX_OUTPUT:]
+    errors, requests = _take_notes(err.decode("utf-8", "replace"), nonce)
+    text = "\n".join(part for part in (errors, out.decode("utf-8", "replace")) if part)
+    return code, text[-MAX_OUTPUT:], requests
 
 
 class BaseSandbox:
