@@ -125,6 +125,10 @@ class StudioTests(TestCase):
             bundle.writestr("Views/Title.php", "<?php\nfunction showTitle($text) {\n echo $text;\n}\n")
         backend.resubmit_file(str(archive), owner=self.owner, review_provider="off", render_mode="studio")
         base = "/studio/guide"
+        # studio.js makes one tab for each file from this path. Other views have no open-file tabs.
+        opened = self.page(base + "?view=source&q=showTitle").xpath("//nav[@class='source-tabs']/@data-path")
+        self.assertEqual(opened, ["source/Views/Title.php"])
+        self.assertFalse(self.page(base + "?view=calls").xpath("//nav[@class='source-tabs']"))
         matrix = self.page(base + "?view=matrix")
         for label, line in (("source/Views", "4"), ("other", "5")):
             cell = matrix.xpath(f"//a[@aria-label='source/Web to {label} · 1']/@href")
@@ -220,6 +224,16 @@ class StudioTests(TestCase):
             finish_model_review(folder, self.owner, digest)
             review.assert_called_once()
         self.assertEqual(report.read_bytes(), replacement)
+
+    def test_source_view_shows_a_complete_long_file(self):
+        lines = [f"$value{number} = $_GET['a']; echo $value{number};" for number in range(2, 3001)]
+        with patch(f"{__name__}.SOURCE", "\n".join(["<?php", *lines]).encode()):
+            self.publish()
+        page = self.page("/studio/badge?view=source")
+        self.assertEqual(page.xpath("//div[@class='code']//span[@class='number']/text()"),
+                         [str(number) for number in range(1, 3001)])
+        self.assertEqual(page.xpath("//a[text()='Earlier lines' or text()='Later lines']"), [])
+        self.assertTrue(page.xpath("//div[@class='code']//span[@data-variable and text()='$value3000']"))
 
     def test_window_limits_and_long_line_focus(self):
         data = b"x\n" * 50 + b"z" * 3000 + b"FOCUS" + b"x\n" * 50

@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from lxml import html
 
+from codevisor.pipeline import finding_evidence as evidence
 from codevisor.pipeline import backend
 from codevisor.web.app import app
 from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME
@@ -83,6 +84,12 @@ class EvidenceTests(TestCase):
         self.assertEqual(before, (self.folder / FINDINGS_NAME).read_bytes())
         self.assertNotIn(b"QA-12", self.client.get("/studio/colours/findings.json").data)
         self.assertNotIn(str(self.root).encode(), self.history.read_bytes())
+
+    def test_decisions_from_before_the_displayed_names_stay_current(self):
+        finding = {"id": "F1", "class": "sqli", "rule": "php.sqli", "title": 'SQL injection: $_GET["a"] reaches query'}
+        sources = evidence.source_key({"sources": {"source/a.php": "0" * 64}})
+        self.assertEqual(evidence.finding_key("wp", sources, finding),
+                         "bee0a67976f40328d9b31318f1fb226160d247e1f54cdfdfb39a29732b210f51")
 
     def test_owner_and_request_boundaries(self):
         stranger = app.test_client()

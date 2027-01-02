@@ -4,6 +4,7 @@
 
 import re
 import time
+from collections import Counter
 import secrets
 from datetime import timedelta
 from hashlib import sha256
@@ -72,7 +73,7 @@ from codevisor.pipeline import finding_evidence as evidence
 from codevisor.pipeline.rendering import GRAPH_LIBRARY, V_LIBRARY, aggregate_limit_marker
 from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME, LEADS_NAME, REVIEW_VERSION, prepare_explorer
 from codevisor.analysis.explorer_index import PAGE_SIZE, open_explorer_index
-from codevisor.web.studio import (CONFIRM_GROUPS, CONFIRM_LABELS, CONFIRM_REASON_TEXT, PAGE_REASON_TEXT, annotate_variables,
+from codevisor.web.studio import (CONFIRM_GROUPS, CONFIRM_LABELS, CONFIRM_REASON_TEXT, FILE_RADIUS, PAGE_REASON_TEXT, annotate_variables,
                     block_previews, confirm_access, confirm_attempts_view, confirm_conditions, confirm_environment, confirm_group,
                     confirm_key, confirm_manual_view, confirm_sandbox_view, confirm_spec_summary, project_functions,
                     schema_report, schema_use_view, site_signature, site_state, site_view, source_window,
@@ -92,7 +93,8 @@ from codevisor.sandbox.finding_confirm import (close_sandbox, confirmation_activ
                              mark_sandbox_closed, read_closed_sandboxes, read_confirmation, read_query_log,
                              read_transcripts, sandbox_running, save_database, select_candidates)
 from codevisor.analysis import vuln_rules
-from codevisor.analysis.vuln_scan import (CONFIDENCES, EXPOSURES, SEVERITIES, TOOL_VERSION, ai_summary, all_findings,
+from codevisor.analysis.vuln_scan import (CONFIDENCES, EXPOSURES, FINDING_TYPES, SEVERITIES, TOOL_VERSION, ai_summary,
+                                          all_findings, finding_title, finding_type,
                              to_sarif)
 from codevisor.review.validator_protocol import FUNCTION_ID, read_validators
 from codevisor.review.validator_review import (enqueue_validator_review, other_jobs_active, reject_reviews,
@@ -654,6 +656,9 @@ def studio_home():
     if prior and not owns_project(prior):
         abort(403)
     return render_template("studio_home.html", projects=visible_projects(), prior=prior)
+
+
+app.add_template_filter(finding_title)
 
 
 @app.template_filter("studio_name")
@@ -1283,7 +1288,7 @@ def studio_poc_editor(filename, finding):
             "source": url_for("studio_revision", filename=filename, view="source", finding=finding, at="sink"),
             "back": url_for("studio_revision", view="findings", **here) + "#poc"}
     return render_template("studio_poc_editor.html", filename=filename, mode="editor", test=None, urls=urls,
-                           title=item["title"], starter=base is None, script=script, edited=edit is not None, outdated=outdated,
+                           title=finding_title(item), starter=base is None, script=script, edited=edit is not None, outdated=outdated,
                            last=poc_run_view(run), sandbox=sandbox)
 
 
@@ -1725,12 +1730,11 @@ def studio_findings_json(filename):
     report = read_revision_model(folder, FINDINGS_NAME)
     if report is None:
         abort(404, description="This revision has no saved findings. Run review for this revision.")
-    triage = triage_for(folder, report)
-    if triage:
-        report = {**report, **{key: [
-            {**item, "aiTriage": ai_summary(triage["findings"][item["id"]])}
-            if triage["findings"].get(item["id"], {}).get("verdict") else item for item in report[key]]
-            for key in ("findings", "suppressed") if key in report}}
+    records = (triage_for(folder, report) or {}).get("findings", {})
+    for item in all_findings(report):
+        item["title"] = finding_title(item)
+        if records.get(item["id"], {}).get("verdict"):
+            item["aiTriage"] = ai_summary(records[item["id"]])
     response = Response(json.dumps(report, indent=2), mimetype="application/json")
     response.headers["Content-Disposition"] = 'attachment; filename="findings.json"'
     response.headers["Cache-Control"] = "no-store"
@@ -1769,12 +1773,13 @@ AI_VERDICT_LABELS = {"likely_true_positive": "Likely real", "needs_human": "Need
                      "likely_false_positive": "Probably safe to skip"}
 FINDING_CLASSES = (*vuln_rules.CLASSES, "missing_authorization", "csrf", "protected_content_exposure")
 FINDING_FILTERS = {"class": FINDING_CLASSES, "severity": SEVERITIES, "confidence": CONFIDENCES,
-                   "exposure": EXPOSURES, "ai": ("real", "human", "untriaged", "skip"), "confirm": CONFIRM_GROUPS}
+                   "exposure": EXPOSURES, "type": FINDING_TYPES, "ai": ("real", "human", "untriaged", "skip"), "confirm": CONFIRM_GROUPS}
+FILE_KEY = re.compile(r"^f[0-9a-f]{10}$")
 FINDING_ID = re.compile(r"^[A-Za-z0-9]{1,40}$")
 # Most functions one review or reject request can name.
 VALIDATOR_REQUEST_LIMIT = 20
 # Filters that apply to suppressed findings. AI review and sandbox filters describe only the listed findings.
-SUPPRESSED_FILTERS = ("class", "severity", "confidence", "exposure")
+SUPPRESSED_FILTERS = ("class", "severity", "confidence", "exposure", "type", "file")
 FINDING_AT = re.compile(r"^(sink|source|r|s[0-9]{1,3}|[eiw][0-9]{1,2})$")
 AI_GROUPS = {"real": "likely_true_positive", "human": "needs_human", "skip": "likely_false_positive",
              "untriaged": None}
@@ -1788,7 +1793,7 @@ FP_CAUSE_LABELS = {
 
 
 def finding_filters():
-    """Fixed vocabularies keep arbitrary text out of queries and templates."""
+    """Fixed vocabularies keep arbitrary text out of queries and templates. studio_revision checks the file."""
     filters = {}
     for key, allowed in FINDING_FILTERS.items():
         value = request.args.get(key)
@@ -1796,6 +1801,8 @@ def finding_filters():
             if value not in allowed:
                 abort(404)
             filters[key] = value
+    if request.args.get("file"):
+        filters["file"] = request.args["file"]
     return filters
 
 
@@ -1817,6 +1824,70 @@ def rank_findings(findings, triage):
         confidence = CONFIDENCE_ORDER[verdict["confidence"]] if verdict and group == "likely_true_positive" else 0
         return (AI_ORDER[group], confidence, -item.get("priority", 0), item["id"])
     return sorted(findings, key=key)
+
+
+FILE_ROWS = 24     # files in an open type row
+FINDING_ROWS = 20  # findings in an open file row
+OPEN_FILES = 20    # open file rows that the URL keeps
+
+
+def group_by(findings, key):
+    """Ranked findings in groups. The best finding gives a group its position."""
+    groups = {}
+    for item in findings:
+        groups.setdefault(key(item), []).append(item)
+    return list(groups.values())
+
+
+def sink_path(finding):
+    return finding["sink"]["path"]
+
+
+class FindingGroups:
+    """Row data of the findings list: vulnerability types, their files, and the findings of each open file."""
+
+    def __init__(self, triage, confirmed, selected, opened):
+        self.triage, self.confirmed = triage, confirmed
+        self.selected = selected["id"] if selected else None
+        self.opened = opened
+
+    def facts(self, items):
+        verdicts = Counter(finding_ai_group(self.triage, item["id"]) for item in items)
+        tests = Counter(confirm_group(self.confirmed["findings"].get(item["id"]), self.confirmed["active"])
+                        for item in items)
+        return {"type": finding_type(items[0]), "total": len(items),
+                "skip": finding_ai_group(self.triage, items[0]["id"]) == "likely_false_positive",
+                "severity": min((item["severity"] for item in items), key=SEVERITIES.index),
+                "ai": [(name, verdicts[name]) for name in AI_ORDER if verdicts[name]],
+                "tests": [(name, tests[name]) for name in CONFIRM_GROUPS if name != "none" and tests[name]]}
+
+    def file(self, items):
+        """A file row. Only an open row has findings, so that a large report stays fast."""
+        facts, path = self.facts(items), sink_path(items[0])
+        key = "f" + sha256(f"{facts['skip']}|{facts['type']}|{path}".encode()).hexdigest()[:10]
+        selected = any(item["id"] == self.selected for item in items)
+        if selected and key not in self.opened:
+            self.opened.append(key)
+        is_open = key in self.opened
+        return {**facts, "path": path, "key": key, "open": is_open,
+                "sinks": len({item["sink"]["span"]["start_byte"] for item in items}),
+                "items": [item for number, item in enumerate(items)
+                          if number < FINDING_ROWS or item["id"] == self.selected] if is_open else []}
+
+    def type(self, items, only=False):
+        """A type row with its first files and each open file."""
+        files = [self.file(group) for group in group_by(items, sink_path)]
+        return {**self.facts(items), "file_total": len(files), "open": only or any(file["open"] for file in files),
+                "files": [file for number, file in enumerate(files) if number < FILE_ROWS or file["open"]]}
+
+
+def scan_notices(report):
+    """What this scan left out. Reports from before the ``notices`` field have only two facts."""
+    if "notices" in report:
+        return report["notices"]
+    skipped = report.get("skipped_files")
+    return [*(["The report reached its finding limit."] if report.get("truncated") else []),
+            *([f"{skipped} source file(s) could not be verified."] if skipped else [])]
 
 
 def triage_for(folder, report):
@@ -1884,6 +1955,12 @@ def finding_matches(item, filters, triage=None, confirmation=None):
                 return False
         elif key == "exposure":
             if item.get("reachability", {}).get("exposure", "unknown") != value:
+                return False
+        elif key == "type":
+            if finding_type(item) != value:
+                return False
+        elif key == "file":
+            if item["sink"]["path"] != value:
                 return False
         elif item[key] != value:
             return False
@@ -2129,6 +2206,9 @@ def studio_revision(filename):
     leads = read_revision_model(folder, LEADS_NAME) or {}
     findings_report = read_revision_model(folder, FINDINGS_NAME)
     filters = finding_filters()
+    if "file" in filters and not any(item["sink"]["path"] == filters["file"]
+                                     for item in all_findings(findings_report or {"findings": []})):
+        abort(404)
     triage = triage_for(folder, findings_report)
     confirmation = confirmation_for(filename, folder, findings_report) if mode == "findings" else None
     confirmed = confirmation or {"findings": {}, "active": False}
@@ -2267,7 +2347,7 @@ def studio_revision(filename):
             decode_source_span(data, span)
             if mode in {"source", "flow"}:
                 line = explorer_page_arg("line") if "line" in request.args else None
-                window = source_window(data, span, line, radius=3 if mode == "flow" else 100)
+                window = source_window(data, span, line, radius=3 if mode == "flow" else FILE_RADIUS)
                 if not window:
                     abort(404)
                 if mode == "source" and projection:
@@ -2323,24 +2403,44 @@ def studio_revision(filename):
         everything = findings_report.get("findings", [])
         matching = rank_findings([item for item in everything if finding_matches(item, filters, triage, confirmation)],
                                  triage)
-        skipped = [item for item in matching if finding_ai_group(triage, item["id"]) == "likely_false_positive"]
-        shown = matching if filters.get("ai") == "skip" else [item for item in matching if item not in skipped]
+        skipped = [] if filters.get("ai") == "skip" else [
+            item for item in matching if finding_ai_group(triage, item["id"]) == "likely_false_positive"]
+        shown = matching[:len(matching) - len(skipped)]  # rank_findings puts the skipped findings last
+        # One page lists types; with a type filter its files; with a file filter the findings of that file.
+        level = "findings" if "file" in filters else "files" if "type" in filters else "types"
+        types = group_by(shown, finding_type)
+        files = [group for items in types for group in group_by(items, sink_path)]
+        units = {"types": types, "files": files, "findings": [[item] for item in shown]}[level]
+        order = [item["id"] for group in (units if level == "findings" else files) for item in group]
+        position = order.index(finding["id"]) if finding and finding["id"] in order else None
+        opened = [key for key in dict.fromkeys(request.args.getlist("open")) if FILE_KEY.match(key)]
+        rows = FindingGroups(triage, confirmed, finding, opened)
         narrowed = {key: value for key, value in filters.items() if key in SUPPRESSED_FILTERS}
         hidden = sorted((item for item in findings_report.get("suppressed", []) if finding_matches(item, narrowed)),
                         key=lambda item: (-item.get("priority", 0), item["id"]))
         number = explorer_page_arg("findings")
         # A selected finding opens the page that lists it, unless the URL names a page.
-        if finding and "findings" not in request.args and finding in shown:
-            number = shown.index(finding) // 24 + 1
+        if position is not None and "findings" not in request.args:
+            number = next(index for index, group in enumerate(units) if finding in group) // 24 + 1
         begin = (number - 1) * 24
-        pages = max(1, -(-len(shown) // 24))
+        pages = max(1, -(-len(units) // 24))
+        listed = units[begin:begin + 24]
+        if level == "types":
+            listed = [rows.type(items, only=len(units) == 1) for items in listed]
+        elif level == "files":
+            listed = [rows.file(items) for items in listed]
+        skipped_types = [rows.type(items) for items in group_by(skipped, finding_type)]
+        navigation["open"] = opened[-OPEN_FILES:]
         ranked = rank_findings(everything, triage)
         top = [item for item in ranked if finding_ai_group(triage, item["id"]) != "likely_false_positive"][:5]
-        findings_view = {"items": shown[begin:begin + 24], "total": len(shown), "page": number,
+        findings_view = {"level": level, "listed": listed, "listed_total": len(units), "total": len(shown),
+                         "type_total": len(types), "file_total": len(files), "page": number,
                          "pages": pages, "numbers": page_numbers(number, pages), "first": begin + 1,
-                         "check_first": top,
-                         "skipped": [] if filters.get("ai") == "skip" else skipped[:50],
-                         "skipped_total": len(skipped),
+                         "position": position, "previous": order[position - 1] if position else None,
+                         "ends": (order[0], order[-1]) if order else None,
+                         "next": order[position + 1] if position is not None and position + 1 < len(order) else None,
+                         "check_first": top, "notices": scan_notices(findings_report),
+                         "skipped": skipped_types, "skipped_total": len(skipped),
                          "suppressed": hidden[:50], "suppressed_total": len(hidden),
                          "ai_counts": {name: sum(finding_ai_group(triage, item["id"]) == value for item in everything)
                                        for name, value in AI_GROUPS.items()},

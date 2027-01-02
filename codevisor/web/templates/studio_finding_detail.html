@@ -3,8 +3,6 @@
 {% set rec = triage.findings.get(finding.id) if triage else none %}
 {% set crec = confirmation.findings.get(finding.id) if confirmation else none %}
 {% set cview = confirm_view(crec, confirmation.active) if confirmation else none %}
-{% set listed = findings_view['items']|map(attribute='id')|list if findings_view else [] %}
-{% set position = listed.index(finding.id) if finding.id in listed else -1 %}
 {% set triage_busy = triage_state and triage_state.state in ['queued','running'] %}
 {% set ran = cview and cview.key in ['confirmed','not_reproduced','not_testable','harness_error'] %}
 {% macro schema_needs(use) %}{% if use.additions %}{% set count = use.additions|length %}{% set word = 'addition' if count == 1 else 'additions' %}<details class="schema-needs"><summary>{% if use.label %}This finding needs {{ count }} {{ word }} to the supplied database{% else %}The test made {{ count }} {{ word }} to its copy of the supplied database{% endif %}</summary>
@@ -18,12 +16,12 @@
     {% else %}<p><small>No picture: {{ shot.error or 'not captured' }}</small></p>{% endif %}</li>{% endfor %}</ul>{% endmacro %}
 <article class="finding-detail" id="finding-detail" aria-label="Selected finding" data-finding="{{ finding.id }}">
     <nav class="finding-nav" aria-label="Finding navigation">
-        {% if position > 0 %}<a rel="prev" data-key="k" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, finding=listed[position-1]))) }}#finding-detail" title="Previous finding (k)">&larr; Previous</a>{% else %}<span aria-hidden="true">&larr; Previous</span>{% endif %}
-        <span class="finding-position">{% if position >= 0 %}{{ position + 1 }} of {{ listed|length }} on this page{% else %}Not on this page{% endif %}</span>
-        {% if position >= 0 and position < listed|length - 1 %}<a rel="next" data-key="j" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, finding=listed[position+1]))) }}#finding-detail" title="Next finding (j)">Next &rarr;</a>{% else %}<span aria-hidden="true">Next &rarr;</span>{% endif %}
+        {% if findings_view.previous %}<a rel="prev" data-key="k" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, finding=findings_view.previous))) }}#finding-detail" title="Previous finding (k)">&larr; Previous</a>{% else %}<span aria-hidden="true">&larr; Previous</span>{% endif %}
+        <span class="finding-position">{% if findings_view.position is not none %}{{ findings_view.position + 1 }} of {{ findings_view.total }}{% else %}Not in this list{% endif %}</span>
+        {% if findings_view.next %}<a rel="next" data-key="j" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, finding=findings_view.next))) }}#finding-detail" title="Next finding (j)">Next &rarr;</a>{% else %}<span aria-hidden="true">Next &rarr;</span>{% endif %}
         <a class="finding-x" data-key="Escape" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, findings=findings_view.page if findings_view and findings_view.page > 1 else none))) }}" title="Close (Esc)" aria-label="Close">{{ icon('cross') }}</a>
     </nav>
-    <h3>{{ finding.title }}</h3>
+    <h3>{{ finding|finding_title }}</h3>
     <p class="finding-meta"><span class="sev sev-{{ finding.severity }}">{{ finding.severity|upper }}</span>
         <span class="chip" title="Scanner confidence">{{ finding.confidence }}</span>
         <span class="chip" title="{{ finding.rule }}">{{ finding.cwe }}</span>

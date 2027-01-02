@@ -98,6 +98,24 @@ body:has(dialog[open]) { overflow:hidden }
 #finding-list .finding-row.viewed:before { border-color:var(--muted); background:none }
 #finding-list .finding-row:hover,#finding-list .finding-row[aria-current] { background:var(--wash); box-shadow:none }
 #finding-list .priority { display:none }
+.group-row { margin-top:8px; border:1px solid var(--line); border-radius:8px; overflow:hidden }
+#finding-list .group-row { margin:0; border:0; border-top:1px solid var(--line); border-radius:0 }
+.group-row>summary,.file-link { display:grid; grid-template-columns:18px minmax(0,1fr) auto; gap:4px 12px; align-items:start; padding:15px 18px; cursor:pointer; list-style:none; color:var(--ink) }
+.group-row>summary::-webkit-details-marker { display:none }
+.group-row>summary:before,.file-link:before { content:""; width:7px; height:7px; margin:6px 0 0 2px; border:solid var(--muted); border-width:0 2px 2px 0; transform:rotate(-45deg) }
+.group-row[open]>summary:before,.file-link[aria-expanded=true]:before { transform:rotate(45deg) }
+.group-row>summary:hover,.file-link:hover { background:var(--wash); text-decoration:none }
+.file-name { overflow-wrap:anywhere }
+.file-name small { color:var(--muted); font-weight:400 }
+.file-link { font-weight:400 }
+.group-title { font-size:15px }
+.file-row { border-top:1px solid var(--line) }
+.group-row .file-link { padding:11px 18px 11px 36px }
+#finding-list .file-row .finding-row { padding-left:54px }
+#finding-list>:first-child { border-top:0 }
+.group-all { display:block; padding:12px 18px 12px 36px; border-top:1px solid var(--line); font-weight:600 }
+.file-row .group-all { padding-left:54px }
+.scan-notice { color:var(--muted) }
 #finding-list .finding-body { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px 12px; align-items:start }
 #finding-list .finding-title { color:var(--ink); font-size:15px }
 #finding-list .finding-row:hover .finding-title { color:var(--teal) }
@@ -127,6 +145,8 @@ body:has(dialog[open]) { overflow:hidden }
     #finding-list .finding-body { display:flex; flex-direction:column; min-width:0 }
     #finding-list .row-meta { justify-content:flex-start; max-width:100% }
     #finding-list .row-path { max-width:100% }
+    .group-row>summary,.file-link { grid-template-columns:18px minmax(0,1fr) }
+    .group-row>summary .row-meta,.file-link .row-meta { grid-column:2 }
 }
 @media(max-width:560px) {
     .studio-bar { padding-inline:8px }
@@ -137,6 +157,9 @@ body:has(dialog[open]) { overflow:hidden }
     .tabs>a,.more>summary { font-size:13px; padding-inline:6px }
     .guide.findings { padding:18px 10px }
     #finding-list .finding-row { padding:13px 10px; gap:8px }
+    .group-row>summary { padding-inline:10px }
+    .group-row .file-link,.group-all { padding-inline:18px 10px }
+    #finding-list .file-row .finding-row,.file-row .group-all { padding-left:26px }
     .studio-dialog { padding:16px }
     .notebook,.home { margin:18px auto }
     .projects { padding:14px }

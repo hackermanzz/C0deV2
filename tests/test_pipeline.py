@@ -158,6 +158,8 @@ class WorkerPipelineTests(unittest.TestCase):
             self.assertEqual((manifest["packages"], len(manifest["sources"])), (folders, left), name)
             notes = json.loads((project / ".findings.json").read_text(encoding="utf-8"))["limitations"]
             self.assertEqual("The Composer packages in source/app/vendor/ were not analysed." in notes, name == "app")
+            notices = json.loads((project / ".findings.json").read_text(encoding="utf-8"))["notices"]
+            self.assertEqual(len(notices), 1 if name == "app" else 0)
 
     def test_php5_only_file_is_left_out_and_reported(self):
         archive = self.make_zip("legacy", {
@@ -177,6 +179,8 @@ class WorkerPipelineTests(unittest.TestCase):
         findings = json.loads((project / ".findings.json").read_text(encoding="utf-8"))
         self.assertTrue(any("1 PHP file(s) could not be compiled" in note and "source/plugin/vendor/old.php" in note
                             and str(project) not in note for note in findings["limitations"]))
+        self.assertEqual(len(findings["notices"]), 1)
+        self.assertIn("could not be compiled", findings["notices"][0])
 
     def test_all_files_failing_to_compile_still_raises(self):
         archive = self.make_zip("allbad", {"a/one.php": "<?php $s{0};", "a/two.php": "<?php function x( {"})

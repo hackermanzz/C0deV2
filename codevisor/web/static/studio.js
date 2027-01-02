@@ -130,6 +130,43 @@ function watchValidators(done) {
 
 if (!document.querySelector(".work")) watchValidators(() => location.reload());
 
+// The files that are open in Source: {path, url, state}. They stay in this browser tab, for this revision.
+const revisionPath = location.pathname.split("/").slice(0, 3).join("/");
+const sourceTabsKey = "source-tabs:" + revisionPath;
+let sourceTabs = {open: [], current: null};
+try {
+    const saved = JSON.parse(sessionStorage.getItem(sourceTabsKey));
+    if (Array.isArray(saved?.open)) sourceTabs = saved;
+} catch { /* Storage disabled. */ }
+
+function storeSourceTabs() {
+    try { sessionStorage.setItem(sourceTabsKey, JSON.stringify(sourceTabs)); } catch { /* Tabs stay on this page only. */ }
+}
+
+function sourceTab(path) {
+    return sourceTabs.open.find(tab => tab.path === path);
+}
+
+// "Source" goes back to the last open file, unless its link already has a selection.
+function linkSource() {
+    const link = document.querySelector('.studio-bar .tabs > a[href*="view=source"]');
+    const tab = sourceTab(sourceTabs.current);
+    if (!link || !tab) return null;
+    const query = new URL(link.href).searchParams;
+    if (["scope", "input", "variable", "control"].some(key => query.has(key))) return null;
+    link.href = tab.url;
+    link.dataset.tab = tab.path;
+    return link;
+}
+
+// Notes and the script editor load Source as a new page, which restores the state that is saved here.
+if (!document.querySelector(".work")) {
+    linkSource()?.addEventListener("click", () => {
+        const {url, state} = sourceTab(sourceTabs.current);
+        try { sessionStorage.setItem("studio:" + revisionPath, JSON.stringify({...state, url})); } catch { /* Storage disabled. */ }
+    });
+}
+
 if (document.querySelector(".work")) {
     const storageKey = "studio:" + location.pathname;
     const drafts = new Map();
@@ -139,8 +176,14 @@ if (document.querySelector(".work")) {
     let wrap = matchMedia("(max-width: 760px)").matches;
     let hiddenPanels;
 
+    // Groups and closed sections of the findings list. A new copy of the list keeps the ones that were open.
+    function openGroups() {
+        return Array.from(document.querySelectorAll(".findings details[data-keep][open]"), item => item.dataset.keep);
+    }
+
     function panelState() {
         return {
+            groups: openGroups(),
             tree: hiddenPanels?.tree ?? document.querySelector(".tree").scrollTop,
             inspector: hiddenPanels?.inspector ?? document.querySelector(".inspector").scrollTop,
             inputs: document.querySelector(".locations").open,
@@ -149,11 +192,90 @@ if (document.querySelector(".work")) {
         };
     }
 
+    function viewState() {
+        return {...panelState(), code: document.querySelector(".code")?.scrollTop,
+            selection: document.querySelector("#trace-variable")?.dataset.selection,
+            main: document.querySelector(".main-view").scrollTop, wide: !!hiddenPanels};
+    }
+
+    // After Back or Forward, location is already the next page. Thus the path comes from the page that is shown.
+    function saveSourceTab() {
+        const tab = sourceTab(document.querySelector(".source-tabs")?.dataset.path);
+        if (!tab) return;
+        tab.state = viewState();
+        storeSourceTabs();
+    }
+
+    function showSourceTabs() {
+        const strip = document.querySelector(".source-tabs");
+        const path = strip?.dataset.path;
+        if (path) {
+            let tab = sourceTab(path);
+            if (!tab) {
+                tab = {path};
+                const current = sourceTabs.open.findIndex(item => item.path === sourceTabs.current);
+                sourceTabs.open.splice(current < 0 ? sourceTabs.open.length : current + 1, 0, tab);
+            }
+            tab.url = location.href;
+            sourceTabs.current = path;
+            storeSourceTabs();
+        }
+        linkSource();
+        if (!strip) return;
+        const names = sourceTabs.open.map(tab => tab.path.split("/").pop());
+        strip.replaceChildren(...sourceTabs.open.map((tab, i) => {
+            const item = document.createElement("div");
+            item.className = "source-tab";
+            const link = document.createElement("a");
+            link.href = tab.url;
+            link.title = link.dataset.tab = tab.path;
+            link.textContent = names[i];
+            if (names.indexOf(names[i]) !== names.lastIndexOf(names[i])) {
+                const folder = document.createElement("small");
+                folder.textContent = tab.path.split("/").slice(0, -1).join("/") || "/";
+                link.append(folder);
+            }
+            if (tab.path === path) link.setAttribute("aria-current", "page");
+            item.append(link);
+            if (names.length > 1) {
+                const close = document.createElement("button");
+                close.type = "button";
+                close.dataset.closeTab = tab.path;
+                close.setAttribute("aria-label", "Close " + tab.path);
+                close.textContent = "×";
+                item.append(close);
+            }
+            return item;
+        }));
+        const shown = strip.querySelector("[aria-current]")?.parentElement;
+        if (shown) strip.scrollLeft = shown.offsetLeft - (strip.clientWidth - shown.offsetWidth) / 2;
+    }
+
+    function removeSourceTab(path) {
+        const index = sourceTabs.open.findIndex(tab => tab.path === path);
+        if (index < 0) return;
+        sourceTabs.open.splice(index, 1);
+        if (sourceTabs.current === path) {
+            sourceTabs.current = (sourceTabs.open[index] || sourceTabs.open[index - 1])?.path ?? null;
+        }
+        storeSourceTabs();
+    }
+
+    function openSourceTab(path) {
+        const tab = sourceTab(path);
+        if (tab) navigate(tab.url, null, null, {tab});
+    }
+
+    function closeSourceTab(path) {
+        const shown = document.querySelector(".source-tabs").dataset.path === path;
+        removeSourceTab(path);
+        if (shown) openSourceTab(sourceTabs.current);
+        else showSourceTabs();
+    }
+
     function remember() {
         const state = panelState();
-        history.replaceState({...state, code: document.querySelector(".code")?.scrollTop,
-            selection: document.querySelector("#trace-variable")?.dataset.selection,
-            main: document.querySelector(".main-view").scrollTop, wide: !!hiddenPanels}, "");
+        history.replaceState(viewState(), "");
         try { sessionStorage.setItem(storageKey, JSON.stringify({...history.state, url: location.href})); } catch { /* Storage disabled. */ }
         return state;
     }
@@ -229,8 +351,12 @@ if (document.querySelector(".work")) {
     });
 
     function restore(state, target) {
+        for (const item of document.querySelectorAll(".findings details[data-keep]")) {
+            if (state.groups?.includes(item.dataset.keep)) item.open = true;
+        }
         hiddenPanels = null;
         setTree(treeOpen(), false);
+        showSourceTabs();  // before the scroll positions, because the tabs change the height of the code
         const tree = document.querySelector(".tree");
         for (const [group, open] of [[".locations", state.inputs], [".scopes", state.scopes]]) {
             if (open !== undefined) tree.querySelector(group).open = open;
@@ -364,6 +490,9 @@ if (document.querySelector(".work")) {
         const detail = document.querySelector("#finding-detail");
         const current = document.querySelector('#finding-list .finding-row[aria-current]') ||
             document.querySelector('.finding-row[aria-current]');
+        // A click on a file row replaces the page, so give the keyboard focus back to that row.
+        const file = document.getElementById(location.hash.slice(1));
+        if (!detail && file?.matches(".file-link")) file.focus({preventScroll: true});
         if (!detail && state.lastFinding) {
             const prior = Array.from(document.querySelectorAll("#finding-list .finding-row"))
                 .find(row => row.dataset.finding === state.lastFinding);
@@ -385,6 +514,7 @@ if (document.querySelector(".work")) {
     function refreshFindings(fresh) {
         const main = document.querySelector(".main-view");
         const offset = main.scrollTop;
+        const groups = openGroups();
         // Background jobs must not replace the owner's forms while they type, and #site-settings is such a form.
         // For #site-issues, replace only the content, so that an open sidebar stays open.
         for (const selector of ["#site-issues .site-fields", "section.findings", "#finding-detail .finding-meta", "#finding-detail .finding-toolbar",
@@ -393,6 +523,9 @@ if (document.querySelector(".work")) {
             const next = fresh.querySelector(selector);
             const current = document.querySelector(selector);
             if (next && current) current.replaceWith(next);
+        }
+        for (const item of document.querySelectorAll(".findings details[data-keep]")) {
+            item.open = groups.includes(item.dataset.keep);
         }
         main.scrollTop = offset;
         markViewed();
@@ -415,22 +548,32 @@ if (document.querySelector(".work")) {
             const next = doc.querySelector(".work");
             if (!next) throw new Error();
             if (controller.signal.aborted) return;
-            const state = backState ?? remember();
-            if (!backState && hiddenPanels && next.querySelector("#wide")) state.wide = true;
-            if (!backState) {
+            saveSourceTab();
+            const left = backState ?? remember();
+            const state = options.tab ? {...options.tab.state} : left;
+            if (!backState && next.querySelector("#wide")) state.wide = !!hiddenPanels;
+            if (!backState && !options.tab) {
                 // Same-view list moves keep their place; a new view starts at the top or at its selection.
                 state.main = options.keep && !options.toList ? document.querySelector(".main-view").scrollTop : undefined;
                 state.toList = !!options.toList;
                 state.follow = !!options.keep;
                 state.lastFinding = document.querySelector("#finding-detail")?.dataset.finding;
                 if (options.keep && viewOf(url) === "findings") state.inspector = 0;
+                // A search or another page of the lists must not move the file that the reader has open.
+                const path = work.querySelector(".source-tabs")?.dataset.path;
+                if (options.lists && path && next.querySelector(".source-tabs")?.dataset.path === path) {
+                    ({code: state.code, selection: state.selection} = viewState());
+                }
             }
             if (!backState) history.pushState(state, "", url);
             saveDraft();
             work.replaceWith(next);
             restore(state, target);
+            if (options.tab) document.querySelector(".source-tab [aria-current]")?.focus({preventScroll: true});
         } catch {
-            if (!controller.signal.aborted) location.assign(url);
+            if (controller.signal.aborted) return;
+            if (options.tab) removeSourceTab(options.tab.path);  // a new scan can remove the finding of a saved link
+            location.assign(url);
         }
     }
 
@@ -459,6 +602,11 @@ if (document.querySelector(".work")) {
             setWrap(!wrap);
             return;
         }
+        const closer = event.target.closest("[data-close-tab]");
+        if (closer) {
+            closeSourceTab(closer.dataset.closeTab);
+            return;
+        }
         const row = event.target.closest(".finding-row[data-finding]");
         if (row && !event.target.closest("a, button, input, select, summary") && getSelection().isCollapsed &&
             !event.button && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
@@ -482,10 +630,15 @@ if (document.querySelector(".work")) {
             event.altKey || event.shiftKey || link.target || link.origin !== location.origin ||
             link.pathname !== location.pathname) return;
         event.preventDefault();
+        if (link.dataset.tab) {
+            if (!link.closest(".source-tab") || !link.hasAttribute("aria-current")) openSourceTab(link.dataset.tab);
+            return;
+        }
         const view = viewOf(link.href);
         navigate(link.href, null, link.closest(".tree") && link.href, {
             keep: KEEP_PLACE.has(view) && view === document.querySelector(".work").dataset.mode,
-            toList: !!link.closest(".pager")
+            toList: !!link.closest(".pager, .group-all"),
+            lists: !!link.closest(".tree") && !link.matches(".tree-row")
         });
     });
 
@@ -499,9 +652,9 @@ if (document.querySelector(".work")) {
         if (detail && ["j", "k", "s", "o", "Escape"].includes(event.key)) {
             link = detail.querySelector('[data-key="' + event.key + '"]');
         } else if (!detail && event.key === "j") {
-            link = document.querySelector("#finding-list .finding-title");
+            link = document.querySelector('#finding-list [data-list-key="j"]');
         } else if (!detail && event.key === "k") {
-            link = Array.from(document.querySelectorAll("#finding-list .finding-title")).pop();
+            link = document.querySelector('#finding-list [data-list-key="k"]');
         }
         if (!link) return;
         event.preventDefault();
@@ -522,10 +675,10 @@ if (document.querySelector(".work")) {
         const url = new URL(event.target.action);
         url.search = new URLSearchParams(new FormData(event.target));
         url.hash = "";
-        navigate(url);
+        navigate(url, null, null, {lists: event.target.matches(".search")});
     });
     window.addEventListener("popstate", event => navigate(location.href, event.state || {}));
-    window.addEventListener("pagehide", remember);
+    window.addEventListener("pagehide", () => { saveSourceTab(); remember(); });
 
     let triageTimer;
     function watchTriage() {

@@ -83,6 +83,7 @@ The table below contains the categories, file paths and purpose to all files wit
 | Studio | `codevisor/web/templates/studio_finding_poc.html` | "Proof of concept" part of the finding panel: download, values form, Run in sandbox, Reset, last run |
 | Studio | `codevisor/web/templates/studio_poc_editor.html`, `codevisor/web/static/poc_editor.js` | Live editor of a PoC or an own test: script with line numbers and colours, Run, Save, Reset, Download, output |
 | Studio | `codevisor/web/static/script_window.js` | Floating window with the script editor over the other Studio pages of a project: move, resize, hide, F2 to change the focus |
+| Studio | `codevisor/web/static/studio.js` | Navigation in a project without a page load: scroll positions, tabs for the open files in Source, finding panel, status of background jobs |
 | Studio | `codevisor/web/static/request_list.js` | Request list of the script editor: parameters, answer, Send again, Copy as Python |
 | Studio | `codevisor/web/templates/studio_site.html` | Project panel above the findings: Start sandbox, Open site, Query log, End, and the buttons that open the two side sheets; the Issues button has a count |
 | Studio | `codevisor/web/templates/studio_own_tests.html` | "My tests" panel below the project panel: list of own tests and the form for a new one |
@@ -102,7 +103,8 @@ The table below contains the categories, file paths and purpose to all files wit
 | Docs | `docs/taint-checks-lost-findings.md` | Reason for each finding that taint engine version 5 removed on the sample plugins |
 | Docs | `docs/prompts/taint-gaps.md` | Plan for the known gaps of the taint engine: milestones A (done), B (built, live review open) and C (built) |
 | Docs | `docs/prompts/standalone-sandbox.md` | Plan for dynamic tests of standalone PHP applications: milestones A to D and part E0 (built), part E1 (not built) with test requirements |
-| Docs | `docs/prompts/findings-and-storage.md` | Plan and session prompt: grouped findings and names (A), one copy for each ZIP and second model passes (B), compressed project files (C), decisions between versions (D). Not built |
+| Docs | `docs/prompts/findings-and-storage.md` | Plan and session prompt: grouped findings and names (A), one copy for each ZIP and second model passes (B), compressed project files (C), decisions between versions (D). A is built |
+| Docs | `docs/prompts/version-tracking.md` | Plan: compare versions of a program, keep decisions, retest, delete old versions, download new releases, AI checks off by default. Not built |
 | Docs | `docs/CLASSIC_INTERFACE.md`, `docs/images/` | Illustrated guide to the classic interface |
 | Samples | `samples/php/` | Historical PHP samples (`examples/`, `test-files/`) |
 | Samples | `samples/wordpress-plugins/` | Public plugin archives with `PROVENANCE.md` |

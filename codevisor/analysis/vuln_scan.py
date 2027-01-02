@@ -16,6 +16,7 @@ from codevisor.analysis.page_conditions import php8_open_checks
 from codevisor.analysis.sql_statements import statement_reader
 from codevisor.analysis.stored_values import Database
 from codevisor.analysis.taint_engine import scan_project
+from codevisor.analysis.vuln_rules import CLASS_INFO, LIMITATIONS, STORED_LIMITATIONS
 
 # PHP code that can do something for a request. A large file with none of it holds data, for example a font table.
 ACTIVE_CODE = re.compile(rb"\$_|\b(?:function|fn|echo|print|include|require|eval|class)\b|<\?=", re.I)
@@ -27,8 +28,12 @@ SEVERITIES = ("high", "medium", "low")
 CONFIDENCES = ("high", "medium", "low")
 EXPOSURES = ("unauthenticated", "authenticated", "possibly_unauthenticated", "possibly_authenticated", "unknown")
 LEVELS = {"high": "error", "medium": "warning", "low": "note"}
-CLASS_LABELS = {"missing_authorization": "Missing authorization", "csrf": "Missing CSRF protection",
+STORED_XSS_RULE = "php.xss.stored"
+STORED_XSS_LABEL = "Stored cross-site scripting"
+CLASS_LABELS = {**{name: info["title"] for name, info in CLASS_INFO.items()},
+                "missing_authorization": "Missing authorization", "csrf": "Missing CSRF protection",
                 "protected_content_exposure": "Protected content exposure"}
+FINDING_TYPES = (*CLASS_LABELS.values(), STORED_XSS_LABEL)
 MAX_DIAGNOSTICS = 300
 
 
@@ -86,9 +91,12 @@ def run_scan(sources, *, max_findings=2000, reviews=None, tables=None):
     report = annotate_findings({"findings": merged}, entries)
     findings = report["findings"]
     truncated = bool(taint.get("truncated"))
+    # Notices describe this scan only. Limitations also hold the general limits of the engines.
+    notices = [*left_out, *(text for text in taint["limitations"] if text not in (*LIMITATIONS, *STORED_LIMITATIONS))]
     if len(findings) > max_findings:
         findings = findings[:max_findings]
         truncated = True
+        notices.append(f"Only the first {max_findings} findings were kept.")
     limitations = list(left_out)
     for text in (*taint["limitations"], *entries["limitations"], *CONTENT_LIMITATIONS):
         if text not in limitations:
@@ -110,6 +118,7 @@ def run_scan(sources, *, max_findings=2000, reviews=None, tables=None):
         "counts": count_findings(findings),
         "diagnostics": [*taint["diagnostics"], *entries["diagnostics"]][:MAX_DIAGNOSTICS],
         "limitations": limitations,
+        "notices": notices,
         "truncated": truncated,
         "elapsed_ms": int((time.monotonic() - started) * 1000),
     }
@@ -151,8 +160,20 @@ def _location(path, span, message=None):
     return location
 
 
-def _rule_text(finding):
+def finding_type(finding):
+    """The displayed vulnerability type. Stored and direct cross-site scripting are different types."""
+    if finding.get("rule") == STORED_XSS_RULE:
+        return STORED_XSS_LABEL
     return CLASS_LABELS.get(finding["class"]) or finding["class"].replace("_", " ").capitalize()
+
+
+def finding_title(finding):
+    """The displayed name: type - description.
+
+    The saved title stays as it is, because owner decisions and saved scripts hash it.
+    """
+    kind = finding_type(finding)
+    return f"{kind} - {finding['title'].removeprefix(kind + ': ')}"
 
 
 def to_sarif(report, *, tool_version, triage=None, confirmation=None):
@@ -164,7 +185,7 @@ def to_sarif(report, *, tool_version, triage=None, confirmation=None):
         indexes[finding["rule"]] = len(rules)
         rules.append({
             "id": finding["rule"],
-            "shortDescription": {"text": f"{_rule_text(finding)} ({finding['cwe']})"},
+            "shortDescription": {"text": f"{finding_type(finding)} ({finding['cwe']})"},
             "defaultConfiguration": {"level": LEVELS[finding["severity"]]},
             "properties": {"tags": [finding["cwe"], finding["class"]]},
         })
@@ -177,7 +198,7 @@ def to_sarif(report, *, tool_version, triage=None, confirmation=None):
             "ruleId": finding["rule"],
             "ruleIndex": indexes[finding["rule"]],
             "level": LEVELS[finding["severity"]],
-            "message": {"text": finding["title"]},
+            "message": {"text": finding_title(finding)},
             "locations": [_location(finding["sink"]["path"], finding["sink"]["span"])],
             "relatedLocations": [{"id": 0, **_location(finding["source"]["path"], finding["source"]["span"],
                                                        f"Source: {finding['source']['label']}")}],

@@ -42,12 +42,15 @@ def verify(browser, base, screenshots, local=False):
         page.set_viewport_size({"width": 320, "height": 740})
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.set_viewport_size({"width": 1376, "height": 850})
-        if page.locator("#finding-list .finding-title").count():
+        if page.locator("#finding-list .file-link").count():
+            if not page.locator("#finding-list .file-link").first.is_visible():  # the only type starts open
+                page.locator("#finding-list summary").first.click()
+            page.locator("#finding-list .file-link").first.click()
             page.locator("#finding-list .finding-title").first.click()
-            expect(page.locator(".detail-sheet")).to_be_visible()
+            expect(page.locator(".detail-sheet:not(.site-sheet)")).to_be_visible()
             capture("drawer")
             page.keyboard.press("Escape")
-            expect(page.locator(".detail-sheet")).to_have_count(0)
+            expect(page.locator(".detail-sheet:not(.site-sheet)")).to_have_count(0)
         open_view("Source")
         expect(page.locator("mark")).to_be_visible()
 
@@ -146,10 +149,10 @@ def verify(browser, base, screenshots, local=False):
         page.get_by_role("link", name="Classic graph").click()
         expect(page.locator("object#svgFrame")).to_be_visible()
         page.goto(base + "/#projects")
-        expect(page.locator(".project")).to_have_count(2)
+        expect(page.locator(".project:has([data-project])")).to_have_count(2)
         page.once("dialog", lambda dialog: dialog.accept())
         page.locator(".project").filter(has_text="Owned").get_by_role("button", name="Delete").click()
-        expect(page.locator(".project")).to_have_count(1)
+        expect(page.locator(".project:has([data-project])")).to_have_count(1)
         assert owner.request.get(f"{base}/studio/{revisions[-1]}").status == 403
         revisions.pop()
         if local:

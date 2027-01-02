@@ -80,6 +80,7 @@
             </nav></details>
         </aside>
         <section class="main-view">
+            {% if mode in ['source','trace'] %}<nav class="source-tabs" aria-label="Open files"{% if mode=='source' and window %} data-path="{{ scope.path }}"{% endif %}></nav>{% endif %}
             {% if mode=='trace' %}
             {% include 'studio_trace.html' %}
             {% elif mode=='security' %}
@@ -175,7 +176,7 @@
             {% if control.wrapper %}<p><a href="{{ url_for(link,scope=control.declaration,**navigation) }}">Open {{ control.wrapper.name }}</a> · returns {{ control.wrapper.inner }}</p>{% endif %}
             <a href="{{ url_for(link,view='security',**context) }}">Security functions</a></div>
             {% elif finding %}
-            <div class="evidence"><strong>{{ finding.title }}</strong><p>{{ finding.severity|upper }}/{{ finding.confidence }} · {{ finding.cwe }} · {{ request.args.get('at','sink') }}</p>
+            <div class="evidence"><strong>{{ finding|finding_title }}</strong><p>{{ finding.severity|upper }}/{{ finding.confidence }} · {{ finding.cwe }} · {{ request.args.get('at','sink') }}</p>
             <a href="{{ url_for(link,view='findings',finding=finding.id,**navigation) }}#finding-detail">Back to finding</a></div>
             {% elif anchor %}
             <a href="{{ url_for('view_graph_source',filename=filename,scope_id=scope.id,kind='call' if call is not none else ('instruction' if instruction is not none else 'declaration'),source_index=call if call is not none else instruction) }}">Exact source {{ icon('arrow') }}</a>

@@ -10,10 +10,11 @@ from zipfile import ZipFile
 
 from lxml import html
 
-from codevisor.analysis.vuln_scan import count_findings
+from codevisor.analysis.vuln_scan import count_findings, finding_title
 from codevisor.pipeline import backend
 from codevisor.web.app import app, page_numbers
 from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME, prepare_explorer
+from tests.http_support import open_files
 
 PLUGIN = """<?php
 add_action('wp_ajax_nopriv_cv_search', 'cv_search');
@@ -119,8 +120,8 @@ class FindingsIntegrationTests(TestCase):
                 item["reachability"]["entries"][0]["assumed"] = True
         report["counts"] = count_findings(report["findings"])
         (folder / FINDINGS_NAME).write_text(json.dumps(report))
-        page = self.page("/studio/wp?view=findings&exposure=possibly_unauthenticated")
-        (row,) = page.xpath("//*[@id='finding-list']/article")
+        page = open_files(self.page, "/studio/wp?view=findings&exposure=possibly_unauthenticated")
+        (row,) = page.xpath("//*[@id='finding-list']//article")
         self.assertEqual(row.get("data-finding"), finding["id"])
         self.assertEqual(row.xpath(".//small[@class='row-path']/span[contains(@class,'chip')]/text()"),
                          ["possibly unauthenticated"])
@@ -138,28 +139,207 @@ class FindingsIntegrationTests(TestCase):
         self.assertIn("sqli", page.xpath("string(//ul[@aria-label='Class'])"))
         total = len(self.report(folder)["findings"])
         self.assertEqual(page.xpath("string(//header[@class='findings-head']/h2/span[@class='count'])"), str(total))
-        self.assertEqual(len(page.xpath("//*[@id='finding-list']/article")), min(total, 24))
-        sqli = self.page(base + "?view=findings&class=sqli&severity=high&exposure=unauthenticated")
-        self.assertEqual(len(sqli.xpath("//*[@id='finding-list']/article")), 1)
+        rows = lambda query: open_files(self.page, base + "?view=findings" + query).xpath("//*[@id='finding-list']//article")
+        self.assertEqual(len(rows("")), total)
+        self.assertEqual(len(rows("&class=sqli&severity=high&exposure=unauthenticated")), 1)
         none = self.page(base + "?view=findings&severity=low&class=sqli")
         self.assertIn("No findings match", none.text_content())
-        self.assertEqual(len(self.page(base + "?view=findings&confidence=high").xpath("//*[@id='finding-list']/article")),
+        self.assertEqual(len(rows("&confidence=high")),
                          sum(item["confidence"] == "high" for item in self.report(folder)["findings"]))
         for query in ("class=bogus", "severity=critical", "confidence=x", "exposure=public",
                       "finding=missing", "finding=../x", "finding=" + self.sqli(folder)["id"] + "&at=s99",
                       "finding=" + self.sqli(folder)["id"] + "&at=elsewhere"):
             with self.subTest(query=query):
                 self.assertEqual(self.client.get(base + "?view=findings&" + query).status_code, 404)
-        self.assertEqual(self.page(base + "?view=findings&page=1&findings=2").xpath("//*[@id='finding-list']/article"), [])
+        beyond = self.page(base + "?view=findings&page=1&findings=2")
+        self.assertEqual(beyond.xpath("//*[@id='finding-list']//details | //*[@id='finding-list']//article"), [])
+
+    @staticmethod
+    def copy(model, index, path, **changes):
+        """A copy of a saved finding with its own sink."""
+        sink = {**model["sink"], "path": path, "span": {**model["sink"]["span"], "start_byte": index}}
+        return {**model, "id": f"F{index:016x}", "sink": sink, **changes}
+
+    def save_findings(self, folder, findings, verdicts=()):
+        """Replace the saved report. ``verdicts`` maps finding numbers to AI results."""
+        report = {**self.report(folder), "findings": findings, "counts": count_findings(findings)}
+        for path in {item["sink"]["path"] for item in findings}:
+            (folder / path).parent.mkdir(exist_ok=True)
+            (folder / path).write_bytes((folder / "source/plugin.php").read_bytes())
+            report["sources"][path] = report["sources"]["source/plugin.php"]
+        (folder / FINDINGS_NAME).write_text(json.dumps(report))
+        records = {f"F{index:016x}": {"state": "done", "model": "m", "verdict": {
+            "verdict": verdict, "confidence": "high", "summary": "s", "check_first": "", "fp_cause": None}}
+            for index, verdict in dict(verdicts).items()}
+        (folder / ".findings-triage.json").write_text(json.dumps({"schema": 1, "job": {}, "findings": records}))
+
+    @staticmethod
+    def words(element):
+        return " ".join(element.text_content().split())
+
+    def types(self, page, section="finding-list"):
+        """Text of each type row -> texts of its file rows."""
+        return {self.words(item.xpath("summary/span")[0]): [self.words(name) for name in item.xpath(
+            "div[@class='file-row']/a[@class='file-link']/span")]
+            for item in page.xpath(f"//*[@id='{section}']/details[@class='group-row']")}
+
+    def test_list_opens_from_type_to_files_to_findings(self):
+        folder = self.publish()
+        model = self.sqli(folder)
+        xss = {"class": "xss", "rule": "php.xss", "title": "Cross-site scripting: $_GET['a'] reaches echo",
+               "severity": "medium"}
+        stored = {**xss, "rule": "php.xss.stored", "title": "Stored cross-site scripting: $_POST['a'] saved in t.a reaches echo"}
+        findings = [
+            *(self.copy(model, n, "source/in/a.php", priority=50 + n) for n in range(25)),
+            *(self.copy(model, n, "source/b.php", **xss) for n in range(25, 28)),
+            *(self.copy(model, n, "source/b.php", **stored) for n in range(28, 30)),
+            self.copy(model, 30, "source/c.php")]
+        self.save_findings(folder, findings)
+        page = self.page("/studio/wp?view=findings")
+        self.assertEqual(self.types(page), {
+            "SQL injection 26 findings in 2 files": ["c.php 1 finding \u00b7 source", "a.php 25 findings \u00b7 source/in"],
+            "Cross-site scripting 3 findings in 1 file": ["b.php 3 findings \u00b7 source"],
+            "Stored cross-site scripting 2 findings in 1 file": ["b.php 2 findings \u00b7 source"]})
+        self.assertEqual(self.words(page.xpath("//span[@class='pager-range']")[0]), "3 types, 4 files, 31 findings")
+        # All rows start closed, and a closed file has no findings in the page.
+        self.assertFalse(page.xpath("//*[@id='finding-list']//details[@open] | //*[@id='finding-list']//article"))
+        self.assertIn("26 not reviewed by AI", self.words(page.xpath("//summary[contains(.,'SQL injection')]")[0]))
+
+        row = page.xpath("//a[@class='file-link'][@title='source/in/a.php']")[0]
+        self.assertIn("25 sinks", self.words(row))
+        self.assertTrue(row.get("href").endswith("#" + row.get("id")))
+        opened = self.page(row.get("href"))
+        (kind,) = opened.xpath("//*[@id='finding-list']/details[@open]")
+        self.assertIn("SQL injection", kind.xpath("string(summary)"))
+        self.assertEqual(len(kind.xpath(".//article")), 20)
+        # A second file opens beside the first. A click on an open row closes only that row.
+        both = self.page(opened.xpath("//a[@class='file-link'][@title='source/c.php']/@href")[0])
+        self.assertEqual(len(both.xpath("//*[@id='finding-list']//article")), 21)
+        one = self.page(both.xpath("//a[@class='file-link'][@title='source/in/a.php']/@href")[0])
+        self.assertEqual(one.xpath("//*[@id='finding-list']//article/@data-finding"), [f"F{30:016x}"])
+        every = open_files(self.page, "/studio/wp?view=findings")
+        self.assertEqual(every.xpath("count(//*[@id='finding-list']//article)"), 26)
+
+        everything = opened.xpath("//a[@class='group-all']")[0]
+        self.assertEqual(everything.text, "Show all 25 findings")
+        query = parse_qs(urlsplit(everything.get("href")).query, keep_blank_values=True)
+        self.assertEqual({key: value for key, value in query.items() if key != "open"},
+                         {"view": ["findings"], "type": ["SQL injection"], "file": ["source/in/a.php"]})
+        files = self.page(everything.get("href"))
+        self.assertEqual(len(files.xpath("//*[@id='finding-list']/article")), 24)
+        self.assertEqual(self.words(files.xpath("//span[@class='pager-range']")[0]), "1\u201324 of 25 findings")
+        second = self.page(files.xpath("//a[@aria-label='Page 2']/@href")[0])
+        self.assertEqual(len(second.xpath("//*[@id='finding-list']/article")), 1)
+
+        base = "/studio/wp?view=findings"
+        self.assertEqual(len(self.page(base + "&type=Cross-site+scripting&file=source/b.php").xpath(
+            "//*[@id='finding-list']/article")), 3)
+        for query in ("&file=source/missing.php", "&file=../a.php", "&type=bogus"):
+            self.assertEqual(self.client.get(base + query).status_code, 404, query)
+        self.assertFalse(self.page(base + "&open=f0000000000&open=<b>").xpath("//*[@id='finding-list']//article"))
+
+    def test_type_with_many_files_has_pages(self):
+        folder = self.publish()
+        model = self.sqli(folder)
+        other = {"class": "xss", "rule": "php.xss", "title": "Cross-site scripting: $_GET['a'] reaches echo"}
+        self.save_findings(folder, [*(self.copy(model, n, f"source/p{n}.php", priority=99 - n) for n in range(30)),
+                                    self.copy(model, 40, "source/p1.php", priority=5, **other)])
+        page = self.page("/studio/wp?view=findings")
+        kind = page.xpath("//*[@id='finding-list']/details")[0]
+        self.assertEqual(len(kind.xpath("div[@class='file-row']")), 24)
+        everything = kind.xpath("a[@class='group-all']")[0]
+        self.assertEqual(everything.text, "Show all 30 files")
+        files = self.page(everything.get("href"))
+        self.assertEqual(len(files.xpath("//*[@id='finding-list']/div[@class='file-row']")), 24)
+        self.assertEqual(self.words(files.xpath("//span[@class='pager-range']")[0]), "Files 1\u201324 of 30 (30 findings)")
+        second = self.page(files.xpath("//a[@aria-label='Page 2']/@href")[0])
+        self.assertEqual(len(second.xpath("//*[@id='finding-list']/div[@class='file-row']")), 6)
+        # A row that opens keeps its page. A selected finding opens its row behind the first 24.
+        opened = self.page(second.xpath("//a[@class='file-link']/@href")[2])
+        self.assertEqual(opened.xpath("//*[@id='finding-list']//article/@data-finding"), [f"F{26:016x}"])
+        chosen = self.page(f"/studio/wp?view=findings&finding=F{29:016x}")
+        self.assertEqual(chosen.xpath("//*[@id='finding-list']//article[@aria-current]/@data-finding"), [f"F{29:016x}"])
+
+    def test_selected_finding_opens_its_file_and_the_keys_cross_files(self):
+        folder = self.publish()
+        model = self.sqli(folder)
+        self.save_findings(folder, [*(self.copy(model, n, "source/a.php", priority=90 - n) for n in range(25)),
+                                    *(self.copy(model, n, "source/b.php", priority=40) for n in range(25, 27))])
+        page = self.page(f"/studio/wp?view=findings&finding=F{24:016x}")
+        self.assertEqual(len(page.xpath("//*[@id='finding-list']//article")), 21)
+        self.assertEqual(page.xpath("//*[@id='finding-list']//article[@aria-current]/@data-finding"), [f"F{24:016x}"])
+        self.assertEqual(page.xpath("string(//*[@class='finding-position'])"), "25 of 27")
+        following = self.page(page.xpath("//a[@data-key='j']/@href")[0])
+        self.assertEqual(following.xpath("//*[@id='finding-detail']/@data-finding"), [f"F{25:016x}"])
+        # The file that was open stays open, also after the detail closes.
+        closed = self.page(following.xpath("//a[@class='finding-x']/@href")[0])
+        self.assertEqual(len(closed.xpath("//a[@class='file-link'][@aria-expanded='true']")), 2)
+        back = self.page(following.xpath("//a[@data-key='k']/@href")[0])
+        self.assertEqual(back.xpath("//*[@id='finding-detail']/@data-finding"), [f"F{24:016x}"])
+        last = self.page(f"/studio/wp?view=findings&finding=F{26:016x}")
+        self.assertFalse(last.xpath("//a[@data-key='j']"))
+        # Without a selected finding, j and k open the first and the last finding, also in closed rows.
+        start = self.page("/studio/wp?view=findings")
+        for key, number in (("j", 0), ("k", 26)):
+            self.assertIn(f"finding=F{number:016x}", start.xpath(f"//a[@data-list-key='{key}']/@href")[0])
+
+    def test_best_ai_result_places_types_and_files(self):
+        folder = self.publish()
+        model = self.sqli(folder)
+        xss = {"class": "xss", "rule": "php.xss", "title": "Cross-site scripting: $_GET['a'] reaches echo"}
+        self.save_findings(folder, [
+            *(self.copy(model, n, "source/a.php", priority=90) for n in range(3)),
+            *(self.copy(model, n, "source/b.php", priority=10, **xss) for n in range(3, 7)),
+            *(self.copy(model, n, "source/c.php", priority=10) for n in range(7, 9))],
+            {0: "needs_human", 4: "likely_true_positive", 5: "likely_false_positive", 6: "likely_false_positive",
+             7: "likely_false_positive", 8: "likely_false_positive"})
+        page = self.page("/studio/wp?view=findings")
+        self.assertEqual(list(self.types(page)), ["Cross-site scripting 2 findings in 1 file", "SQL injection 3 findings in 1 file"])
+        self.assertIn("1 likely real 1 not reviewed by AI", self.words(page.xpath("//*[@id='finding-list']//summary")[0]))
+        # Skipped findings never count in the list, and have rows of their own.
+        self.assertEqual(set(self.types(page, "skip-section")),
+                         {"Cross-site scripting 2 findings in 1 file", "SQL injection 2 findings in 1 file"})
+        self.assertEqual(page.xpath("string(//*[@id='skip-section']/summary/span)"), "4")
+        # The page script restores open rows by this key, so each key is used once.
+        for name in ("//details/@data-keep", "//a[@class='file-link']/@id"):
+            keys = page.xpath(name)
+            self.assertEqual(len(keys), len(set(keys)))
+        chosen = self.page(f"/studio/wp?view=findings&finding=F{7:016x}")
+        self.assertEqual(chosen.xpath("//*[@id='skip-section'][@open]//article[@aria-current]/@data-finding"), [f"F{7:016x}"])
+        self.assertEqual(chosen.xpath("string(//*[@class='finding-position'])"), "Not in this list")
+        only = self.page("/studio/wp?view=findings&ai=skip")
+        self.assertEqual(len(self.types(only)), 2)
+        self.assertFalse(only.xpath("//*[@id='skip-section']"))
+
+    def test_scan_notice_replaces_the_limitations(self):
+        folder = self.publish()
+        report = self.report(folder)
+        self.assertEqual(report["notices"], [])
+        page = self.page("/studio/wp?view=findings")
+        self.assertNotIn("Scan limitations", page.text_content())
+        self.assertNotIn(report["limitations"][0], page.text_content())
+        self.assertFalse(page.xpath("//p[@class='scan-notice']"))
+        self.assertIn("Leads, not proof", page.text_content())
+
+        def notice(**changes):
+            saved = {key: value for key, value in {**report, **changes}.items() if value is not None}
+            (folder / FINDINGS_NAME).write_text(json.dumps(saved))
+            return self.page("/studio/wp?view=findings").xpath("string(//p[@class='scan-notice'])")
+
+        text = notice(notices=["One.", "Two.", "Three.", "Four.", "Five."])
+        self.assertIn("This scan is incomplete: One. Two. Three.", text)
+        self.assertIn("2 more in the JSON report", text)
+        self.assertNotIn("Four.", text)
+        # A report from before the field.
+        self.assertEqual(notice(notices=None), "")
+        self.assertIn("2 source file(s) could not be verified.", notice(notices=None, skipped_files=2))
+        self.assertIn("finding limit", notice(notices=None, truncated=True))
 
     def test_page_numbers_open_any_page_and_keep_the_filters(self):
         folder = self.publish()
-        report = self.report(folder)
         model = self.sqli(folder)
-        report["findings"] = [{**model, "id": f"F{index:016x}"} for index in range(24 * 10 + 1)]
-        report["counts"] = count_findings(report["findings"])
-        (folder / FINDINGS_NAME).write_text(json.dumps(report))
-        base = "/studio/wp?view=findings&class=sqli"
+        self.save_findings(folder, [self.copy(model, index, f"source/page{index}.php") for index in range(24 * 10 + 1)])
+        base = "/studio/wp?view=findings&type=SQL+injection"
 
         page = self.page(base + "&findings=5")
         pagers = page.xpath("//nav[contains(@class,'findings-pager')]")
@@ -168,21 +348,22 @@ class FindingsIntegrationTests(TestCase):
             self.assertEqual(pager.xpath(".//a[starts-with(@aria-label,'Page ')]/text()"),
                              ["1", "2", "3", "4", "5", "6", "7", "11"])
             self.assertEqual(pager.xpath(".//a[@aria-current='page']/text()"), ["5"])
-            self.assertIn("97\u2013120 of 241", pager.text_content())
+            self.assertIn("Files 97\u2013120 of 241 (241 findings)", pager.text_content())
         last = self.page(pagers[0].xpath(".//a[@aria-label='Page 11']/@href")[0])
-        self.assertEqual(len(last.xpath("//*[@id='finding-list']/article")), 1)
-        self.assertIn("sqli", last.xpath("string(//div[@class='filter-status'])"))
+        self.assertEqual(len(last.xpath("//*[@id='finding-list']/div")), 1)
+        self.assertIn("SQL injection", last.xpath("string(//div[@class='filter-status'])"))
         self.assertFalse(last.xpath("//nav[contains(@class,'findings-pager')]//a[@rel='next']"))
 
         # The form sends the filters with the page number.
         form = pagers[0].xpath(".//form")[0]
         self.assertEqual({item.get("name"): item.get("value") for item in form.xpath(".//input")},
-                         {"view": "findings", "class": "sqli", "findings": "5"})
+                         {"view": "findings", "type": "SQL injection", "findings": "5"})
 
         # Opening and closing a finding keeps its page.
-        row = page.xpath("//*[@id='finding-list']/article")[3]
+        page = self.page(page.xpath("//a[@class='file-link']/@href")[3])
+        row = page.xpath("//*[@id='finding-list']//article")[0]
         opened = self.page(row.xpath(".//a[@class='finding-title']/@href")[0])
-        self.assertEqual(opened.xpath("//*[@id='finding-list']/article[@aria-current]/@data-finding"),
+        self.assertEqual(opened.xpath("//*[@id='finding-list']//article[@aria-current]/@data-finding"),
                          [row.get("data-finding")])
         closed = self.page(opened.xpath("//a[@class='finding-x']/@href")[0])
         self.assertEqual(closed.xpath("(//nav[contains(@class,'findings-pager')])[1]//a[@aria-current]/text()"), ["5"])
@@ -205,7 +386,7 @@ class FindingsIntegrationTests(TestCase):
         finding = self.sqli(folder)
         base = "/studio/wp"
         detail = self.page(f"{base}?view=findings&finding={finding['id']}")
-        self.assertIn(finding["title"], detail.xpath("string(//*[@id='finding-detail']/h3)"))
+        self.assertIn(finding_title(finding), detail.xpath("string(//*[@id='finding-detail']/h3)"))
         links = detail.xpath("//*[@id='finding-detail']//a[contains(@href,'view=source')]/@href")
         # The toolbar and the scanner steps can link the same span more than once.
         ats = {parse_qs(urlsplit(url).query)["at"][0] for url in links}
@@ -232,12 +413,12 @@ class FindingsIntegrationTests(TestCase):
         self.assertEqual(len(page.xpath("//aside[@class='inspector']/article[@id='finding-detail']")), 1)
         self.assertEqual(page.xpath("//section[contains(@class,'findings')]//*[@id='finding-detail']"), [])
         self.assertEqual(page.xpath("string(//*[@id='finding-detail']/@data-finding)"), finding["id"])
-        current = page.xpath("//*[@id='finding-list']/article[@aria-current]")
+        current = page.xpath("//*[@id='finding-list']//article[@aria-current]")
         self.assertEqual([row.get("data-finding") for row in current], [finding["id"]])
         # Priority has its own element beside the body, never inside the title link.
         row = current[0]
         self.assertEqual(row.xpath("string(strong[@class='priority'])"), str(finding["priority"]))
-        self.assertEqual(row.xpath("string(div[@class='finding-body']/a[@class='finding-title'])"), finding["title"])
+        self.assertEqual(row.xpath("string(div[@class='finding-body']/a[@class='finding-title'])"), finding_title(finding))
         self.assertIn("of", page.xpath("string(//*[@class='finding-position'])"))
         self.assertEqual(page.xpath("//*[@id='finding-detail']//a[@data-key='Escape']/@href")[0].count("finding="), 0)
         labels = page.xpath("//div[@class='facet']/span[@class='facet-label']/text()")
@@ -251,7 +432,9 @@ class FindingsIntegrationTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.headers["Content-Disposition"].startswith("attachment"))
         self.assertEqual(response.mimetype, "application/json")
-        self.assertEqual(response.get_json(force=True)["findings"], saved["findings"])
+        exported = response.get_json(force=True)
+        self.assertEqual(exported["findings"], [{**item, "title": finding_title(item)} for item in saved["findings"]])
+        self.assertEqual(exported["limitations"], saved["limitations"])
         response = self.client.get(base + "/findings.sarif")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.mimetype, "application/sarif+json")
@@ -321,6 +504,7 @@ class FindingsIntegrationTests(TestCase):
         report = self.report(folder)
         self.assertEqual((report["state"], report["skipped_files"], report["findings"]), ("ready", 1, []))
         self.assertTrue(any("digest" in text for text in report["limitations"]))
+        self.assertEqual(report["notices"], ["1 source file(s) were missing or did not match their saved digest."])
 
     def test_claude_selection_enqueues_triage_after_publication(self):
         from codevisor.web import app as flask_app
@@ -402,7 +586,7 @@ class TriageViewTests(TestCase):
         return html.fromstring(response.data)
 
     def test_check_first_order_groups_and_skip_section(self):
-        page = self.page("/studio/wp?view=findings")
+        page = open_files(self.page, "/studio/wp?view=findings")
         panel = page.xpath("//section[@class='check-first']/article")
         order = [article.xpath(".//a[contains(@href,'finding=')]/@href")[0] for article in panel]
         self.assertEqual(len(panel), 5)
@@ -412,27 +596,25 @@ class TriageViewTests(TestCase):
         self.assertFalse([href for href in order if self.ids[2] in href])
         self.assertIn("check first for likely_true_positive", panel[0].text_content())
         self.assertIn("Not yet reviewed by AI", html.tostring(panel[-1], encoding="unicode"))
-        headings = [h.text_content() for h in page.xpath("//h3[@class='finding-group']")]
-        self.assertEqual(headings[:3], ["Likely real", "Needs your judgement", "Not yet reviewed by AI"])
-        self.assertEqual(len([h for h in headings if "skip" in h]), 0)
+        first = page.xpath("//*[@id='finding-list']//summary")[0].text_content()
+        self.assertIn("likely real", first)
+        self.assertNotIn("skip", first)
         skip = page.xpath("//details[@id='skip-section']")[0]
         self.assertIn("Probably safe to skip (AI)", skip.text_content())
         self.assertIn("Value is sanitized", skip.text_content())
         self.assertIn("summary for likely_false_positive", skip.text_content())
-        self.assertNotIn("open", skip.attrib)
-        main = page.xpath("//*[@id='finding-list']/article//a[contains(@href,'finding=')][1]/@href")
+        closed = self.page("/studio/wp?view=findings").xpath("//details[@id='skip-section']")[0]
+        self.assertNotIn("open", closed.attrib)
+        main = page.xpath("//*[@id='finding-list']//article//a[contains(@href,'finding=')][1]/@href")
         self.assertFalse([href for href in main if self.ids[2] in href])
         self.assertIn("AI assessment, not proof", page.text_content())
 
     def test_ai_filter(self):
         base = "/studio/wp?view=findings&ai="
-        self.assertEqual(len(self.page(base + "real").xpath("//*[@id='finding-list']/article")), 2)
-        self.assertEqual(len(self.page(base + "human").xpath("//*[@id='finding-list']/article")), 1)
-        skip = self.page(base + "skip")
-        self.assertEqual(len(skip.xpath("//*[@id='finding-list']/article")), 1)
-        self.assertFalse(skip.xpath("//details[@id='skip-section']"))
-        untriaged = self.page(base + "untriaged").xpath("//*[@id='finding-list']/article")
-        self.assertEqual(len(untriaged), len(self.ids) - 4)
+        rows = lambda name: open_files(self.page, base + name).xpath("//*[@id='finding-list']//article")
+        self.assertEqual([len(rows(name)) for name in ("real", "human", "skip", "untriaged")],
+                         [2, 1, 1, len(self.ids) - 4])
+        self.assertFalse(self.page(base + "skip").xpath("//details[@id='skip-section']"))
         self.assertEqual(self.client.get(base + "bogus").status_code, 404)
 
     def test_detail_and_evidence_links_open_exact_lines(self):

@@ -1,5 +1,13 @@
 # Engineering status
 
+## 2027-01-01 · Tabs for open files in Source
+
+Each file that the operator opens in Source gets a tab. A tab keeps its scroll position, so a look at another file does not lose the place. A search in the scope list does not move the open file. **Source** on the Findings and Notes pages goes back to the last open file. [Design](ARCHITECTURE.md#open-files-in-source) · [Tests](TESTING.md#tabs-for-open-files)
+
+## 2027-01-01 · Findings in groups, with clear names
+
+The findings list starts with one row for each vulnerability type, for example **Missing authorization**. A type opens to show its files, and a file opens to show its findings. Names have the form `SQL injection - $_POST['id'] reaches $mysqli->query`. The long list of scan limitations is gone from the page; a short notice appears only if a scan left something out. Tickets CAD has 9 rows instead of 36 pages. See the [results](TESTING.md#grouped-findings).
+
 ## 2027-01-01 · Script editor in a floating window
 
 **Open in window** is in the list of **My tests**, in the panel of each finding and in the script editor. It opens the editor in a window over the other Studio pages, so the source and the script are visible together. The operator moves, resizes or hides the window, and F2 changes the focus between the script and the page. The window does not show on the input map and **Explore** pages. It opens again on the next Studio page. [Design](ARCHITECTURE.md#downloadable-proof-of-concept) · [Tests](TESTING.md#floating-script-window)

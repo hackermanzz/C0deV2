@@ -13,6 +13,35 @@ docker run --rm --network none -e PYTHONPATH=/app codevisor:local python tests/b
 
 The full suite requires the Flask dependencies, Graphviz, PHP CLI and VLD. The pipeline tests use unittest skips when PHP/VLD is unavailable. Check the skip count before reporting a pass. Archive and VLD wrapper tests use only Python's standard library and can run individually on the host.
 
+## Tabs for open files
+
+2027-01-01. Windows 11 with Docker Desktop, Chrome 159, Playwright 1.66.0. A disposable container of `Dockerfile` ran on port 16969.
+
+| Check | Result |
+|---|---|
+| Full suite | 1,949 tests, 0 failures |
+| `browser_source_tabs.py` | Passed: position of each file, search, Back, Findings, Notes, reload, full width, closing, files with the same name, a saved link that no longer works, 375 pixels |
+| `browser_reader.py`, `browser_studio.py` | Passed. Two selectors of `browser_studio.py` were out of date and are corrected |
+
+Not tested: Firefox and Safari.
+
+## Grouped findings
+
+2027-01-01. Windows 11 with Docker Desktop. Milestone A of the [plan](prompts/findings-and-storage.md).
+
+| Check | Result |
+|---|---|
+| Full suite | 1,949 tests, 0 skips. All passed, except `test_only_a_poc_run_may_be_large` in some full runs (`BrokenPipeError`). Under load it fails in about 5 of 100 runs, also on the code before this change. Load all modules of a container before the first test runs, as `unittest` does. If a runner imports `test_confirm_standalone` later, 3 of its tests can fail. |
+| Tickets CAD | 854 findings. The list has 9 type rows instead of 36 pages. The types have 156 file rows |
+| 18 saved projects | At most 9 types in a project, and at most 91 files in a type |
+| Page time of Tickets CAD, median of 10 | First page 98 ms. Before the change, two runs gave 97 and 100 ms |
+| Browser, Tickets CAD (old report) | Open and close of types and files, `j`, `k`, Escape and keyboard focus. The scroll position and the open rows stay |
+| Browser, 375 pixels | No sideways scroll |
+
+An earlier layout of the same day had one row for each type and file. Its check on Ultimate Member 2.14.3, with test data as AI results, showed that a simulated refresh keeps the open rows. That check was not repeated for the type rows.
+
+Not tested: Firefox and Safari, and a refresh from a live check. An old report does not name the Composer packages and data files that its scan left out. A new scan of the project adds them.
+
 ## Floating script window
 
 2027-01-01. Windows 11 with Docker Desktop.

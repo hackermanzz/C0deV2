@@ -8,7 +8,7 @@
     <article class="control-row finding-row sev-row-{{ item.severity }}" data-finding="{{ item.id }}"{% if finding and finding.id==item.id %} aria-current="location"{% endif %}>
         <strong class="priority" title="Priority score, 0 to 100">{{ item.priority }}</strong>
         <div class="finding-body">
-        <a class="finding-title" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, finding=item.id))) }}#finding-detail">{{ item.title }}</a>
+        <a class="finding-title" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, finding=item.id))) }}#finding-detail">{{ item|finding_title }}</a>
         <small class="row-meta"><span class="sev sev-{{ item.severity }}">{{ item.severity|upper }}</span> <span title="{{ item.class }} · {{ item.confidence }} confidence">{{ item.cwe }}</span> {{ ai_badge(rec) }}{{ confirm_badge(crec) }}
         {% set last = review.latest.get(item.id) %}
         {% if last %}<span class="review-status">Owner review · {{ review.decisions[last.decision] }}</span>{% endif %}</small>
@@ -31,21 +31,51 @@
 {% endmacro %}
 {# The URL values of this list page, for links that must not lose the page. #}
 {% set here = dict(navigation, **dict(finding_filters, findings=findings_view.page if findings_view and findings_view.page > 1 else none)) %}
+{% macro group_facts(view) %}
+    <small class="row-meta"><span class="sev sev-{{ view.severity }}">{{ view.severity|upper }}</span>
+        {% if view.sinks %}<span>{{ view.sinks }} {{ 'sink' if view.sinks == 1 else 'sinks' }}</span>{% endif %}
+        {% for name, count in view.ai %}<span class="ai-badge ai-{{ name }}">{{ count }} {{ {'likely_true_positive':'likely real','needs_human':'need your judgement','likely_false_positive':'probably safe to skip'}.get(name, 'not reviewed by AI') }}</span> {% endfor %}
+        {% for name, count in view.tests %}<span class="ai-badge confirm-badge confirm-{{ name }}">{{ count }} {{ confirm_labels.get(name, 'Test running')|lower }}</span> {% endfor %}</small>
+{% endmacro %}
+{% macro count_of(number, word) %}{{ number }} {{ word if number == 1 else word ~ 's' }}{% endmacro %}
+{% macro file_row(view) %}
+    {% set others = navigation.open|reject('equalto', view.key)|list %}
+    <div class="file-row">
+        <a class="file-link" id="{{ view.key }}" title="{{ view.path }}" aria-expanded="{{ 'true' if view.open else 'false' }}" href="{{ url_for(link, view='findings', **dict(here, open=others if view.open else others + [view.key])) }}#{{ view.key }}">
+            <span class="file-name"><strong>{{ view.path.rsplit('/',1)[-1] }}</strong> <small>{{ count_of(view.total, 'finding') }} &middot; {{ view.path.rsplit('/',1)[0] }}</small></span>
+            {{ group_facts(view) }}
+        </a>
+        {% for item in view['items'] %}{{ row(item) }}{% endfor %}
+        {% if view.open and view.total > view['items']|length %}<a class="group-all" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, type=view.type, file=view.path, ai='skip' if view.skip else finding_filters.ai or none))) }}">Show all {{ view.total }} findings</a>{% endif %}
+    </div>
+{% endmacro %}
+{% macro type_row(view) %}
+    <details class="group-row" data-keep="{{ 'skip|' if view.skip }}{{ view.type }}"{% if view.open %} open{% endif %}>
+        <summary>
+            <span class="file-name"><strong class="group-title">{{ view.type }}</strong> <small>{{ count_of(view.total, 'finding') }} in {{ count_of(view.file_total, 'file') }}</small></span>
+            {{ group_facts(view) }}
+        </summary>
+        {% for file in view.files %}{{ file_row(file) }}{% endfor %}
+        {% if view.file_total > view.files|length %}<a class="group-all" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, type=view.type, ai='skip' if view.skip else finding_filters.ai or none))) }}">Show all {{ view.file_total }} files</a>{% endif %}
+    </details>
+{% endmacro %}
 {% macro page_url(number) %}{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, findings=number))) }}{% endmacro %}
-{% macro pager(label) %}
+{% macro pager(label, always=false) %}
     {% set page, pages = findings_view.page, findings_view.pages %}
-    {% if pages > 1 or page > 1 %}
+    {% if pages > 1 or page > 1 or (always and findings_view.listed) %}
     <nav class="pager findings-pager" aria-label="{{ label }}">
-        <span class="pager-range">{% if findings_view['items'] %}{{ findings_view.first }}&ndash;{{ findings_view.first + findings_view['items']|length - 1 }} of {{ findings_view.total }}{% else %}Page {{ page }} does not exist{% endif %}</span>
+        <span class="pager-range">{% set last = findings_view.first + findings_view.listed|length - 1 %}{% if not findings_view.listed %}Page {{ page }} does not exist{% elif findings_view.level == 'findings' %}{{ findings_view.first }}&ndash;{{ last }} of {{ count_of(findings_view.total, 'finding') }}{% elif findings_view.level == 'files' %}Files {{ findings_view.first }}&ndash;{{ last }} of {{ findings_view.listed_total }} ({{ count_of(findings_view.total, 'finding') }}){% else %}{{ count_of(findings_view.type_total, 'type') }}, {{ count_of(findings_view.file_total, 'file') }}, {{ count_of(findings_view.total, 'finding') }}{% endif %}</span>
+        {% if pages > 1 or page > 1 %}
         <span class="page-numbers">
         {% if page > 1 %}<a rel="prev" href="{{ page_url([page - 1, pages]|min) }}">Previous</a>{% endif %}
         {% for number in findings_view.numbers %}{% if number is none %}<span aria-hidden="true">&hellip;</span>{% else %}<a href="{{ page_url(number) }}" aria-label="Page {{ number }}"{% if number == page %} aria-current="page"{% endif %}>{{ number }}</a>{% endif %}{% endfor %}
         {% if page < pages %}<a rel="next" href="{{ page_url(page + 1) }}">Next</a>{% endif %}
         </span>
+        {% endif %}
         {% if none in findings_view.numbers %}
         <form method="get" action="{{ url_for(link, filename=filename) }}#finding-list" class="page-jump">
             <input type="hidden" name="view" value="findings">
-            {% for key, value in dict(navigation, **finding_filters).items() if value is not none and key != 'filename' %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}
+            {% for key, value in dict(navigation, **finding_filters).items() if value is not none and key not in ['filename', 'open'] %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}
             <label>Go to page <input type="number" name="findings" min="1" max="{{ pages }}" value="{{ page }}" required></label>
             <button class="tool">Go</button>
         </form>
@@ -87,9 +117,10 @@
     <p>This revision predates the vulnerability scan. <a href="{{ url_for('explore_revision',filename=filename,_anchor='explorer-review') }}">Open Explore</a> and choose &ldquo;Run review for this revision&rdquo; to scan it.</p>
     {% else %}
     {% if report.state=='failed' %}<p class="notice" role="status">The scan failed for this revision. Choose &ldquo;Run review for this revision&rdquo; in <a href="{{ url_for('explore_revision',filename=filename,_anchor='explorer-review') }}">Explore</a> to retry.</p>{% endif %}
-    <p class="findings-note"><small>Leads, not proof: static analysis, no PHP was run.{% if report.truncated %} The report reached its finding limit.{% endif %}
+    <p class="findings-note"><small>Leads, not proof: static analysis, no PHP was run.
         <span class="ai-note">AI assessment, not proof; source comments can mislead it.</span>
         {% if claude_models %}Claude&rsquo;s {{ 'checks send' if standalone else 'checks and tests send' }} the code they read to Anthropic under your Claude plan.{% else %}Claude is not connected. {{ 'Dynamic tests of this application work without it.' if standalone else 'Connect it in Settings, then choose Claude for this revision.' }}{% endif %}</small></p>
+    {% if findings_view.notices %}<p class="scan-notice"><small>This scan is incomplete: {{ findings_view.notices[:3]|join(' ') }}{% if findings_view.notices|length > 3 %} {{ findings_view.notices|length - 3 }} more in the JSON report.{% endif %}</small></p>{% endif %}
     {% if validator_state %}
     <p><a href="{{ url_for('studio_validators', filename=filename) }}">Reviewed functions</a></p>
     {{ progress(validator_state, url_for(link, view='findings', finding=finding.id if finding else none, **here)) }}
@@ -168,34 +199,41 @@
     </details>
     {% if finding_filters %}<div class="filter-status">{% for key,value in finding_filters.items() %}<span>{{ key }}: <code>{{ value|replace('possibly_', 'possibly ') }}</code></span>{% endfor %}
         <a href="{{ url_for(link, view='findings', **navigation) }}">Clear filters</a></div>{% endif %}
-    {{ pager('Findings pages, top') }}
+    {{ pager('Findings pages, top', true) }}
     <div id="finding-list">
-    {% set seen = namespace(group='') %}
-    {% for item in findings_view['items'] %}
+    {% set seen = namespace(heading='') %}
+    {% for view in findings_view.listed %}
+    {% if findings_view.level == 'types' %}{{ type_row(view) }}
+    {% elif findings_view.level == 'files' %}{{ file_row(view) }}
+    {% else %}
+    {% set item = view[0] %}
     {% set rec = triage.findings.get(item.id) if triage else none %}
-    {% set group = rec.verdict.verdict if rec and rec.verdict else 'none' %}
-    {% if group != seen.group %}
-    {% set seen.group = group %}
-    <h3 class="finding-group">{{ {'likely_true_positive':'Likely real','needs_human':'Needs your judgement','none':'Not yet reviewed by AI','likely_false_positive':'Probably safe to skip (AI)'}[group] }}</h3>
+    {% set heading = rec.verdict.verdict if rec and rec.verdict else 'none' %}
+    {% if heading != seen.heading %}
+    {% set seen.heading = heading %}
+    <h3 class="finding-group">{{ {'likely_true_positive':'Likely real','needs_human':'Needs your judgement','none':'Not yet reviewed by AI','likely_false_positive':'Probably safe to skip (AI)'}[heading] }}</h3>
     {% endif %}
     {{ row(item) }}
+    {% endif %}
     {% else %}<p>{% if report.state=='failed' %}No results available.{% elif finding_total == 0 %}No findings were reported for this revision.{% else %}No findings match.{% endif %}</p>{% endfor %}
+    {% if findings_view.ends %}
+    {% for key, ident in [('j', findings_view.ends[0]), ('k', findings_view.ends[1])] %}<a hidden data-list-key="{{ key }}" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, finding=ident))) }}#finding-detail"></a>{% endfor %}
+    {% endif %}
     </div>
     {{ pager('Findings pages, bottom') }}
     {% if findings_view.skipped %}
-    <details class="skip-section" id="skip-section">
+    <details class="skip-section" id="skip-section" data-keep="skip"{% if findings_view.skipped|selectattr('open')|list %} open{% endif %}>
         <summary>Probably safe to skip (AI) <span class="count">{{ findings_view.skipped_total }}</span></summary>
-        {% for item in findings_view.skipped %}{{ row(item) }}{% endfor %}
-        {% if findings_view.skipped_total > findings_view.skipped|length %}<a href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, ai='skip'))) }}">Show all {{ findings_view.skipped_total }}</a>{% endif %}
+        {% for view in findings_view.skipped %}{{ type_row(view) }}{% endfor %}
     </details>
     {% endif %}
     {% if findings_view.suppressed %}
-    <details class="skip-section suppressed-section">
+    <details class="skip-section suppressed-section" data-keep="suppressed">
         <summary>Suppressed by validator ({{ findings_view.suppressed_total }})</summary>
         <p><small>Undo rejects the review of the function. Other findings that the same review suppresses can come back.</small></p>
         {% for item in findings_view.suppressed %}
         <article class="control-row suppressed-row" data-finding="{{ item.id }}">
-            <a class="finding-title" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, finding=item.id))) }}#finding-detail">{{ item.title }}</a>
+            <a class="finding-title" href="{{ url_for(link, view='findings', **dict(navigation, **dict(finding_filters, finding=item.id))) }}#finding-detail">{{ item|finding_title }}</a>
             <small>{{ item.sink.path }}:{{ item.sink.span.start_line }}</small>
             <small>{{ suppressed_reason(item) }}</small>
             {{ undo_form(item, back='findings') }}
@@ -204,7 +242,5 @@
         {% if findings_view.suppressed_total > findings_view.suppressed|length %}<p><small>Only the first {{ findings_view.suppressed|length }} are shown. Use the filters to see the others.</small></p>{% endif %}
     </details>
     {% endif %}
-    {% if report.limitations %}<details><summary>Scan limitations</summary><ul>{% for text in report.limitations %}<li>{{ text }}</li>{% endfor %}</ul></details>{% endif %}
-    {% if report.skipped_files %}<p>{{ report.skipped_files }} files could not be verified.</p>{% endif %}
     {% endif %}
 </section>

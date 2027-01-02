@@ -25,6 +25,8 @@ async function check(browser) {
     await page.getByRole("button", {name: "Settings"}).click();
     await page.locator("#palette").selectOption("slate");
     await page.locator("#settings [data-close]").click();
+    if (!await page.locator("#finding-list .file-link").first().isVisible()) await page.locator("#finding-list summary").first().click();
+    await page.locator("#finding-list .file-link").first().click();
     await page.locator("#finding-list .finding-title").first().click();
     const panel = page.locator("#finding-evidence");
     const form = panel.locator("form");

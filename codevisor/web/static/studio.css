@@ -119,6 +119,15 @@ small { display:block; color:var(--muted); line-height:1.55; font-size:13px }
 .tabs { padding:0 20px; gap:clamp(6px,1.4vw,24px); flex-wrap:wrap; border-bottom:1px solid var(--line) }
 .tabs a { padding:17px 4px 14px; border-bottom:3px solid transparent; color:var(--muted); gap:8px; font-size:14px }
 .tabs a[aria-current] { color:var(--teal); border-bottom-color:var(--teal) }
+.source-tabs { position:relative; display:flex; flex:none; overflow-x:auto; scrollbar-width:thin; background:var(--panel); border-bottom:1px solid var(--line) }
+.source-tabs:empty { display:none }
+.source-tab { display:flex; align-items:center; flex:none; border-right:1px solid var(--line); border-bottom:2px solid transparent }
+.source-tab:has([aria-current]) { background:var(--paper); border-bottom-color:var(--teal) }
+.source-tab a { padding:7px 12px; color:var(--muted); font-size:13px; max-width:280px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.source-tab a[aria-current] { color:var(--ink); font-weight:600 }
+.source-tab a small { display:inline; margin-left:6px; color:var(--muted); font-weight:400 }
+.source-tab button { margin:0 6px 0 -6px; padding:0 6px; border:0; background:none; color:var(--muted); font-size:16px }
+.source-tab :focus-visible { outline-offset:-3px }
 .file-bar { min-height:45px; padding:8px 20px; background:var(--panel); color:var(--muted); border-bottom:1px solid var(--line); font-size:13px; overflow-wrap:anywhere }
 .file-bar button { margin-left:auto; padding:2px 8px; border:1px solid var(--line); border-radius:5px }
 .file-bar button + button { margin-left:0; white-space:nowrap }

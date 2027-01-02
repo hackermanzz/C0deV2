@@ -847,7 +847,7 @@ class SiteStudioTests(TestCase):
         with patch("codevisor.web.app.read_confirmation", lambda folder, ids=None: document), \
                 patch("codevisor.web.app.read_transcripts", lambda folder: {ident: {"attempts": list(attempts)}}):
             page = self.page(name, f"&finding={ident}")
-        self.row = page.xpath(f"//*[@id='finding-list']/article[@data-finding='{ident}']")[0]
+        self.row = page.xpath(f"//*[@id='finding-list']//article[@data-finding='{ident}']")[0]
         return page.xpath("//section[@class='confirm-section']")[0]
 
     def attempt(self, result="confirmed", reason="oracle_observed", oracle=None, **transcript):
@@ -1184,9 +1184,10 @@ class LoginStudioTests(TestCase):
         report = json.loads(path.read_bytes())
         report["findings"][0]["reachability"]["exposure"] = "authenticated"
         path.write_text(json.dumps(report))
-        chips = self.page("shop").xpath("//*[@id='finding-list']//span[@class='chip']/text()")
+        ident = report["findings"][0]["id"]
+        chips = self.page("shop", f"&finding={ident}").xpath("//*[@id='finding-list']//span[@class='chip']/text()")
         self.assertEqual(chips, ["login needed"])
-        self.assertTrue(self.page("shop", "&exposure=authenticated").xpath("//*[@id='finding-list']/article"))
+        self.assertTrue(self.page("shop", "&exposure=authenticated").xpath("//*[@id='finding-list']//a[@class='file-link']"))
         folder = self.plugin()
         path = folder / ".findings.json"
         report = json.loads(path.read_bytes())

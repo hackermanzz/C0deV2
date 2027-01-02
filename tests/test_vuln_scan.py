@@ -11,7 +11,9 @@ from zipfile import ZipFile
 
 from codevisor.analysis import scan
 from codevisor.analysis.taint_engine import describe_functions, function_id
-from codevisor.analysis.vuln_scan import LEVELS, all_findings, run_scan, to_sarif
+from codevisor.analysis.vuln_rules import CLASSES
+from codevisor.analysis.vuln_scan import (FINDING_TYPES, LEVELS, all_findings, finding_title, finding_type, run_scan,
+                                          to_sarif)
 
 PLUGIN = b"""<?php
 add_action('wp_ajax_nopriv_cv_search', 'cv_search');
@@ -112,7 +114,7 @@ class SarifTests(TestCase):
             self.assertEqual(result["properties"], {"confidence": finding["confidence"],
                                                     "priority": finding["priority"],
                                                     "exposure": finding["reachability"]["exposure"]})
-            self.assertEqual(result["message"]["text"], finding["title"])
+            self.assertEqual(result["message"]["text"], finding_title(finding))
             location = result["locations"][0]["physicalLocation"]
             self.assertEqual(location["artifactLocation"], {"uri": finding["sink"]["path"], "uriBaseId": "SRCROOT"})
             span = finding["sink"]["span"]
@@ -147,6 +149,40 @@ class SarifTests(TestCase):
             self.assertNotIn(fragment, text)
 
 
+class NameTests(TestCase):
+    def test_every_class_has_a_name(self):
+        for name in (*CLASSES, "missing_authorization", "csrf", "protected_content_exposure"):
+            kind = finding_type({"class": name, "rule": "php." + name})
+            self.assertIn(kind, FINDING_TYPES)
+            self.assertEqual(finding_title({"class": name, "rule": "php." + name, "title": f"{kind}: a reaches b"}),
+                             f"{kind} - a reaches b")
+
+    def test_names(self):
+        for finding, expected in (
+                ({"class": "sqli", "rule": "php.sqli", "title": "SQL injection: $_POST['db_prefix'] reaches $mysqli->query"},
+                 "SQL injection - $_POST['db_prefix'] reaches $mysqli->query"),
+                ({"class": "xss", "rule": "php.xss.stored",
+                  "title": "Stored cross-site scripting: $_POST['n'] saved in users.name reaches echo"},
+                 "Stored cross-site scripting - $_POST['n'] saved in users.name reaches echo"),
+                ({"class": "missing_authorization", "rule": "php.authz.session",
+                  "title": "Login check of $_SESSION['id'] does not stop a visitor on PHP 8"},
+                 "Missing authorization - Login check of $_SESSION['id'] does not stop a visitor on PHP 8"),
+                ({"class": "csrf", "rule": "php.csrf.wp_ajax",
+                  "title": "update_option reachable from wp_ajax handler without a nonce check"},
+                 "Missing CSRF protection - update_option reachable from wp_ajax handler without a nonce check")):
+            saved = dict(finding)
+            self.assertEqual(finding_title(finding), expected)
+            self.assertEqual(finding, saved)
+
+    def test_scan_keeps_the_saved_title_and_reports_no_general_limit_as_a_notice(self):
+        report = run_scan(SOURCES, tables={})
+        self.assertTrue(any(item["title"].startswith("SQL injection: ") for item in report["findings"]))
+        self.assertEqual(report["notices"], [])
+        cut = run_scan(SOURCES, max_findings=1)
+        self.assertTrue(cut["notices"])
+        self.assertTrue(all("1" in text for text in cut["notices"]), cut["notices"])
+
+
 class PackageTests(TestCase):
     def test_composer_packages_of_an_application_are_left_out(self):
         bad = b"<?php echo $_GET['a'];"
@@ -156,6 +192,7 @@ class PackageTests(TestCase):
         report = run_scan(sources, tables={})
         self.assertEqual(paths(report), ["a.php", "vendor/own.php"])
         self.assertIn("The Composer packages in lib/vendor/ were not analysed.", report["limitations"])
+        self.assertEqual(report["notices"], ["The Composer packages in lib/vendor/ were not analysed."])
         table = b"<?php $cw = array(" + b"600," * 20000 + b");"
         report = run_scan([("a.php", bad), ("font.php", table), ("big.php", table + b" echo $_GET['b'];")], tables={})
         self.assertEqual(paths(report), ["a.php", "big.php"])

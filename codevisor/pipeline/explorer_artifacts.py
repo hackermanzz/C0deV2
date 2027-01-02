@@ -200,14 +200,18 @@ def write_findings(folder, source_folder, instructions, skipped=0):
                           tables=declared_tables(source_folder))
         report.update(state="ready", sources=digests, skipped_files=skipped)
         if skipped:
-            report["limitations"].append(f"{skipped} source file(s) were missing or did not match their saved digest.")
+            note = f"{skipped} source file(s) were missing or did not match their saved digest."
+            report["limitations"].append(note)
+            report["notices"].append(note)
     except Exception as exc:  # noqa: BLE001 - a scan problem must not fail the upload
         logging.getLogger(__name__).warning("Vulnerability scan failed: %s", type(exc).__name__)
         report = {"schema": 1, "state": "failed", "engines": {}, "findings": [], "coverage": {},
                   "entry_summary": {}, "counts": count_findings([]), "diagnostics": [],
                   "limitations": ["The vulnerability scan failed for this revision. Run review for this revision to retry."],
-                  "truncated": False, "elapsed_ms": 0, "sources": {}, "skipped_files": skipped}
-    report["limitations"].extend(_upload_limitations(source_folder))
+                  "notices": [], "truncated": False, "elapsed_ms": 0, "sources": {}, "skipped_files": skipped}
+    left_out = _upload_limitations(source_folder)
+    report["limitations"].extend(left_out)
+    report["notices"] = list(dict.fromkeys([*report["notices"], *left_out]))
     with (Path(folder) / FINDINGS_NAME).open("w", encoding="utf-8") as stream:
         json.dump(report, stream, separators=(",", ":"))
     return report

@@ -15,6 +15,7 @@ from codevisor.web.app import app
 from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME
 from codevisor.review.finding_triage import TRIAGE_NAME
 from codevisor.web.studio import CONFIRM_LABELS, CONFIRM_REASON_TEXT
+from tests.http_support import open_files
 from tests.test_finding_triage import PLUGIN
 from codevisor.analysis.vuln_scan import to_sarif
 
@@ -95,9 +96,10 @@ class ConfirmStudioTests(TestCase):
     def detail(self, ident=None, **query):
         return self.page(f"/studio/wp?view=findings&finding={ident or self.ids[0]}")
 
-    def badges(self, page):
+    def badges(self, url):
+        page = open_files(self.page, url)
         return {row.get("data-finding"): row.xpath(".//*[@data-confirm]/@data-confirm")
-                for row in page.xpath("//*[@id='finding-list']/article")}
+                for row in page.xpath("//*[@id='finding-list']//article")}
 
     def test_every_result_state_renders_beside_the_ai_verdict(self):
         self.document["findings"] = {
@@ -111,8 +113,8 @@ class ConfirmStudioTests(TestCase):
         if len(self.ids) > 5:
             self.document["findings"][self.ids[5]] = entry(None, None, "running")
         self.state["active"] = True
-        page = self.page("/studio/wp?view=findings")
-        found = self.badges(page)
+        page = open_files(self.page, "/studio/wp?view=findings")
+        found = self.badges("/studio/wp?view=findings")
         self.assertEqual(found[self.ids[0]], ["confirmed"])
         self.assertEqual(found[self.ids[1]], ["not_reproduced"])
         self.assertEqual(found[self.ids[2]], ["not_testable"])
@@ -123,7 +125,7 @@ class ConfirmStudioTests(TestCase):
         for label in ("Confirmed", "Not reproduced", "Not testable", "Harness error"):
             self.assertIn(label, text)
         self.assertEqual(len(found), len(self.ids), "no result hides a finding")
-        row = page.xpath(f"//*[@id='finding-list']/article[@data-finding='{self.ids[0]}']")[0]
+        row = page.xpath(f"//*[@id='finding-list']//article[@data-finding='{self.ids[0]}']")[0]
         self.assertIn("Not yet reviewed by AI", row.text_content())
 
     def schema_entry(self, result, database="supplied", guessed=False, **extra):
@@ -140,7 +142,7 @@ class ConfirmStudioTests(TestCase):
     def badge_texts(self, ident):
         """The result badge of one finding in the list and in the detail panel."""
         page = self.detail(ident)
-        listed = page.xpath(f"//*[@id='finding-list']/article[@data-finding='{ident}']//*[@data-confirm]")
+        listed = page.xpath(f"//*[@id='finding-list']//article[@data-finding='{ident}']//*[@data-confirm]")
         panel = page.xpath("//*[@id='finding-detail']//*[contains(@class,'confirm-section')]/h4//*[@data-confirm]")
         return [(item.get("data-confirm"), text(item)) for item in (*listed, *panel)]
 
@@ -196,7 +198,7 @@ class ConfirmStudioTests(TestCase):
     def test_filter_and_count_use_the_plain_result(self):
         self.document["findings"] = {self.ids[0]: self.schema_entry("confirmed"),
                                      self.ids[1]: self.schema_entry("confirmed", "repaired")}
-        rows = self.badges(self.page("/studio/wp?view=findings&confirm=confirmed"))
+        rows = self.badges("/studio/wp?view=findings&confirm=confirmed")
         self.assertEqual(sorted(rows), sorted(self.ids[:2]))
 
     def test_detail_lists_the_additions_and_the_guessed_type(self):
@@ -222,9 +224,9 @@ class ConfirmStudioTests(TestCase):
         self.document["findings"] = {self.ids[0]: entry("confirmed", "oracle_observed"),
                                      self.ids[1]: entry("not_reproduced", "oracle_silent")}
         base = "/studio/wp?view=findings&confirm="
-        self.assertEqual([r for r in self.badges(self.page(base + "confirmed"))], [self.ids[0]])
-        self.assertEqual([r for r in self.badges(self.page(base + "not_reproduced"))], [self.ids[1]])
-        none = self.badges(self.page(base + "none"))
+        self.assertEqual([r for r in self.badges(base + "confirmed")], [self.ids[0]])
+        self.assertEqual([r for r in self.badges(base + "not_reproduced")], [self.ids[1]])
+        none = self.badges(base + "none")
         self.assertEqual(len(none), len(self.ids) - 2)
         self.assertEqual(self.client.get(base + "bogus").status_code, 404)
         facet = self.page("/studio/wp?view=findings").xpath("//div[@class='facet'][.//span[text()='Sandbox']]")[0]
@@ -437,7 +439,7 @@ class ConfirmStudioTests(TestCase):
 
     def test_interrupted_record_is_not_shown_as_running(self):
         self.document["findings"] = {self.ids[0]: entry(None, None, "queued")}
-        self.assertEqual(self.badges(self.page("/studio/wp?view=findings"))[self.ids[0]], [])
+        self.assertEqual(self.badges("/studio/wp?view=findings")[self.ids[0]], [])
 
     def test_sarif_property_present_and_absent(self):
         plain = self.client.get("/studio/wp/findings.sarif")

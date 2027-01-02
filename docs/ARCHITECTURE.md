@@ -162,6 +162,10 @@ Review version 6 adds a function inventory under `inputs.controls` in the existi
 
 The preliminary check recognizes an input filter, a direct first argument or the same variable in a simple next statement. It distinguishes default or raw reads, unknown configuration, possible validation, sanitization and encoding. The absence of a recognized check is inconclusive. A name match cannot resolve shadowing, accepted values, use of the result or output context. The selected model picks a follow-up from choices constrained by that observation, in the existing batch. The host helper, broker and worker share this vocabulary. PHP, paths, keys and call spelling stay local.
 
+### Open files in Source
+
+`studio.js` keeps one tab for each file: its path, its last URL and its view state (scroll positions, wrap, selected variable). The list is in the session storage of the browser tab, separate for each revision. The server gives only the path, in `data-path` of `.source-tabs`. A tab opens its URL through the normal navigation, so each request still passes the owner and digest checks. Another place in an open file changes the URL of its tab. If the URL of a tab fails, for example because a new scan removed the finding, the tab is removed.
+
 ### Default review workspace
 
 Acceptance requires the home page to open Studio, preserve owner-only management and offer a persistent low-glare palette. An owned cross-directory fixture must show an indexed call count, separate unknown targets and a drill-down to the exact call. Each guided step must select the matching source and explain the link or identify missing evidence. Saving a note must retain the workspace selection. While a selected model is held, the owner must be able to read static results, a stranger must be denied and model failure must preserve the static report. Classic uploads remain compatible.
@@ -269,6 +273,10 @@ Stored values (engine version 6). They are followed only for a standalone applic
 5. There is one finding for each output and column (rule `php.xss.stored`). `stored.writes` lists the writes. The first one gives the source and the steps.
 
 The confidence is medium at most, and low if the column cannot hold text. `reachability` and the priority belong to the page that writes, because the attacker enters there. `stored.output_reachability` belongs to the page that prints. For this value, a page counts also when it reads no request value and no file includes it (`output_pages`).
+
+Names and rows. `vuln_scan.finding_title` makes the displayed name from the type and the saved title. The saved title does not change, because `finding_evidence.finding_key` and the digest of a PoC plan contain it. Studio, the JSON export and the SARIF message use the displayed name. `app.FindingGroups` makes the rows of the list: a type, its sink files, and the findings of a file. Rows are only a view: findings, IDs and decisions stay separate. A closed file row has no findings in the page. The URL parameter `open` holds the keys of the open file rows (at most 20), so links, reload and background refresh keep them, also without JavaScript. The filter `type` lists the files of one type, and `type` with `file` lists the findings of one file. Both lists have pages of 24.
+
+Notices. `notices` in `.findings.json` holds what this scan left out: limits that it reached, Composer packages, data files, and files that are missing or do not compile. Studio shows only these. `limitations` also holds the general limits of the engines and stays in the JSON export.
 
 Exports. `/studio/<filename>/findings.json` and `/studio/<filename>/findings.sarif` use the owner-only revision folder lookup. SARIF 2.1.0 carries rule IDs, CWE and class tags, sink region with byte offset and length, source as a related location, steps as a code flow and the finding ID as `codeVisualizer/v1`. It contains labels, never source lines.
 

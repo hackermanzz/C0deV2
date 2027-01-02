@@ -10,6 +10,7 @@ from zipfile import ZipFile
 from lxml import html
 from redis import RedisError
 
+from tests.http_support import open_files
 from codevisor.analysis.taint_engine import describe_functions, function_id
 from codevisor.pipeline import backend
 from codevisor.pipeline.explorer_artifacts import FINDINGS_NAME
@@ -191,7 +192,8 @@ class ValidatorStudioTests(TestCase):
         total = len(self.report()["findings"])
         self.suppress()
         page = self.page("/studio/wp?view=findings")
-        rows = page.xpath("//*[@id='finding-list']/article/@data-finding")
+        rows = open_files(self.page, "/studio/wp?view=findings").xpath("//*[@id='finding-list']//article/@data-finding")
+        self.assertEqual(len(rows), total - 1)
         self.assertNotIn(self.command["id"], rows)
         self.assertEqual(page.xpath("string(//header[@class='findings-head']/h2/span)"), str(total - 1))
         self.assertNotIn(self.command["id"], page.xpath("//section[@aria-label='Check first']//article/@data-finding"))

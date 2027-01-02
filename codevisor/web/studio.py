@@ -16,6 +16,9 @@ from codevisor.sandbox.poc_plan import GROUPS as POC_GROUPS, POC_STATES, clean_r
 from codevisor.sandbox.site_sandbox import saved_database, saved_login, saved_setup_files
 
 RADIUS = 10
+# The source view shows a complete file. Only a file with more lines than this has Earlier and Later links.
+FILE_RADIUS = 10_000
+VARIABLE_LIMIT = 50_000
 LINE_BYTES = 720
 TOKEN = re.compile(
     r"""(?P<comment>//.*|#.*|/\*.*?\*/)|(?P<string>'[^']*'|"[^"]*")|"""
@@ -78,11 +81,11 @@ def annotate_variables(db, path, data, window):
     count = 0
     for ident, line, start, end, name in db.execute("""
             SELECT v.id,v.line,v.start,v.end,v.name FROM scopes s JOIN variables v ON v.scope_id=s.id
-            WHERE s.path=? AND v.line BETWEEN ? AND ? ORDER BY v.start LIMIT 2001""",
-            (path, min(rows), max(rows))):
+            WHERE s.path=? AND v.line BETWEEN ? AND ? ORDER BY v.start LIMIT ?""",
+            (path, min(rows), max(rows), VARIABLE_LIMIT + 1)):
         if start < rows[line]["begin"] or end > rows[line]["stop"]:
             continue
-        if count == 2000:
+        if count == VARIABLE_LIMIT:
             window["variable_limit"] = True
             break
         if data[start:end] == name.encode("utf-8"):
